@@ -105,7 +105,7 @@ type FlushDNSResult struct {
 
 var (
 	vpnAdapterRegex = regexp.MustCompile(`(?i)(easetun|wireguard|tailscale|easytier|tap-windows|openvpn|wintun|zerotier|\butun\d*\b|\btun\d*\b)`)
-	aiDomainRegex   = regexp.MustCompile(`(?i)(openai\.com|anthropic\.com|claude\.ai|chatgpt\.com|googleapis\.com|generativelanguage\.googleapis\.com|github\.com|githubusercontent\.com|cursor\.sh|cursor\.com|copilot\.github\.com|huggingface\.co|deepseek\.com|google\.com)`)
+	aiDomainRegex   = regexp.MustCompile(`(?i)(^|\.)(openai\.com|anthropic\.com|claude\.ai|chatgpt\.com|googleapis\.com|generativelanguage\.googleapis\.com|aiplatform\.googleapis\.com|gemini\.google\.com|aistudio\.google\.com|github\.com|githubusercontent\.com|cursor\.sh|cursor\.com|copilot\.github\.com|huggingface\.co|deepseek\.com|google\.com|discord\.com|telegram\.org)$`)
 )
 
 func CheckWindowsSystemProxy() SystemProxyCheck {

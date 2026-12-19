@@ -17,7 +17,8 @@ type fakeRepairOps struct {
 	restoreSysCalls int
 	clearEnvCalls   int
 	restoreEnvCalls int
-	openPanelCalls  int
+	openPanelCalls    int
+	openHostsDirCalls int
 }
 
 func (f *fakeRepairOps) ReadSystemProxyRaw() SystemProxyBackup {
@@ -70,6 +71,11 @@ func (f *fakeRepairOps) RestoreUserEnvProxy(vals map[string]string) error {
 
 func (f *fakeRepairOps) OpenNetworkConnectionsPanel() error {
 	f.openPanelCalls++
+	return nil
+}
+
+func (f *fakeRepairOps) OpenHostsDirectory() error {
+	f.openHostsDirCalls++
 	return nil
 }
 
@@ -165,6 +171,14 @@ func TestRepairManager_ProxyAndEnvBackupAndRestore(t *testing.T) {
 	if ops.openPanelCalls != 1 {
 		t.Fatalf("expected openPanelCalls=1, got %d", ops.openPanelCalls)
 	}
+
+	// 6. OpenHostsDirectory invokes explorer /select handler
+	if err := mgr.OpenHostsDirectory(); err != nil {
+		t.Fatalf("OpenHostsDirectory failed: %v", err)
+	}
+	if ops.openHostsDirCalls != 1 {
+		t.Fatalf("expected openHostsDirCalls=1, got %d", ops.openHostsDirCalls)
+	}
 }
 
 func TestWebPanel_RepairAndAntiRiskEndpoints(t *testing.T) {
@@ -244,5 +258,12 @@ func TestWebPanel_RepairAndAntiRiskEndpoints(t *testing.T) {
 	wp.handleRepairOpenNetPanel(rrPanel, httptest.NewRequest(http.MethodPost, "/api/repair/open-net-panel", nil))
 	if rrPanel.Code != http.StatusOK || ops.openPanelCalls != 1 {
 		t.Fatalf("open-net-panel failed: code=%d calls=%d", rrPanel.Code, ops.openPanelCalls)
+	}
+
+	// POST /api/repair/open-hosts-dir
+	rrHostsDir := httptest.NewRecorder()
+	wp.handleRepairOpenHostsDir(rrHostsDir, httptest.NewRequest(http.MethodPost, "/api/repair/open-hosts-dir", nil))
+	if rrHostsDir.Code != http.StatusOK || ops.openHostsDirCalls != 1 {
+		t.Fatalf("open-hosts-dir failed: code=%d calls=%d", rrHostsDir.Code, ops.openHostsDirCalls)
 	}
 }

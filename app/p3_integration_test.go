@@ -127,8 +127,8 @@ func TestAIGuardStateSyncsToOwnRoamingActiveAndFullDiagReport(t *testing.T) {
 }
 
 func TestPhase3VersionAndADR016RoamingBoxTokens(t *testing.T) {
-	if AppVersion != "1.3.2" {
-		t.Fatalf("expected AppVersion 1.3.2, got %q", AppVersion)
+	if AppVersion != "1.3.3" {
+		t.Fatalf("expected AppVersion 1.3.3, got %q", AppVersion)
 	}
 	if DBIPAttribution != "IP Geolocation by DB-IP" {
 		t.Fatalf("unexpected DB-IP attribution: %q", DBIPAttribution)
@@ -152,6 +152,14 @@ func TestPhase3VersionAndADR016RoamingBoxTokens(t *testing.T) {
 	}
 	if !strings.Contains(panelScriptHTML, `data-discover-ip="' + escHTML(r.ip)`) {
 		t.Fatalf("expected .discover-pill rendering to escape via escHTML(...)")
+	}
+	if strings.Contains(panelScriptHTML, "'操作已完成'") {
+		t.Fatalf("panelScriptHTML must not use ambiguous '操作已完成' hint; must recheck and report clear outcome")
+	}
+	for _, want := range []string{"已修复，复检通过", "复检仍存在该异常", "data-ar-recheck", "/api/repair/open-hosts-dir"} {
+		if !strings.Contains(panelScriptHTML, want) {
+			t.Fatalf("panelScriptHTML missing v1.3.3 anti-risk recheck UX marker %q", want)
+		}
 	}
 }
 

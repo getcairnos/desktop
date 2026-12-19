@@ -78,6 +78,7 @@ type RepairOps interface {
 	ClearUserEnvProxy() ([]string, error)
 	RestoreUserEnvProxy(vals map[string]string) error
 	OpenNetworkConnectionsPanel() error
+	OpenHostsDirectory() error
 }
 
 type windowsRepairOps struct{}
@@ -181,6 +182,16 @@ func (windowsRepairOps) RestoreUserEnvProxy(vals map[string]string) error {
 
 func (windowsRepairOps) OpenNetworkConnectionsPanel() error {
 	cmd := exec.Command("control.exe", "ncpa.cpl")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    false,
+		CreationFlags: 0,
+	}
+	return cmd.Start()
+}
+
+func (windowsRepairOps) OpenHostsDirectory() error {
+	hostsPath := DefaultSystemHostsPath()
+	cmd := exec.Command("explorer.exe", "/select,"+hostsPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    false,
 		CreationFlags: 0,
@@ -483,4 +494,12 @@ func (m *RepairManager) OpenNetPanel() error {
 	ops := m.ops
 	m.mu.Unlock()
 	return ops.OpenNetworkConnectionsPanel()
+}
+
+// OpenHostsDirectory opens Windows Explorer selecting the system hosts file without modifying it.
+func (m *RepairManager) OpenHostsDirectory() error {
+	m.mu.Lock()
+	ops := m.ops
+	m.mu.Unlock()
+	return ops.OpenHostsDirectory()
 }

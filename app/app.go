@@ -2099,6 +2099,13 @@ func (a *AppController) OpenNetworkConnectionsPanel() error {
 	return a.repair.OpenNetPanel()
 }
 
+func (a *AppController) OpenHostsDirectory() error {
+	if a.repair == nil {
+		return fmt.Errorf("修复模块未初始化")
+	}
+	return a.repair.OpenHostsDirectory()
+}
+
 func (a *AppController) GetAntiRiskAlerts() AntiRiskAlertsResponse {
 	if a.antiRisk == nil {
 		return AntiRiskAlertsResponse{CheckedAt: time.Now().Format(time.RFC3339), Alerts: []AntiRiskAlertCard{}}

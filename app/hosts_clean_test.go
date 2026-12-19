@@ -46,8 +46,12 @@ func TestHostsBrowserUpdateDomainsExcludedAndCoreAIDomainsFlagged(t *testing.T) 
 		"openai.com",
 		"chatgpt.com",
 		"gemini.google.com",
+		"aistudio.google.com",
 		"generativelanguage.googleapis.com",
+		"aiplatform.googleapis.com",
 		"accounts.google.com",
+		"discord.com",
+		"telegram.org",
 	}
 	for _, dom := range coreDomains {
 		for _, ip := range []string{"127.0.0.1", "0.0.0.0", "::1", "1.2.3.4"} {
@@ -57,6 +61,12 @@ func TestHostsBrowserUpdateDomainsExcludedAndCoreAIDomainsFlagged(t *testing.T) 
 				t.Fatalf("expected %s %s to trigger AI override, got %+v", ip, dom, res)
 			}
 		}
+	}
+
+	// 4. Substring lookalikes must NOT match due to domain boundary anchors.
+	hcBoundary := ParseHostsContent("test-boundary", "127.0.0.1 notopenai.com\n0.0.0.0 fakeclaude.ai\n")
+	if hcBoundary.HasAIOverride || len(hcBoundary.AIDomainOverrides) != 0 {
+		t.Fatalf("expected lookalike non-subdomains not to trigger AI override, got %+v", hcBoundary)
 	}
 }
 
@@ -177,7 +187,7 @@ func TestIsAllowedHostsElevateFlag(t *testing.T) {
 func TestAntiRiskDnsHostsCardActions(t *testing.T) {
 	mgr := NewAntiRiskGuardManager()
 
-	// Case 1: hosts override only -> shows clean_hosts_conflicts button
+	// Case 1: hosts override only -> clean_hosts_conflicts (primary) + open_hosts_dir (soft) + recheck_alerts (soft), no flush_dns
 	respHosts := mgr.EvaluateAlerts(AntiRiskEvalInput{
 		LocalConflicts: LocalOSConflictSnapshot{
 			HostsFile: HostsFileCheck{
@@ -192,22 +202,53 @@ func TestAntiRiskDnsHostsCardActions(t *testing.T) {
 	if len(respHosts.Alerts) != 1 || respHosts.Alerts[0].ID != "local:dns_hosts" {
 		t.Fatalf("expected 1 local:dns_hosts alert, got %+v", respHosts.Alerts)
 	}
-	if len(respHosts.Alerts[0].Actions) != 1 ||
+	if respHosts.Alerts[0].Title != "检测到本机 hosts 覆盖 AI 域名" {
+		t.Fatalf("unexpected hosts-only title: %q", respHosts.Alerts[0].Title)
+	}
+	if len(respHosts.Alerts[0].Actions) != 3 ||
+		respHosts.Alerts[0].Actions[0].ID != "clean_hosts_conflicts" ||
 		respHosts.Alerts[0].Actions[0].Endpoint != "/api/anti-risk/clean-hosts" ||
-		!strings.Contains(respHosts.Alerts[0].Actions[0].Label, "清理冲突 hosts") {
-		t.Fatalf("expected clean-hosts action button, got %+v", respHosts.Alerts[0].Actions)
+		respHosts.Alerts[0].Actions[0].Style != "primary" ||
+		respHosts.Alerts[0].Actions[1].ID != "open_hosts_dir" ||
+		respHosts.Alerts[0].Actions[1].Endpoint != "/api/repair/open-hosts-dir" ||
+		respHosts.Alerts[0].Actions[2].ID != "recheck_alerts" ||
+		respHosts.Alerts[0].Actions[2].Kind != "recheck" {
+		t.Fatalf("unexpected hosts-only actions: %+v", respHosts.Alerts[0].Actions)
 	}
 
-	// Case 2: pure DNS bypass (no hosts override) -> keeps flush_dns button only
+	// Case 2: pure DNS bypass (no hosts override) -> open_net_panel (primary) + flush_dns (soft) + recheck_alerts (soft)
 	respDNS := mgr.EvaluateAlerts(AntiRiskEvalInput{
 		LocalConflicts: LocalOSConflictSnapshot{
 			DNSBypass:  true,
 			DNSServers: []string{"8.8.8.8"},
 		},
 	})
-	if len(respDNS.Alerts) != 1 || len(respDNS.Alerts[0].Actions) != 1 ||
-		respDNS.Alerts[0].Actions[0].Endpoint != "/api/flush-dns" {
-		t.Fatalf("expected flush-dns action for pure DNS bypass, got %+v", respDNS.Alerts)
+	if len(respDNS.Alerts) != 1 || respDNS.Alerts[0].Title != "检测到本机 DNS 未指向成蹊路由器" {
+		t.Fatalf("unexpected dns-only alert: %+v", respDNS.Alerts)
+	}
+	if len(respDNS.Alerts[0].Actions) != 3 ||
+		respDNS.Alerts[0].Actions[0].ID != "open_net_panel" ||
+		respDNS.Alerts[0].Actions[0].Style != "primary" ||
+		respDNS.Alerts[0].Actions[1].ID != "flush_dns" ||
+		respDNS.Alerts[0].Actions[1].Endpoint != "/api/flush-dns" ||
+		respDNS.Alerts[0].Actions[2].ID != "recheck_alerts" {
+		t.Fatalf("unexpected dns-only actions: %+v", respDNS.Alerts[0].Actions)
+	}
+
+	// Case 3: both DNS bypass and hosts override -> includes clean_hosts_conflicts, open_net_panel, flush_dns, open_hosts_dir, recheck_alerts
+	respBoth := mgr.EvaluateAlerts(AntiRiskEvalInput{
+		LocalConflicts: LocalOSConflictSnapshot{
+			DNSBypass:  true,
+			DNSServers: []string{"8.8.8.8"},
+			HostsFile: HostsFileCheck{
+				HasAIOverride:     true,
+				AIDomainOverrides: []HostsOverride{{IP: "127.0.0.1", Domain: "claude.ai"}},
+			},
+			HostsOverrideDomains: []string{"claude.ai"},
+		},
+	})
+	if len(respBoth.Alerts) != 1 || len(respBoth.Alerts[0].Actions) != 5 {
+		t.Fatalf("expected 5 actions when both DNS bypass and hosts override exist, got %+v", respBoth.Alerts)
 	}
 }
 

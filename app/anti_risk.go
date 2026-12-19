@@ -15,7 +15,8 @@ const DefaultAntiRiskSnoozeDuration = 30 * time.Minute
 type AntiRiskCardAction struct {
 	ID       string `json:"id"`
 	Label    string `json:"label"`
-	Kind     string `json:"kind"` // "repair" | "jump"
+	Kind     string `json:"kind"` // "repair" | "jump" | "recheck"
+	Style    string `json:"style,omitempty"` // "primary" | "soft"
 	Endpoint string `json:"endpoint,omitempty"`
 	JumpURL  string `json:"jump_url,omitempty"`
 }
@@ -186,7 +187,14 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 					ID:       "open_net_panel",
 					Label:    "打开网络连接面板",
 					Kind:     "repair",
+					Style:    "primary",
 					Endpoint: "/api/repair/open-net-panel",
+				},
+				{
+					ID:    "recheck_alerts",
+					Label: "重新检测",
+					Kind:  "recheck",
+					Style: "soft",
 				},
 			},
 			CreatedAt: nowStr,
@@ -250,43 +258,108 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 
 	// 4. DNS bypass / Hosts AI override conflict
 	if in.LocalConflicts.DNSBypass || in.LocalConflicts.HostsFile.HasAIOverride {
+		hasHosts := in.LocalConflicts.HostsFile.HasAIOverride
+		hasDNS := in.LocalConflicts.DNSBypass
+		var title string
 		var reasons []string
+		var guidance string
 		var actions []AntiRiskCardAction
-		if in.LocalConflicts.HostsFile.HasAIOverride {
+
+		if hasHosts && !hasDNS {
+			title = "检测到本机 hosts 覆盖 AI 域名"
 			reasons = append(reasons, fmt.Sprintf("hosts 文件包含 AI 域名覆盖（%s）", strings.Join(in.LocalConflicts.HostsOverrideDomains, ", ")))
-			actions = append(actions, AntiRiskCardAction{
-				ID:       "clean_hosts_conflicts",
-				Label:    "清理冲突 hosts（需授权）",
-				Kind:     "repair",
-				Endpoint: "/api/anti-risk/clean-hosts",
-			})
-		}
-		if in.LocalConflicts.DNSBypass {
+			guidance = "点击「清理冲突 hosts（需授权）」将在系统授权后自动备份原 hosts 文件、仅注释冲突 AI 域名并刷新本机 DNS 缓存；也可打开 hosts 目录手动核查后点击「重新检测」。"
+			actions = []AntiRiskCardAction{
+				{
+					ID:       "clean_hosts_conflicts",
+					Label:    "清理冲突 hosts（需授权）",
+					Kind:     "repair",
+					Style:    "primary",
+					Endpoint: "/api/anti-risk/clean-hosts",
+				},
+				{
+					ID:       "open_hosts_dir",
+					Label:    "打开 hosts 目录",
+					Kind:     "repair",
+					Style:    "soft",
+					Endpoint: "/api/repair/open-hosts-dir",
+				},
+				{
+					ID:    "recheck_alerts",
+					Label: "重新检测",
+					Kind:  "recheck",
+					Style: "soft",
+				},
+			}
+		} else {
+			title = "检测到本机 DNS 未指向成蹊路由器"
 			reasons = append(reasons, fmt.Sprintf("当前网卡 DNS（%s）未指向成蹊路由器", strings.Join(in.LocalConflicts.DNSServers, ", ")))
+			guidance = "请点击「打开网络连接面板」将网卡 DNS 设为自动获取（DHCP）或指向成蹊路由器 IP，完成后可刷新 DNS 缓存并点击「重新检测」复核。"
+			if hasHosts {
+				title = "检测到本机 DNS 未指向成蹊路由器且 hosts 覆盖 AI 域名"
+				reasons = append(reasons, fmt.Sprintf("hosts 文件包含 AI 域名覆盖（%s）", strings.Join(in.LocalConflicts.HostsOverrideDomains, ", ")))
+				guidance = "建议先点击「清理冲突 hosts（需授权）」自动备份并注释冲突 AI 域名，再在网络连接面板将网卡 DNS 恢复为自动获取（DHCP），完成后点击「重新检测」复核。"
+				actions = []AntiRiskCardAction{
+					{
+						ID:       "clean_hosts_conflicts",
+						Label:    "清理冲突 hosts（需授权）",
+						Kind:     "repair",
+						Style:    "primary",
+						Endpoint: "/api/anti-risk/clean-hosts",
+					},
+					{
+						ID:       "open_net_panel",
+						Label:    "打开网络连接面板",
+						Kind:     "repair",
+						Style:    "soft",
+						Endpoint: "/api/repair/open-net-panel",
+					},
+					{
+						ID:       "flush_dns",
+						Label:    "刷新本机 DNS 缓存",
+						Kind:     "repair",
+						Style:    "soft",
+						Endpoint: "/api/flush-dns",
+					},
+					{
+						ID:       "open_hosts_dir",
+						Label:    "打开 hosts 目录",
+						Kind:     "repair",
+						Style:    "soft",
+						Endpoint: "/api/repair/open-hosts-dir",
+					},
+				}
+			} else {
+				actions = []AntiRiskCardAction{
+					{
+						ID:       "open_net_panel",
+						Label:    "打开网络连接面板",
+						Kind:     "repair",
+						Style:    "primary",
+						Endpoint: "/api/repair/open-net-panel",
+					},
+					{
+						ID:       "flush_dns",
+						Label:    "刷新本机 DNS 缓存",
+						Kind:     "repair",
+						Style:    "soft",
+						Endpoint: "/api/flush-dns",
+					},
+				}
+			}
 			actions = append(actions, AntiRiskCardAction{
-				ID:       "flush_dns",
-				Label:    "刷新本机 DNS 缓存",
-				Kind:     "repair",
-				Endpoint: "/api/flush-dns",
+				ID:    "recheck_alerts",
+				Label: "重新检测",
+				Kind:  "recheck",
+				Style: "soft",
 			})
 		}
-		if len(actions) == 0 {
-			actions = append(actions, AntiRiskCardAction{
-				ID:       "flush_dns",
-				Label:    "刷新本机 DNS 缓存",
-				Kind:     "repair",
-				Endpoint: "/api/flush-dns",
-			})
-		}
-		guidance := "建议将网卡 DNS 恢复为自动获取（DHCP）或指向成蹊路由器 IP，并刷新本机 DNS 缓存。"
-		if in.LocalConflicts.HostsFile.HasAIOverride {
-			guidance = "点击下方「清理冲突 hosts（需授权）」将在系统授权后自动备份原 hosts 文件、仅注释冲突 AI 域名并刷新本机 DNS 缓存，无需手动敲命令行。"
-		}
+
 		rawCards = append(rawCards, AntiRiskAlertCard{
 			ID:              "local:dns_hosts",
 			Category:        "dns_hosts",
 			Severity:        severityWithRiskApps("warn", hasRiskApps),
-			Title:           "检测到 DNS 旁路或 hosts 域名劫持",
+			Title:           title,
 			RiskExplanation: strings.Join(reasons, "；") + "，可能导致 AI 域名解析偏离成蹊智能 DNS 分流。",
 			Guidance:        guidance,
 			ActiveRiskApps:  riskApps,

@@ -129,6 +129,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/repair/env-proxy", wp.handleRepairEnvProxy)
 	mux.HandleFunc("/api/repair/restore", wp.handleRepairRestore)
 	mux.HandleFunc("/api/repair/open-net-panel", wp.handleRepairOpenNetPanel)
+	mux.HandleFunc("/api/repair/open-hosts-dir", wp.handleRepairOpenHostsDir)
 	mux.HandleFunc("/api/anti-risk/alerts", wp.handleAntiRiskAlerts)
 	mux.HandleFunc("/api/anti-risk/snooze", wp.handleAntiRiskSnooze)
 	mux.HandleFunc("/api/anti-risk/dismiss", wp.handleAntiRiskDismiss)
@@ -871,6 +872,18 @@ func (wp *WebPanelServer) handleRepairOpenNetPanel(w http.ResponseWriter, r *htt
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已打开 Windows 网络连接面板（ncpa.cpl）"})
+}
+
+func (wp *WebPanelServer) handleRepairOpenHostsDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if err := wp.app.OpenHostsDirectory(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已打开 hosts 文件所在目录"})
 }
 
 func (wp *WebPanelServer) handleAntiRiskAlerts(w http.ResponseWriter, r *http.Request) {

@@ -877,6 +877,7 @@ input[type="text"]:focus {
   min-height: 0;
 }
 .msg-hint.ok { color: var(--green-text); }
+.msg-hint.warn { color: var(--amber-text); }
 .msg-hint.err { color: var(--red-text); }
 .status-sep {
   color: var(--border-strong);

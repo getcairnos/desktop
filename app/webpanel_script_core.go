@@ -417,8 +417,14 @@ const panelScriptHTML = `<script>
       for (var i = 0; i < actions.length; i++) {
         var act = actions[i];
         if (!act) continue;
-        if (act.kind === 'repair' && act.endpoint) {
-          btns.push('<button type="button" class="btn btn-xs btn-primary" data-ar-repair="' + escHTML(act.endpoint) + '">' + escHTML(act.label || '一键修复') + '</button>');
+        var actId = escHTML(act.id || '');
+        var isSoft = act.style === 'soft';
+        if (act.kind === 'recheck' || act.id === 'recheck_alerts') {
+          var rcCls = act.style === 'primary' ? 'btn btn-xs btn-primary' : 'btn btn-xs';
+          btns.push('<button type="button" class="' + rcCls + '" data-ar-recheck="1" data-ar-action-id="' + (actId || 'recheck_alerts') + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '重新检测') + '</button>');
+        } else if (act.kind === 'repair' && act.endpoint) {
+          var repCls = isSoft ? 'btn btn-xs' : 'btn btn-xs btn-primary';
+          btns.push('<button type="button" class="' + repCls + '" data-ar-repair="' + escHTML(act.endpoint) + '" data-ar-action-id="' + actId + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '一键修复') + '</button>');
         } else if (act.kind === 'jump' && act.jump_url) {
           btns.push('<button type="button" class="btn btn-xs" data-ar-jump="' + escHTML(act.jump_url) + '">' + escHTML(act.label || '前往路由器查看') + ' ↗</button>');
         }
@@ -591,15 +597,27 @@ const panelScriptHTML = `<script>
     } else if (key === 'dns') {
       var servers = Array.isArray(conflicts.dns_servers) ? conflicts.dns_servers.join(', ') : '';
       var hasHostsOverride = !!(conflicts.hosts_file && conflicts.hosts_file.has_ai_override);
-      if (conflicts.dns_bypass || hasHostsOverride) {
-        msg = 'DNS 异常：' + (conflicts.dns_bypass ? ('当前 DNS（' + (servers || '非路由') + '）未指向路由器') : 'hosts 文件存在 AI 域名覆盖') + '。';
+      if (hasHostsOverride && !conflicts.dns_bypass) {
+        msg = '检测到本机 hosts 覆盖 AI 域名，可一键备份并注释冲突条目，或打开 hosts 目录手动核查。';
+        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/anti-risk/clean-hosts" data-local-action="clean_hosts_conflicts" data-local-alert-id="local:dns_hosts">清理冲突 hosts（需授权）</button>');
+        btns.push('<button type="button" class="btn btn-xs" data-local-repair="/api/repair/open-hosts-dir" data-local-action="open_hosts_dir" data-local-alert-id="local:dns_hosts">打开 hosts 目录</button>');
+        btns.push('<button type="button" class="btn btn-xs" data-local-recheck="1" data-local-action="recheck_alerts" data-local-alert-id="local:dns_hosts">重新检测</button>');
+      } else if (conflicts.dns_bypass) {
+        msg = '检测到本机 DNS（' + (servers || '非路由') + '）未指向成蹊路由器' + (hasHostsOverride ? '，且 hosts 存在 AI 域名覆盖' : '') + '。';
+        if (hasHostsOverride) {
+          btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/anti-risk/clean-hosts" data-local-action="clean_hosts_conflicts" data-local-alert-id="local:dns_hosts">清理冲突 hosts（需授权）</button>');
+        }
+        btns.push('<button type="button" class="btn btn-xs' + (hasHostsOverride ? '' : ' btn-primary') + '" data-local-repair="/api/repair/open-net-panel" data-local-action="open_net_panel" data-local-alert-id="local:dns_hosts">打开网络连接面板</button>');
+        btns.push('<button type="button" class="btn btn-xs" data-local-repair="/api/flush-dns" data-local-action="flush_dns" data-local-alert-id="local:dns_hosts">刷新本机 DNS 缓存</button>');
+        if (hasHostsOverride) {
+          btns.push('<button type="button" class="btn btn-xs" data-local-repair="/api/repair/open-hosts-dir" data-local-action="open_hosts_dir" data-local-alert-id="local:dns_hosts">打开 hosts 目录</button>');
+        }
+        btns.push('<button type="button" class="btn btn-xs" data-local-recheck="1" data-local-action="recheck_alerts" data-local-alert-id="local:dns_hosts">重新检测</button>');
       } else {
-        msg = '本机 DNS 正常' + (servers ? ('（' + servers + '）') : '') + '。';
+        msg = '本机 DNS 与 hosts 正常' + (servers ? ('（' + servers + '）') : '') + '。';
+        btns.push('<button type="button" class="btn btn-xs" data-local-repair="/api/flush-dns" data-local-action="flush_dns">刷新本机 DNS 缓存</button>');
+        btns.push('<button type="button" class="btn btn-xs" data-local-recheck="1" data-local-action="recheck_alerts">重新检测</button>');
       }
-      if (hasHostsOverride) {
-        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/anti-risk/clean-hosts">清理冲突 hosts（需授权）</button>');
-      }
-      btns.push('<button type="button" class="btn btn-xs' + (hasHostsOverride ? '' : ' btn-primary') + '" data-local-repair="/api/flush-dns">刷新 DNS 缓存</button>');
     } else if (key === 'proxy') {
       var sp = conflicts.system_proxy || {};
       var ep = conflicts.env_proxy || {};
@@ -610,13 +628,13 @@ const panelScriptHTML = `<script>
       if (ep.has_conflict) parts.push('终端环境变量代理残留');
       msg = parts.length > 0 ? ('检测到代理冲突：' + parts.join('；') + '。清理前会自动备份，可随时还原。') : '本机系统代理与环境变量代理干净。';
       if (sp.has_conflict) {
-        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/proxy">一键清理系统代理（可还原）</button>');
+        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/proxy" data-local-action="repair_proxy" data-local-alert-id="local:system_proxy">一键清理系统代理（可还原）</button>');
       }
       if (ep.has_conflict) {
-        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/env-proxy">一键清理环境变量代理</button>');
+        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/env-proxy" data-local-action="repair_env_proxy" data-local-alert-id="local:env_proxy">一键清理环境变量代理</button>');
       }
       if (rep.has_backup) {
-        btns.push('<button type="button" class="btn btn-xs" data-local-repair="/api/repair/restore">还原代理备份</button>');
+        btns.push('<button type="button" class="btn btn-xs" data-local-repair="/api/repair/restore" data-local-action="restore_backup">还原代理备份</button>');
       }
     } else if (key === 'vpn') {
       var ads = Array.isArray(conflicts.conflicting_adapters) ? conflicts.conflicting_adapters : [];
@@ -626,7 +644,8 @@ const panelScriptHTML = `<script>
       } else {
         msg = '未检测到与成蹊路由器冲突的第三方 VPN/TUN 网卡。';
       }
-      btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/open-net-panel">打开网络连接面板</button>');
+      btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/open-net-panel" data-local-action="open_net_panel" data-local-alert-id="local:vpn_tun">打开网络连接面板</button>');
+      btns.push('<button type="button" class="btn btn-xs" data-local-recheck="1" data-local-action="recheck_alerts" data-local-alert-id="local:vpn_tun">重新检测</button>');
     } else if (key === 'exit') {
       var geo = feed.caller_env_geo || {};
       if (geo.detected) {
@@ -1982,16 +2001,54 @@ const panelScriptHTML = `<script>
         }
         return;
       }
+      var recheckBtn = ev.target.closest('[data-ar-recheck]');
+      if (recheckBtn) {
+        var rcAlertId = recheckBtn.getAttribute('data-ar-alert-id') || '';
+        recheckBtn.disabled = true;
+        try {
+          await refreshSecurityAndRepair();
+          var rcAlerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
+          var rcStillExists = rcAlertId && rcAlerts.some(function (a) { return a && a.id === rcAlertId; });
+          if (!rcStillExists) {
+            if (rcAlerts.length === 0) {
+              setHint($('localStatusHint'), '已修复，复检通过', 'ok');
+            } else {
+              setHint($('antiRiskHint'), '已修复，复检通过', 'ok');
+            }
+          } else {
+            setHint($('antiRiskHint'), '复检完成：该异常仍存在，请按指引处理', 'warn');
+          }
+        } catch (e) {
+          setHint($('antiRiskHint'), '复检失败：' + e.message, 'err');
+        } finally {
+          recheckBtn.disabled = false;
+        }
+        return;
+      }
       var repBtn = ev.target.closest('[data-ar-repair]');
       if (repBtn) {
         var ep = repBtn.getAttribute('data-ar-repair');
+        var actId = repBtn.getAttribute('data-ar-action-id') || '';
+        var alertId = repBtn.getAttribute('data-ar-alert-id') || '';
         if (!ep) return;
         repBtn.disabled = true;
         try {
           var rres = await apiJSON(ep, { method: 'POST' });
           if (rres.ok) {
-            setHint($('antiRiskHint'), (rres.data && rres.data.message) || '操作已完成', 'ok');
             await refreshSecurityAndRepair();
+            var curAlerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
+            var stillExists = alertId ? curAlerts.some(function (a) { return a && a.id === alertId; }) : (curAlerts.length > 0);
+            if (!stillExists) {
+              if (curAlerts.length === 0) {
+                setHint($('localStatusHint'), '已修复，复检通过', 'ok');
+              } else {
+                setHint($('antiRiskHint'), '已修复，复检通过', 'ok');
+              }
+            } else if (actId === 'open_hosts_dir' || actId === 'open_net_panel' || ep === '/api/repair/open-hosts-dir' || ep === '/api/repair/open-net-panel') {
+              setHint($('antiRiskHint'), '已打开系统窗口，处理完成后请点击「重新检测」复核', 'ok');
+            } else {
+              setHint($('antiRiskHint'), '已执行操作，但复检仍存在该异常，请按上方指引排查', 'warn');
+            }
           } else {
             var hintKind = (rres.data && rres.data.cancelled) ? 'warn' : 'err';
             setHint($('antiRiskHint'), (rres.data && rres.data.error) || '修复失败', hintKind);
@@ -2025,16 +2082,48 @@ const panelScriptHTML = `<script>
         handleSafeJump(jumpBtn.getAttribute('data-local-jump'));
         return;
       }
+      var localRecheckBtn = ev.target.closest('[data-local-recheck]');
+      if (localRecheckBtn) {
+        var lrcAlertId = localRecheckBtn.getAttribute('data-local-alert-id') || '';
+        localRecheckBtn.disabled = true;
+        try {
+          await refreshSecurityAndRepair();
+          var lrcAlerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
+          var lrcStill = lrcAlertId && lrcAlerts.some(function (a) { return a && a.id === lrcAlertId; });
+          if (!lrcStill) {
+            setHint($('localStatusHint'), '已修复，复检通过', 'ok');
+          } else {
+            setHint($('localStatusHint'), '复检完成：该异常仍存在，请按指引处理', 'warn');
+          }
+        } catch (e) {
+          setHint($('localStatusHint'), '复检失败：' + e.message, 'err');
+        } finally {
+          localRecheckBtn.disabled = false;
+        }
+        return;
+      }
       var repBtn = ev.target.closest('[data-local-repair]');
       if (repBtn) {
         var ep = repBtn.getAttribute('data-local-repair');
+        var localActId = repBtn.getAttribute('data-local-action') || '';
+        var localAlertId = repBtn.getAttribute('data-local-alert-id') || '';
         if (!ep) return;
         repBtn.disabled = true;
         try {
           var rres = await apiJSON(ep, { method: 'POST' });
           if (rres.ok) {
-            setHint($('localStatusHint'), (rres.data && (rres.data.message || rres.data.output)) || '操作已完成', 'ok');
             await refreshSecurityAndRepair();
+            var lAlerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
+            var lStill = localAlertId ? lAlerts.some(function (a) { return a && a.id === localAlertId; }) : false;
+            if (localActId === 'open_hosts_dir' || localActId === 'open_net_panel' || ep === '/api/repair/open-hosts-dir' || ep === '/api/repair/open-net-panel') {
+              setHint($('localStatusHint'), '已打开系统窗口，处理完成后请点击「重新检测」复核', 'ok');
+            } else if (localAlertId && !lStill) {
+              setHint($('localStatusHint'), '已修复，复检通过', 'ok');
+            } else if (localAlertId && lStill) {
+              setHint($('localStatusHint'), '已执行操作，但复检仍存在该异常，请按上方指引排查', 'warn');
+            } else {
+              setHint($('localStatusHint'), (rres.data && (rres.data.message || rres.data.output)) || '已修复，复检通过', 'ok');
+            }
           } else {
             var localHintKind = (rres.data && rres.data.cancelled) ? 'warn' : 'err';
             setHint($('localStatusHint'), (rres.data && rres.data.error) || '操作失败', localHintKind);
