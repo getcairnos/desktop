@@ -83,6 +83,14 @@ const panelBodyHTML = `<body>
 
         <div class="pair-box hidden" id="pairDrawerCard">
           <div class="discover-row hidden" id="pairDiscoverRow"></div>
+          <div class="pair-qr-bar" id="pairQrBar">
+            <div class="pair-qr-actions">
+              <button type="button" class="btn btn-xs" id="btnPairCaptureQR" title="内存态截取当前屏幕并自动识别配对二维码（零落盘）">截屏识码</button>
+              <button type="button" class="btn btn-xs" id="btnPairPickQR" title="从本地选择二维码截图进行识别">选图识码</button>
+              <input type="file" id="pairQRFileInput" accept="image/*" class="hidden">
+            </div>
+            <span class="pair-qr-tip">支持 Ctrl+V 粘贴二维码截图</span>
+          </div>
           <div class="input-row">
             <input type="text" id="pairRouterIpInput" placeholder="路由器地址（如 192.168.101.1 或粘贴完整配对串）">
             <button type="button" class="btn btn-primary" id="btnPairStart">请求连接</button>
@@ -122,7 +130,13 @@ const panelBodyHTML = `<body>
             </div>
           </div>
           <div class="rl-quick-wrap hidden" id="rlQuickServicesSection">
-            <div class="rl-quick-title" id="rlQuickServicesTitle">快捷直达</div>
+            <div class="rl-quick-head">
+              <div class="rl-quick-head-left">
+                <span class="rl-quick-title" id="rlQuickServicesTitle">快捷直达</span>
+                <span class="pill rl-allow-pill hidden" id="rlAllowedServicesPill"></span>
+              </div>
+              <button type="button" class="footer-link rl-allow-admin-link hidden" id="btnRlAllowedAdminLink" title="在路由器管理后台调整团队内网服务白名单">前往路由器配置 ↗</button>
+            </div>
             <div class="rl-quick-grid" id="rlQuickServicesList"></div>
           </div>
         </div>
@@ -351,6 +365,19 @@ const panelBodyHTML = `<body>
             <span class="slider"></span>
           </label>
         </div>
+        <div class="toggle-row plugin-push-block hidden" id="adminPluginPushRow" title="仅管理员可用：通过路由器官方预校验接口安装离线插件包">
+          <div class="roaming-svc-head">
+            <div class="toggle-label">推送离线插件包</div>
+            <span class="pill">仅管理员</span>
+          </div>
+          <div class="toggle-desc roaming-svc-desc">点击选择或拖入 .tar.gz / .tgz 插件包，经本地校验后推送至路由器官方预检接口</div>
+          <div class="plugin-push-dropzone" id="pluginPushDropzone">
+            <button type="button" class="btn btn-xs" id="btnPickPluginPkg">选择 .tar.gz 包</button>
+            <span class="plugin-push-file" id="pluginPushFileName">支持点击选择或拖入（上限 64 MiB）</span>
+            <input type="file" id="pluginPkgFileInput" accept=".tar.gz,.tgz,application/gzip" class="hidden">
+          </div>
+          <div class="msg-hint" id="pluginPushHint"></div>
+        </div>
         <div class="toggle-row" id="repairBackupRow">
           <div style="min-width:0;flex:1">
             <div class="toggle-label" id="settingsRoleText">当前权限：待配对</div>
@@ -376,7 +403,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill">v1.3.9</span>
+        <span class="brand-ver" id="helperVersionPill">v1.4.0</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

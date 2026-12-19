@@ -47,7 +47,11 @@ const panelScriptHTML = `<script>
     roamingAuto: false,
     roamingConnected: false,
     roamingCardManualExpanded: false,
-    awayAIPrompt: null
+    awayAIPrompt: null,
+    routerProbeMap: {},
+    routerProbeRecommendedID: '',
+    routerProbing: false,
+    pluginPushing: false
   };
 
   var THEME_ICONS = {
@@ -179,22 +183,54 @@ const panelScriptHTML = `<script>
   function renderSavedRouters(routers) {
     var box = $('savedRoutersList');
     if (!box) return;
-    if (!Array.isArray(routers) || routers.length === 0) {
+    if (!Array.isArray(routers) || routers.length <= 1) {
       box.className = 'compact-list hidden';
       box.innerHTML = '';
       return;
     }
-    // Show compact switcher list when multiple routers exist or to expose quick status.
-    if (routers.length <= 1) {
-      box.className = 'compact-list hidden';
-      box.innerHTML = '';
-      return;
+    var probeMap = state.routerProbeMap || {};
+    var recID = state.routerProbeRecommendedID || '';
+    var hasFasterNonActive = false;
+    var sorted = routers.slice();
+    var hasProbe = Object.keys(probeMap).length > 0;
+    if (hasProbe) {
+      sorted.sort(function (a, b) {
+        var pa = probeMap[a.id];
+        var pb = probeMap[b.id];
+        var ra = pa && pa.reachable ? 1 : 0;
+        var rb = pb && pb.reachable ? 1 : 0;
+        if (ra !== rb) return rb - ra;
+        if (ra && rb && pa.latency_ms !== pb.latency_ms) return pa.latency_ms - pb.latency_ms;
+        return 0;
+      });
     }
+    sorted.forEach(function (r) {
+      if (recID && r.id === recID && !r.active) hasFasterNonActive = true;
+    });
+
     box.className = 'compact-list';
-    box.innerHTML = routers.map(function (r) {
+    var headHTML = '<div class="saved-routers-head">'
+      + '<span class="saved-routers-label">已保存路由器 (' + routers.length + ')</span>'
+      + '<div class="saved-routers-actions">'
+      + (hasFasterNonActive ? '<button type="button" class="btn btn-xs btn-primary" data-router-select-best="1"' + (state.routerProbing ? ' disabled' : '') + '>一键切最优</button>' : '')
+      + '<button type="button" class="btn btn-xs" id="btnProbeRouters" data-router-probe="1"' + (state.routerProbing ? ' disabled' : '') + '>' + (state.routerProbing ? '测速中...' : '测速优选') + '</button>'
+      + '</div>'
+      + '</div>';
+
+    var rowsHTML = sorted.map(function (r) {
       var id = escHTML(r.id);
       var name = escHTML(r.name || ('成蹊路由器 (' + r.router_ip + ')'));
       var ip = escHTML(r.router_ip + (r.router_port && r.router_port !== 80 ? ':' + r.router_port : ''));
+      var p = probeMap[r.id];
+      var probeBadge = '';
+      if (p) {
+        if (p.reachable) {
+          var isRec = !!(p.recommended || (recID && r.id === recID));
+          probeBadge = '<span class="pill ' + (isRec ? 'ok' : '') + ' router-probe-pill" title="探测延迟 ' + p.latency_ms + 'ms">' + p.latency_ms + 'ms' + (isRec ? ' · 推荐' : '') + '</span>';
+        } else {
+          probeBadge = '<span class="pill err router-probe-pill" title="' + escHTML(p.error || '不可达') + '">离线</span>';
+        }
+      }
       var actions = r.active
         ? '<span class="pill ok">当前</span>'
         : '<button type="button" class="btn btn-xs" data-router-switch="' + id + '">切换</button>'
@@ -203,9 +239,11 @@ const panelScriptHTML = `<script>
         + '<span class="row-dot' + (r.active ? ' on' : '') + '"></span>'
         + '<span class="row-name" title="' + name + '">' + name + '</span>'
         + '<span class="row-ip" title="路由器地址">' + ip + '</span>'
+        + probeBadge
         + actions
         + '</div>';
     }).join('');
+    box.innerHTML = headHTML + rowsHTML;
   }
 
   function getRoleDisplay(snap) {
@@ -302,6 +340,15 @@ const panelScriptHTML = `<script>
     var settingsRole = $('settingsRoleText');
     if (settingsRole) {
       settingsRole.textContent = '当前权限：' + roleInfo.label;
+    }
+    var pluginPushRow = $('adminPluginPushRow');
+    if (pluginPushRow) {
+      pluginPushRow.classList.toggle('hidden', !(state.paired && state.canWrite));
+    }
+    var rlAdminLink = $('btnRlAllowedAdminLink');
+    if (rlAdminLink && state.rlSnap) {
+      var rlAllowed = Array.isArray(state.rlSnap.allowed_services) ? state.rlSnap.allowed_services.filter(Boolean) : [];
+      rlAdminLink.classList.toggle('hidden', !(rlAllowed.length > 0 && state.canWrite));
     }
     updateAIRoleBadge();
 
@@ -1129,23 +1176,46 @@ const panelScriptHTML = `<script>
     var qWrap = $('rlQuickServicesSection');
     var qTitle = $('rlQuickServicesTitle');
     var qList = $('rlQuickServicesList');
+    var allowPill = $('rlAllowedServicesPill');
+    var allowAdminLink = $('btnRlAllowedAdminLink');
     var svcs = Array.isArray(snap.quick_services) ? snap.quick_services : [];
+    var allowedList = Array.isArray(snap.allowed_services)
+      ? snap.allowed_services.filter(Boolean)
+      : (active && Array.isArray(active.allowed_services) ? active.allowed_services.filter(Boolean) : []);
     if (qWrap && qList) {
-      if (active && svcs.length > 0) {
+      if (active && (svcs.length > 0 || allowedList.length > 0)) {
         qWrap.className = 'rl-quick-wrap';
         if (qTitle) qTitle.textContent = '快捷直达（' + (active.router_name || '当前路由') + '）';
-        qList.innerHTML = svcs.map(function (s) {
-          var sid = escHTML(s.id);
-          var proto = escHTML((s.protocol || 'http').toUpperCase());
-          var label = escHTML(s.name || s.target);
-          var tip = escHTML((s.protocol || 'http') + ' · ' + (s.target || ''));
-          return '<button type="button" class="rl-quick-btn" data-rl-svc="' + sid + '" title="' + tip + '">'
-            + '<span class="rl-quick-proto">' + proto + '</span>'
-            + '<span>' + label + '</span>'
-            + '</button>';
-        }).join('');
+        if (allowPill) {
+          if (allowedList.length > 0) {
+            allowPill.textContent = '限 ' + allowedList.length + ' 项服务';
+            allowPill.title = '团队白名单允许服务：' + allowedList.join('、');
+            allowPill.classList.remove('hidden');
+          } else {
+            allowPill.classList.add('hidden');
+          }
+        }
+        if (allowAdminLink) {
+          allowAdminLink.classList.toggle('hidden', !(allowedList.length > 0 && state.canWrite));
+        }
+        if (svcs.length > 0) {
+          qList.innerHTML = svcs.map(function (s) {
+            var sid = escHTML(s.id);
+            var proto = escHTML((s.protocol || 'http').toUpperCase());
+            var label = escHTML(s.name || s.target);
+            var tip = escHTML((s.protocol || 'http') + ' · ' + (s.target || ''));
+            return '<button type="button" class="rl-quick-btn" data-rl-svc="' + sid + '" title="' + tip + '">'
+              + '<span class="rl-quick-proto">' + proto + '</span>'
+              + '<span>' + label + '</span>'
+              + '</button>';
+          }).join('');
+        } else {
+          qList.innerHTML = '<div class="router-sub">当前白名单下暂无可直达服务</div>';
+        }
       } else {
         qWrap.className = 'rl-quick-wrap hidden';
+        if (allowPill) allowPill.classList.add('hidden');
+        if (allowAdminLink) allowAdminLink.classList.add('hidden');
         qList.innerHTML = '';
       }
     }
@@ -1497,6 +1567,63 @@ const panelScriptHTML = `<script>
   });
 
   $('savedRoutersList').addEventListener('click', async function (ev) {
+    var probeBtn = ev.target.closest('[data-router-probe]');
+    if (probeBtn) {
+      if (state.routerProbing) return;
+      state.routerProbing = true;
+      renderSavedRouters((state.statusSnap && state.statusSnap.saved_routers) || []);
+      try {
+        var pres = await apiJSON('/api/routers/probe');
+        if (pres.ok && pres.data && Array.isArray(pres.data.routers)) {
+          var nextMap = {};
+          pres.data.routers.forEach(function (item) { nextMap[item.id] = item; });
+          state.routerProbeMap = nextMap;
+          state.routerProbeRecommendedID = pres.data.recommended_id || '';
+          if (pres.data.recommended_id) {
+            var best = nextMap[pres.data.recommended_id];
+            setHint($('pairHintText'), '测速完成，推荐：' + (best ? (best.name + '（' + best.latency_ms + 'ms）') : pres.data.recommended_id), 'ok');
+          } else {
+            setHint($('pairHintText'), '测速完成，当前无可达的已保存路由器', 'warn');
+          }
+        } else {
+          setHint($('pairHintText'), (pres.data && pres.data.error) || '多路由测速失败', 'err');
+        }
+      } catch (e) {
+        setHint($('pairHintText'), '测速失败：' + e.message, 'err');
+      } finally {
+        state.routerProbing = false;
+        renderSavedRouters((state.statusSnap && state.statusSnap.saved_routers) || []);
+      }
+      return;
+    }
+    var bestBtn = ev.target.closest('[data-router-select-best]');
+    if (bestBtn) {
+      if (state.routerProbing) return;
+      state.routerProbing = true;
+      renderSavedRouters((state.statusSnap && state.statusSnap.saved_routers) || []);
+      try {
+        var bres = await apiJSON('/api/routers/select-best', { method: 'POST' });
+        if (bres.data && bres.data.probe && Array.isArray(bres.data.probe.routers)) {
+          var bMap = {};
+          bres.data.probe.routers.forEach(function (item) { bMap[item.id] = item; });
+          state.routerProbeMap = bMap;
+          state.routerProbeRecommendedID = bres.data.probe.recommended_id || '';
+        }
+        if (bres.ok) {
+          setHint($('pairHintText'), (bres.data && bres.data.message) || '已切换至最优路由器', 'ok');
+          if (bres.data && bres.data.status) renderStatus(bres.data.status);
+          refreshLanDevices(true);
+        } else {
+          setHint($('pairHintText'), (bres.data && bres.data.error) || '切换最优路由失败', 'err');
+        }
+      } catch (e) {
+        setHint($('pairHintText'), '切换最优路由失败：' + e.message, 'err');
+      } finally {
+        state.routerProbing = false;
+        renderSavedRouters((state.statusSnap && state.statusSnap.saved_routers) || []);
+      }
+      return;
+    }
     var swBtn = ev.target.closest('[data-router-switch]');
     if (swBtn) {
       var id = swBtn.getAttribute('data-router-switch');
@@ -2051,6 +2178,229 @@ const panelScriptHTML = `<script>
     var target = state.optimalAdminUrl || state.routerUrl || 'http://192.168.101.1';
     window.open(target, '_blank', 'noopener');
   });
+
+  if ($('btnRlAllowedAdminLink')) {
+    $('btnRlAllowedAdminLink').addEventListener('click', function () {
+      var rlActive = state.rlSnap && state.rlSnap.active_router;
+      var target = (rlActive && rlActive.webui_url) || state.optimalAdminUrl || state.routerUrl || 'http://192.168.101.1';
+      window.open(target, '_blank', 'noopener');
+    });
+  }
+
+  // P1-4: Local Offline QR Code Pairing (zero external CDN, in-memory BarcodeDetector + Win32 GDI capture)
+  function applyDecodedPairQRText(rawText) {
+    var txt = String(rawText || '').trim();
+    var hintEl = $('pairHintText');
+    if (!txt) {
+      setHint(hintEl, '未在画面中识别到有效配对内容', 'warn');
+      return false;
+    }
+    var parsed = parseSmartPairInput(txt);
+    if (parsed) {
+      if ($('pairRouterIpInput')) $('pairRouterIpInput').value = parsed.ip;
+      if ($('pairCodeInput')) $('pairCodeInput').value = parsed.code;
+      setHint(hintEl, '已识码并填入路由器 (' + parsed.ip + ') 与配对码，点击「配对码绑定」即可完成', 'ok');
+      return true;
+    }
+    var bareCode = normalizeSmartPairCode(txt);
+    if (bareCode) {
+      if ($('pairCodeInput')) $('pairCodeInput').value = bareCode;
+      setHint(hintEl, '已识码并填入配对码 (' + bareCode + ')，确认路由器地址后点击「配对码绑定」', 'ok');
+      return true;
+    }
+    if (isPrivateLanIPv4(txt)) {
+      if ($('pairRouterIpInput')) $('pairRouterIpInput').value = txt;
+      setHint(hintEl, '已识码并填入路由器地址 (' + txt + ')', 'ok');
+      return true;
+    }
+    setHint(hintEl, '已识别二维码内容，但非标准配对串：' + txt.slice(0, 60), 'warn');
+    return false;
+  }
+
+  async function decodePairQRFromBlob(blob) {
+    var hintEl = $('pairHintText');
+    if (!blob) return;
+    if (typeof window.BarcodeDetector !== 'function') {
+      setHint(hintEl, '当前环境不支持自动识码，请直接粘贴配对串或 6 位配对码', 'warn');
+      return;
+    }
+    try {
+      if (typeof window.BarcodeDetector.getSupportedFormats === 'function') {
+        var fmts = await window.BarcodeDetector.getSupportedFormats();
+        if (Array.isArray(fmts) && fmts.indexOf('qr_code') < 0) {
+          setHint(hintEl, '当前环境不支持自动识码，请直接粘贴配对串或 6 位配对码', 'warn');
+          return;
+        }
+      }
+      var detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      var bitmap = null;
+      try {
+        if (typeof window.createImageBitmap === 'function') {
+          bitmap = await window.createImageBitmap(blob);
+          var codes = await detector.detect(bitmap);
+          if (!codes || codes.length === 0) {
+            setHint(hintEl, '未在画面中识别到配对二维码，请确认二维码清晰可见后重试', 'warn');
+            return;
+          }
+          applyDecodedPairQRText(codes[0].rawValue || '');
+        } else {
+          setHint(hintEl, '当前环境不支持自动识码，请直接粘贴配对串或 6 位配对码', 'warn');
+        }
+      } finally {
+        if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+      }
+    } catch (e) {
+      setHint(hintEl, '当前环境不支持自动识码，请直接粘贴配对串或 6 位配对码', 'warn');
+    }
+  }
+
+  if ($('btnPairCaptureQR')) {
+    $('btnPairCaptureQR').addEventListener('click', async function () {
+      var btn = this;
+      var hintEl = $('pairHintText');
+      if (typeof window.BarcodeDetector !== 'function') {
+        setHint(hintEl, '当前环境不支持自动识码，请直接粘贴配对串或 6 位配对码', 'warn');
+        return;
+      }
+      btn.disabled = true;
+      setHint(hintEl, '正在内存态截屏并识别配对二维码...', '');
+      try {
+        var res = await apiJSON('/api/ai/capture-screen', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'full' })
+        });
+        if (!res.ok || !res.data || !res.data.data_url) {
+          setHint(hintEl, (res.data && res.data.error) || '截屏失败，请改用 Ctrl+V 粘贴二维码截图', 'err');
+          return;
+        }
+        var imgResp = await fetch(res.data.data_url);
+        var blob = await imgResp.blob();
+        await decodePairQRFromBlob(blob);
+      } catch (e) {
+        setHint(hintEl, '截屏识码失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if ($('btnPairPickQR') && $('pairQRFileInput')) {
+    $('btnPairPickQR').addEventListener('click', function () {
+      $('pairQRFileInput').click();
+    });
+    $('pairQRFileInput').addEventListener('change', async function () {
+      var f = this.files && this.files[0];
+      this.value = '';
+      if (!f) return;
+      setHint($('pairHintText'), '正在本地识别二维码图片...', '');
+      await decodePairQRFromBlob(f);
+    });
+  }
+
+  document.addEventListener('paste', function (ev) {
+    var pairBox = $('pairDrawerCard');
+    if (!pairBox || pairBox.classList.contains('hidden')) return;
+    if (state.aiOpen) return;
+    if (!ev.clipboardData || !ev.clipboardData.items) return;
+    for (var i = 0; i < ev.clipboardData.items.length; i++) {
+      var item = ev.clipboardData.items[i];
+      if (item && item.type && item.type.indexOf('image/') === 0) {
+        var imgFile = item.getAsFile();
+        if (imgFile) {
+          ev.preventDefault();
+          setHint($('pairHintText'), '已接收粘贴截图，正在本地识别二维码...', '');
+          decodePairQRFromBlob(imgFile);
+          return;
+        }
+      }
+    }
+  });
+
+  // P2-2B: Admin-Only Offline .tar.gz Plugin Package Push
+  function formatPluginBytes(n) {
+    if (!n || n <= 0) return '0 B';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+    return (n / (1024 * 1024)).toFixed(2) + ' MiB';
+  }
+
+  async function uploadOfflinePluginPackage(file) {
+    var hintEl = $('pluginPushHint');
+    var nameEl = $('pluginPushFileName');
+    var pickBtn = $('btnPickPluginPkg');
+    if (!file || state.pluginPushing) return;
+    if (!state.paired || !state.canWrite) {
+      setHint(hintEl, '仅管理员可推送离线插件包', 'err');
+      return;
+    }
+    var fname = String(file.name || '').trim();
+    var lowName = fname.toLowerCase();
+    if (!lowName.endsWith('.tar.gz') && !lowName.endsWith('.tgz')) {
+      setHint(hintEl, '仅支持 .tar.gz 或 .tgz 格式的离线插件包', 'err');
+      return;
+    }
+    if (file.size > 64 * 1024 * 1024) {
+      setHint(hintEl, '插件包体积超过 64 MiB 上限', 'err');
+      return;
+    }
+    state.pluginPushing = true;
+    if (pickBtn) pickBtn.disabled = true;
+    if (nameEl) {
+      nameEl.textContent = fname + ' (' + formatPluginBytes(file.size) + ')';
+      nameEl.title = fname;
+    }
+    setHint(hintEl, '正在计算本地 SHA-256 并推送至路由器预校验接口...', '');
+    try {
+      var fd = new FormData();
+      fd.append('file', file, fname);
+      var resp = await fetch('/api/plugins/push-local', {
+        method: 'POST',
+        body: fd
+      });
+      var data = {};
+      try { data = await resp.json(); } catch (_) {}
+      if (resp.ok && data.ok !== false) {
+        var shaShort = data.sha256 ? (' · SHA256 ' + String(data.sha256).slice(0, 12)) : '';
+        setHint(hintEl, (data.message || '离线插件包已通过路由器预校验并安装完成') + shaShort, 'ok');
+      } else {
+        setHint(hintEl, (data && data.error) || ('推送失败 (HTTP ' + resp.status + ')'), 'err');
+      }
+    } catch (e) {
+      setHint(hintEl, '推送离线插件包失败：' + e.message, 'err');
+    } finally {
+      state.pluginPushing = false;
+      if (pickBtn) pickBtn.disabled = false;
+    }
+  }
+
+  if ($('btnPickPluginPkg') && $('pluginPkgFileInput')) {
+    $('btnPickPluginPkg').addEventListener('click', function () {
+      $('pluginPkgFileInput').click();
+    });
+    $('pluginPkgFileInput').addEventListener('change', function () {
+      var f = this.files && this.files[0];
+      this.value = '';
+      if (f) uploadOfflinePluginPackage(f);
+    });
+  }
+
+  if ($('pluginPushDropzone')) {
+    var dz = $('pluginPushDropzone');
+    dz.addEventListener('dragover', function (ev) {
+      ev.preventDefault();
+      dz.classList.add('dragover');
+    });
+    dz.addEventListener('dragleave', function () {
+      dz.classList.remove('dragover');
+    });
+    dz.addEventListener('drop', function (ev) {
+      ev.preventDefault();
+      dz.classList.remove('dragover');
+      var f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (f) uploadOfflinePluginPackage(f);
+    });
+  }
 
   var updateBarHideTimer = null;
   var updateReloadTimer = null;

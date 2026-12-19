@@ -127,8 +127,8 @@ func TestAIGuardStateSyncsToOwnRoamingActiveAndFullDiagReport(t *testing.T) {
 }
 
 func TestPhase3VersionAndADR016RoamingBoxTokens(t *testing.T) {
-	if AppVersion != "1.3.9" {
-		t.Fatalf("expected AppVersion 1.3.9, got %q", AppVersion)
+	if AppVersion != "1.4.0" {
+		t.Fatalf("expected AppVersion 1.4.0, got %q", AppVersion)
 	}
 	if DBIPAttribution != "IP Geolocation by DB-IP" {
 		t.Fatalf("unexpected DB-IP attribution: %q", DBIPAttribution)

@@ -63,7 +63,8 @@ type RemoteLanRouterProfile struct {
 	RoamingForwardAddr string                  `json:"roaming_forward_addr,omitempty"`
 	RoamingForwardPort int                     `json:"roaming_forward_port,omitempty"`
 	QuickServices      []RemoteLanQuickService `json:"quick_services,omitempty"`
-	ConfigVersion   int                     `json:"config_version"`
+	AllowedServices    []string                `json:"allowed_services,omitempty"`
+	ConfigVersion      int                     `json:"config_version"`
 	Status          string                  `json:"status"`
 	StatusMessage   string                  `json:"status_message,omitempty"`
 	LinkMode        string                  `json:"link_mode,omitempty"`
@@ -87,7 +88,8 @@ type RemoteLanRouterView struct {
 	RoamingForwardAddr string                  `json:"roaming_forward_addr,omitempty"`
 	RoamingForwardPort int                     `json:"roaming_forward_port,omitempty"`
 	QuickServices      []RemoteLanQuickService `json:"quick_services,omitempty"`
-	ConfigVersion   int                     `json:"config_version"`
+	AllowedServices    []string                `json:"allowed_services,omitempty"`
+	ConfigVersion      int                     `json:"config_version"`
 	Status          string                  `json:"status"`
 	StatusMessage   string                  `json:"status_message,omitempty"`
 	LinkMode        string                  `json:"link_mode,omitempty"`
@@ -121,6 +123,7 @@ type RemoteLanStatusSnapshot struct {
 	TrafficMode     string                  `json:"traffic_mode"`
 	AutoConnectLast bool                    `json:"auto_connect_last"`
 	QuickServices   []RemoteLanQuickService `json:"quick_services"`
+	AllowedServices []string                `json:"allowed_services,omitempty"`
 	Notice          string                  `json:"notice,omitempty"`
 	NoticeLevel     string                  `json:"notice_level,omitempty"`
 	UpdatedAt       string                  `json:"updated_at,omitempty"`
@@ -175,11 +178,13 @@ type remoteLanBootstrapRespDTO struct {
 		DNSServers         []string `json:"dns_servers"`
 		RoamingForwardAddr string   `json:"roaming_forward_addr,omitempty"`
 		RoamingForwardPort int      `json:"roaming_forward_port,omitempty"`
+		AllowedServices    []string `json:"allowed_services,omitempty"`
 	} `json:"tunnel"`
 	RoamingForwardAddr string                  `json:"roaming_forward_addr,omitempty"`
 	RoamingForwardPort int                     `json:"roaming_forward_port,omitempty"`
 	QuickServices      []RemoteLanQuickService `json:"quick_services"`
-	ConfigVersion int                     `json:"config_version"`
+	AllowedServices    []string                `json:"allowed_services,omitempty"`
+	ConfigVersion      int                     `json:"config_version"`
 	Code          string                  `json:"code,omitempty"`
 	Error         string                  `json:"error,omitempty"`
 }
@@ -425,6 +430,7 @@ func (m *RemoteLanManager) StatusSnapshot() RemoteLanStatusSnapshot {
 	views := make([]RemoteLanRouterView, 0, len(m.state.Routers))
 	var activeView *RemoteLanRouterView
 	var quickSvcs []RemoteLanQuickService
+	var allowedSvcs []string
 
 	for _, r := range m.state.Routers {
 		isActive := m.state.ActiveRouterID != "" && r.RouterID == m.state.ActiveRouterID && r.Status == RemoteLanStatusConnected
@@ -433,7 +439,10 @@ func (m *RemoteLanManager) StatusSnapshot() RemoteLanStatusSnapshot {
 		if isActive {
 			cp := v
 			activeView = &cp
-			quickSvcs = append([]RemoteLanQuickService(nil), r.QuickServices...)
+			quickSvcs = append([]RemoteLanQuickService(nil), v.QuickServices...)
+			if len(v.AllowedServices) > 0 {
+				allowedSvcs = append([]string(nil), v.AllowedServices...)
+			}
 		}
 	}
 	if quickSvcs == nil {
@@ -450,31 +459,93 @@ func (m *RemoteLanManager) StatusSnapshot() RemoteLanStatusSnapshot {
 		TrafficMode:     m.state.TrafficMode,
 		AutoConnectLast: m.state.AutoConnectLast,
 		QuickServices:   quickSvcs,
+		AllowedServices: allowedSvcs,
 		Notice:          m.notice,
 		NoticeLevel:     m.noticeLevel,
 		UpdatedAt:       m.state.UpdatedAt,
 	}
 }
 
+func normalizeAllowedServices(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func filterQuickServicesByAllowlist(svcs []RemoteLanQuickService, allowed []string) []RemoteLanQuickService {
+	normAllowed := normalizeAllowedServices(allowed)
+	if len(normAllowed) == 0 {
+		out := make([]RemoteLanQuickService, len(svcs))
+		copy(out, svcs)
+		return out
+	}
+	allowSet := make(map[string]struct{}, len(normAllowed))
+	for _, item := range normAllowed {
+		allowSet[strings.ToLower(item)] = struct{}{}
+	}
+	filtered := make([]RemoteLanQuickService, 0, len(svcs))
+	for _, s := range svcs {
+		idKey := strings.ToLower(strings.TrimSpace(s.ID))
+		nameKey := strings.ToLower(strings.TrimSpace(s.Name))
+		targetKey := strings.ToLower(strings.TrimSpace(s.Target))
+		if _, ok := allowSet[idKey]; ok {
+			filtered = append(filtered, s)
+			continue
+		}
+		if nameKey != "" {
+			if _, ok := allowSet[nameKey]; ok {
+				filtered = append(filtered, s)
+				continue
+			}
+		}
+		if targetKey != "" {
+			if _, ok := allowSet[targetKey]; ok {
+				filtered = append(filtered, s)
+				continue
+			}
+		}
+	}
+	return filtered
+}
+
 func toRemoteLanRouterView(r RemoteLanRouterProfile, active bool) RemoteLanRouterView {
-	svcs := make([]RemoteLanQuickService, len(r.QuickServices))
-	copy(svcs, r.QuickServices)
+	allowed := normalizeAllowedServices(r.AllowedServices)
+	svcs := filterQuickServicesByAllowlist(r.QuickServices, allowed)
 	cidrs := make([]string, len(r.AllowedLanCIDRs))
 	copy(cidrs, r.AllowedLanCIDRs)
 	return RemoteLanRouterView{
-		RouterURL:       r.RouterURL,
-		RouterID:        r.RouterID,
-		RouterName:      r.RouterName,
-		VirtualIP:       r.VirtualIP,
-		WebUIURL:        r.WebUIURL,
-		DeviceID:        r.DeviceID,
-		AssignedIP:      r.AssignedIP,
+		RouterURL:          r.RouterURL,
+		RouterID:           r.RouterID,
+		RouterName:         r.RouterName,
+		VirtualIP:          r.VirtualIP,
+		WebUIURL:           r.WebUIURL,
+		DeviceID:           r.DeviceID,
+		AssignedIP:         r.AssignedIP,
 		AllowedLanCIDRs:    cidrs,
 		AllowExitNode:      r.AllowExitNode,
 		RoamingForwardAddr: r.RoamingForwardAddr,
 		RoamingForwardPort: r.RoamingForwardPort,
 		QuickServices:      svcs,
-		ConfigVersion:   r.ConfigVersion,
+		AllowedServices:    allowed,
+		ConfigVersion:      r.ConfigVersion,
 		Status:          r.Status,
 		StatusMessage:   r.StatusMessage,
 		LinkMode:        r.LinkMode,
@@ -795,6 +866,11 @@ func (m *RemoteLanManager) Bootstrap(ctx context.Context, routerID string) error
 	}
 	r.RoamingForwardAddr = fwdAddr
 	r.RoamingForwardPort = fwdPort
+	rawAllowed := parsed.AllowedServices
+	if len(rawAllowed) == 0 && len(parsed.Tunnel.AllowedServices) > 0 {
+		rawAllowed = parsed.Tunnel.AllowedServices
+	}
+	r.AllowedServices = normalizeAllowedServices(rawAllowed)
 	r.QuickServices = append([]RemoteLanQuickService(nil), parsed.QuickServices...)
 	r.ConfigVersion = parsed.ConfigVersion
 	r.LatencyMs = rttMs
@@ -1142,21 +1218,50 @@ func (m *RemoteLanManager) LaunchQuickService(serviceID, protocol, target string
 	target = strings.TrimSpace(target)
 
 	var svcName string
+	m.mu.RLock()
+	var activeAllowed []string
+	var activeAllowedSvcs []RemoteLanQuickService
+	if m.state.ActiveRouterID != "" {
+		if idx := m.findRouterIndexLocked(m.state.ActiveRouterID); idx >= 0 {
+			activeAllowed = normalizeAllowedServices(m.state.Routers[idx].AllowedServices)
+			activeAllowedSvcs = filterQuickServicesByAllowlist(m.state.Routers[idx].QuickServices, activeAllowed)
+		}
+	}
+	m.mu.RUnlock()
+
 	if serviceID != "" {
-		m.mu.RLock()
-		if m.state.ActiveRouterID != "" {
-			if idx := m.findRouterIndexLocked(m.state.ActiveRouterID); idx >= 0 {
-				for _, s := range m.state.Routers[idx].QuickServices {
-					if s.ID == serviceID {
-						protocol = strings.ToLower(strings.TrimSpace(s.Protocol))
-						target = strings.TrimSpace(s.Target)
-						svcName = s.Name
-						break
-					}
+		found := false
+		for _, s := range activeAllowedSvcs {
+			if s.ID == serviceID {
+				protocol = strings.ToLower(strings.TrimSpace(s.Protocol))
+				target = strings.TrimSpace(s.Target)
+				svcName = s.Name
+				found = true
+				break
+			}
+		}
+		if !found && len(activeAllowed) > 0 {
+			return "", fmt.Errorf("该内网服务不在当前团队白名单允许范围内")
+		}
+	} else if len(activeAllowed) > 0 {
+		matched := false
+		for _, s := range activeAllowedSvcs {
+			if strings.EqualFold(strings.TrimSpace(s.Target), target) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			for _, a := range activeAllowed {
+				if strings.EqualFold(a, target) {
+					matched = true
+					break
 				}
 			}
 		}
-		m.mu.RUnlock()
+		if !matched {
+			return "", fmt.Errorf("该内网服务不在当前团队白名单允许范围内")
+		}
 	}
 
 	if protocol == "" || target == "" {

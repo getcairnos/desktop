@@ -1849,6 +1849,118 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
   min-width: 0;
   flex: 1;
 }
+/* P2-2A: Multi-Router Smart Probe Bar */
+.saved-routers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 0 4px;
+}
+.saved-routers-label {
+  font-size: var(--text-badge);
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.saved-routers-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.router-probe-pill {
+  height: 20px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 500;
+}
+/* P1-4: Local Offline QR Pairing Bar */
+.pair-qr-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.pair-qr-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.pair-qr-tip {
+  font-size: var(--text-badge);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+/* P2-3: Team Allowed Services Read-Only Header */
+.rl-quick-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  min-width: 0;
+}
+.rl-quick-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.rl-quick-head .rl-quick-title {
+  margin-bottom: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rl-allow-pill {
+  height: 20px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 500;
+}
+.rl-allow-admin-link {
+  font-size: var(--text-badge);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+/* P2-2B: Admin Offline Plugin Push */
+.plugin-push-block {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.plugin-push-block.hidden { display: none; }
+.plugin-push-dropzone {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-strong);
+  background: var(--input-bg);
+  transition: border-color 0.15s ease, background 0.15s ease;
+  min-width: 0;
+}
+.plugin-push-dropzone.dragover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.plugin-push-file {
+  font-size: var(--text-badge);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
 </style>
 </head>
 `
