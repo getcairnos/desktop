@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, Test & Compliance (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+
+      - name: Run go vet
+        working-directory: app
+        run: go vet ./...
+
+      - name: Run unit tests
+        working-directory: app
+        run: go test -count=1 ./...
+
+      - name: Verify reproducible PE resource generation and build
+        working-directory: app
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          go run ./tools/genrsrc -out rsrc_windows_amd64.syso -ico assets/cairn.ico -manifest assets/CairnHelper.manifest
+          go build -trimpath -ldflags "-H=windowsgui" -o CairnHelper.exe .
+          $ver = (& .\CairnHelper.exe --version 2>&1 | Out-String).Trim()
+          Write-Host "Built CairnHelper.exe --version: $ver"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($ver)) {
+            throw "CairnHelper.exe --version check failed"
+          }
+          Remove-Item -Path .\CairnHelper.exe -Force
+
+      - name: Run pure-white compliance and dry-run release check
+        run: |
+          .\scripts\release_pure_desktop.ps1 -DryRun -RegenerateRsrc

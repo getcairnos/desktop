@@ -38,6 +38,17 @@ go build -trimpath -ldflags "-s -w -H=windowsgui" -o ..\dist\CairnHelper.exe .
 - Windows 10 / Windows 11（64 位 x86_64）
 - 建议与局域网内的成蹊（CairnOS）AI 路由器配合使用
 
+### 代码签名策略（Code Signing Policy）
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- 详细签名范围、GitHub Actions 托管构建溯源、团队审批角色与安全隐私承诺请参阅 [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md)。
+- 安全漏洞披露请遵循 [SECURITY.md](./SECURITY.md)。
+
+### 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。
+
 ---
 
 <a id="english"></a>
@@ -75,3 +86,14 @@ go build -trimpath -ldflags "-s -w -H=windowsgui" -o ..\dist\CairnHelper.exe .
 
 - Windows 10 / Windows 11 (64-bit x86_64)
 - Designed to pair with a CairnOS AI Router on your local network
+
+### Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- All official Windows release binaries (`CairnHelper.exe`) are built automatically from public source code on GitHub-hosted runners. See [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md) for full signing scope, build provenance, team roles, and security commitments.
+- To report a security vulnerability, please follow [SECURITY.md](./SECURITY.md).
+
+### License
+
+This project is open source and licensed under the [MIT License](./LICENSE).
