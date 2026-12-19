@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -131,6 +132,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/anti-risk/alerts", wp.handleAntiRiskAlerts)
 	mux.HandleFunc("/api/anti-risk/snooze", wp.handleAntiRiskSnooze)
 	mux.HandleFunc("/api/anti-risk/dismiss", wp.handleAntiRiskDismiss)
+	mux.HandleFunc("/api/anti-risk/clean-hosts", wp.handleAntiRiskCleanHosts)
 	mux.HandleFunc("/api/ai/chat", wp.handleAIChat)
 	mux.HandleFunc("/api/ai/capture-screen", wp.handleAICaptureScreen)
 	mux.HandleFunc("/api/ai/plan/confirm", wp.handleAIPlanConfirm)
@@ -926,6 +928,38 @@ func (wp *WebPanelServer) handleAntiRiskDismiss(w http.ResponseWriter, r *http.R
 		"ok":     true,
 		"id":     strings.TrimSpace(req.ID),
 		"alerts": wp.app.GetAntiRiskAlerts(),
+	})
+}
+
+func (wp *WebPanelServer) handleAntiRiskCleanHosts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
+	}
+	res, err := wp.app.CleanHostsConflicts()
+	if err != nil {
+		code := http.StatusBadRequest
+		cancelled := false
+		if errors.Is(err, ErrHostsCleanOpInProgress) {
+			code = http.StatusConflict
+		} else if errors.Is(err, ErrHostsCleanElevationCancelled) {
+			cancelled = true
+		}
+		writeJSON(w, code, map[string]any{
+			"ok":        false,
+			"cancelled": cancelled,
+			"error":     err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": res.Message,
+		"result":  res,
+		"alerts":  wp.app.GetAntiRiskAlerts(),
 	})
 }
 

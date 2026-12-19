@@ -590,12 +590,16 @@ const panelScriptHTML = `<script>
       btns.push('<button type="button" class="btn btn-xs" data-local-jump="' + escHTML(adminTarget) + '">前往路由器配置 ↗</button>');
     } else if (key === 'dns') {
       var servers = Array.isArray(conflicts.dns_servers) ? conflicts.dns_servers.join(', ') : '';
-      if (conflicts.dns_bypass || (conflicts.hosts_file && conflicts.hosts_file.has_ai_override)) {
+      var hasHostsOverride = !!(conflicts.hosts_file && conflicts.hosts_file.has_ai_override);
+      if (conflicts.dns_bypass || hasHostsOverride) {
         msg = 'DNS 异常：' + (conflicts.dns_bypass ? ('当前 DNS（' + (servers || '非路由') + '）未指向路由器') : 'hosts 文件存在 AI 域名覆盖') + '。';
       } else {
         msg = '本机 DNS 正常' + (servers ? ('（' + servers + '）') : '') + '。';
       }
-      btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/flush-dns">刷新 DNS 缓存</button>');
+      if (hasHostsOverride) {
+        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/anti-risk/clean-hosts">清理冲突 hosts（需授权）</button>');
+      }
+      btns.push('<button type="button" class="btn btn-xs' + (hasHostsOverride ? '' : ' btn-primary') + '" data-local-repair="/api/flush-dns">刷新 DNS 缓存</button>');
     } else if (key === 'proxy') {
       var sp = conflicts.system_proxy || {};
       var ep = conflicts.env_proxy || {};
@@ -1989,7 +1993,8 @@ const panelScriptHTML = `<script>
             setHint($('antiRiskHint'), (rres.data && rres.data.message) || '操作已完成', 'ok');
             await refreshSecurityAndRepair();
           } else {
-            setHint($('antiRiskHint'), (rres.data && rres.data.error) || '修复失败', 'err');
+            var hintKind = (rres.data && rres.data.cancelled) ? 'warn' : 'err';
+            setHint($('antiRiskHint'), (rres.data && rres.data.error) || '修复失败', hintKind);
           }
         } catch (e) {
           setHint($('antiRiskHint'), '修复失败：' + e.message, 'err');
@@ -2031,7 +2036,8 @@ const panelScriptHTML = `<script>
             setHint($('localStatusHint'), (rres.data && (rres.data.message || rres.data.output)) || '操作已完成', 'ok');
             await refreshSecurityAndRepair();
           } else {
-            setHint($('localStatusHint'), (rres.data && rres.data.error) || '操作失败', 'err');
+            var localHintKind = (rres.data && rres.data.cancelled) ? 'warn' : 'err';
+            setHint($('localStatusHint'), (rres.data && rres.data.error) || '操作失败', localHintKind);
           }
         } catch (e) {
           setHint($('localStatusHint'), '操作失败：' + e.message, 'err');

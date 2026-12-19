@@ -28,6 +28,7 @@ func main() {
 	installRoamingSvcAlias := flag.Bool("install-roaming-svc", false, "注册并启动 CairnRoamingSvc 轻量系统服务（需管理员权限，简写）")
 	uninstallRoamingService := flag.Bool("uninstall-roaming-service", false, "停止并彻底卸载 CairnRoamingSvc 轻量系统服务（需管理员权限）")
 	uninstallRoamingSvcAlias := flag.Bool("uninstall-roaming-svc", false, "停止并彻底卸载 CairnRoamingSvc 轻量系统服务（需管理员权限，简写）")
+	cleanHostsConflicts := flag.Bool("clean-hosts-conflicts", false, "内部提权参数：备份并注释本机 hosts 中的 AI 域名冲突条目后退出（需管理员权限）")
 	routerIP := flag.String("router-ip", DefaultRouterIP, "成蹊路由器局域网 IP")
 	routerPort := flag.Int("router-port", DefaultRouterPort, "成蹊路由器端口")
 	flag.Parse()
@@ -47,6 +48,14 @@ func main() {
 	if *uninstallRoamingService || *uninstallRoamingSvcAlias {
 		if err := UninstallRoamingServiceDirect(); err != nil {
 			fmt.Fprintf(os.Stderr, "卸载服务失败: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *cleanHostsConflicts {
+		if _, err := CleanSystemHostsConflictsDirect(); err != nil {
+			fmt.Fprintf(os.Stderr, "清理冲突 hosts 失败: %v\n", err)
 			os.Exit(1)
 		}
 		return

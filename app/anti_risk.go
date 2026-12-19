@@ -251,11 +251,36 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 	// 4. DNS bypass / Hosts AI override conflict
 	if in.LocalConflicts.DNSBypass || in.LocalConflicts.HostsFile.HasAIOverride {
 		var reasons []string
-		if in.LocalConflicts.DNSBypass {
-			reasons = append(reasons, fmt.Sprintf("当前网卡 DNS（%s）未指向成蹊路由器", strings.Join(in.LocalConflicts.DNSServers, ", ")))
-		}
+		var actions []AntiRiskCardAction
 		if in.LocalConflicts.HostsFile.HasAIOverride {
 			reasons = append(reasons, fmt.Sprintf("hosts 文件包含 AI 域名覆盖（%s）", strings.Join(in.LocalConflicts.HostsOverrideDomains, ", ")))
+			actions = append(actions, AntiRiskCardAction{
+				ID:       "clean_hosts_conflicts",
+				Label:    "清理冲突 hosts（需授权）",
+				Kind:     "repair",
+				Endpoint: "/api/anti-risk/clean-hosts",
+			})
+		}
+		if in.LocalConflicts.DNSBypass {
+			reasons = append(reasons, fmt.Sprintf("当前网卡 DNS（%s）未指向成蹊路由器", strings.Join(in.LocalConflicts.DNSServers, ", ")))
+			actions = append(actions, AntiRiskCardAction{
+				ID:       "flush_dns",
+				Label:    "刷新本机 DNS 缓存",
+				Kind:     "repair",
+				Endpoint: "/api/flush-dns",
+			})
+		}
+		if len(actions) == 0 {
+			actions = append(actions, AntiRiskCardAction{
+				ID:       "flush_dns",
+				Label:    "刷新本机 DNS 缓存",
+				Kind:     "repair",
+				Endpoint: "/api/flush-dns",
+			})
+		}
+		guidance := "建议将网卡 DNS 恢复为自动获取（DHCP）或指向成蹊路由器 IP，并刷新本机 DNS 缓存。"
+		if in.LocalConflicts.HostsFile.HasAIOverride {
+			guidance = "点击下方「清理冲突 hosts（需授权）」将在系统授权后自动备份原 hosts 文件、仅注释冲突 AI 域名并刷新本机 DNS 缓存，无需手动敲命令行。"
 		}
 		rawCards = append(rawCards, AntiRiskAlertCard{
 			ID:              "local:dns_hosts",
@@ -263,18 +288,11 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 			Severity:        severityWithRiskApps("warn", hasRiskApps),
 			Title:           "检测到 DNS 旁路或 hosts 域名劫持",
 			RiskExplanation: strings.Join(reasons, "；") + "，可能导致 AI 域名解析偏离成蹊智能 DNS 分流。",
-			Guidance:        "建议将网卡 DNS 恢复为自动获取（DHCP）或指向成蹊路由器 IP，并清理过期 hosts 条目后刷新本机 DNS 缓存。",
+			Guidance:        guidance,
 			ActiveRiskApps:  riskApps,
 			Ecosystems:      ecosystems,
-			Actions: []AntiRiskCardAction{
-				{
-					ID:       "flush_dns",
-					Label:    "刷新本机 DNS 缓存",
-					Kind:     "repair",
-					Endpoint: "/api/flush-dns",
-				},
-			},
-			CreatedAt: nowStr,
+			Actions:         actions,
+			CreatedAt:       nowStr,
 		})
 	}
 

@@ -181,6 +181,45 @@ func DetectVpnAdapters(adapters []AdapterItem) VpnTunCheck {
 	}
 }
 
+func isHostsBlockIP(ip string) bool {
+	s := strings.TrimSpace(ip)
+	return s == "127.0.0.1" || s == "0.0.0.0" || s == "::1" || s == "::"
+}
+
+func isBrowserUpdateHostsDomain(domain string) bool {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	switch d {
+	case "update.googleapis.com",
+		"dl.google.com",
+		"clients2.google.com",
+		"clients2.googleusercontent.com",
+		"edgedl.me.gvt1.com",
+		"tools.google.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAIConflictHostsEntry(ip, domain string) bool {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if d == "" {
+		return false
+	}
+	if isHostsBlockIP(ip) && isBrowserUpdateHostsDomain(d) {
+		return false
+	}
+	return aiDomainRegex.MatchString(d)
+}
+
+func DefaultSystemHostsPath() string {
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	return filepath.Join(sysRoot, "System32", "drivers", "etc", "hosts")
+}
+
 func ParseHostsContent(path, content string) HostsFileCheck {
 	out := HostsFileCheck{
 		Path:              path,
@@ -206,7 +245,7 @@ func ParseHostsContent(path, content string) HostsFileCheck {
 		out.ActiveEntryCount++
 		ip := fields[0]
 		for _, dom := range fields[1:] {
-			if aiDomainRegex.MatchString(dom) {
+			if isAIConflictHostsEntry(ip, dom) {
 				out.AIDomainOverrides = append(out.AIDomainOverrides, HostsOverride{
 					IP:     ip,
 					Domain: dom,
@@ -221,11 +260,7 @@ func ParseHostsContent(path, content string) HostsFileCheck {
 func CheckHostsFile(customPath string) HostsFileCheck {
 	hostsPath := customPath
 	if hostsPath == "" {
-		sysRoot := os.Getenv("SystemRoot")
-		if sysRoot == "" {
-			sysRoot = `C:\Windows`
-		}
-		hostsPath = filepath.Join(sysRoot, "System32", "drivers", "etc", "hosts")
+		hostsPath = DefaultSystemHostsPath()
 	}
 	data, err := os.ReadFile(hostsPath)
 	if err != nil {

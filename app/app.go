@@ -70,6 +70,7 @@ type AppController struct {
 	aiGuard                *RoamingAIGuardEngine
 	wfpPushMu              sync.Mutex
 	roamingSvcOpBusy       atomic.Bool
+	hostsCleanOpBusy       atomic.Bool
 	startupRoamingPrompted atomic.Bool
 	remoteLan     *RemoteLanManager
 	selfUpdate    *SelfUpdateManager
@@ -2150,6 +2151,23 @@ func (a *AppController) DismissAntiRiskAlert(id string) {
 		return
 	}
 	a.antiRisk.Dismiss(id)
+}
+
+func (a *AppController) CleanHostsConflicts() (HostsCleanResult, error) {
+	if !a.hostsCleanOpBusy.CompareAndSwap(false, true) {
+		return HostsCleanResult{}, ErrHostsCleanOpInProgress
+	}
+	defer a.hostsCleanOpBusy.Store(false)
+
+	if err := cleanHostsConflictsElevatedFn(); err != nil {
+		return HostsCleanResult{}, err
+	}
+	return HostsCleanResult{
+		OK:             true,
+		DNSFlushed:     true,
+		CleanedDomains: []string{},
+		Message:        "已备份原 hosts 文件、注释冲突 AI 域名条目并刷新本机 DNS 缓存。",
+	}, nil
 }
 
 func (a *AppController) SyncEnvMode(ctx context.Context, mode EnvSyncMode) EnvSyncApplyResult {
