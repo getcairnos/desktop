@@ -829,7 +829,7 @@ const panelScriptHTML = `<script>
         if (btnInstallSvc) btnInstallSvc.title = repairTip;
       } else {
         setPill(svcBadge, '未开启', '');
-        if (svcRow) svcRow.title = '仅笔记本出差或休眠唤醒时需要，固定台式机无需开启';
+        if (svcRow) svcRow.title = '在成蹊路由器同一局域网内无需开启，仅外出离网使用时需要';
         if (btnInstallSvc) btnInstallSvc.title = '点击后在系统管理员授权弹窗中点「是」即可开启';
       }
     }

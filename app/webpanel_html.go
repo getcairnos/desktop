@@ -310,12 +310,12 @@ const panelBodyHTML = `<body>
           </div>
           <span class="pill" id="busStatePill">未连接</span>
         </div>
-        <div class="toggle-row roaming-svc-block" id="roamingServiceActionRow" title="Windows 后台防抢跑护航服务（CairnRoamingSvc）：仅笔记本出差或休眠唤醒时需要，固定台式机无需开启">
+        <div class="toggle-row roaming-svc-block" id="roamingServiceActionRow" title="Windows 后台防抢跑护航服务（CairnRoamingSvc）：在成蹊路由器同一局域网内无需开启，仅外出离网使用时需要">
           <div class="roaming-svc-head">
             <div class="toggle-label">出差防抢跑系统服务</div>
             <span class="pill" id="roamingSvcStatusBadge">未开启</span>
           </div>
-          <div class="toggle-desc roaming-svc-desc" id="roamingSvcSettingsDesc">仅笔记本出差或休眠唤醒时需要，固定台式机无需开启</div>
+          <div class="toggle-desc roaming-svc-desc" id="roamingSvcSettingsDesc">在成蹊路由器同一局域网内无需开启，仅外出离网使用时需要</div>
           <div class="roaming-svc-actions">
             <button type="button" class="btn btn-xs" id="btnInstallRoamingSvc" title="点击后在系统管理员授权弹窗中点「是」即可开启">按需开启</button>
             <button type="button" class="btn btn-xs btn-subtle-danger hidden" id="btnUninstallRoamingSvc" title="停用并彻底清理 CairnRoamingSvc 系统服务与防火墙规则">卸载服务</button>
@@ -356,7 +356,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill">v1.3.6</span>
+        <span class="brand-ver" id="helperVersionPill">v1.3.7</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

@@ -164,8 +164,8 @@ func TestAwayAIPromptDismissEndpointAndPersistence(t *testing.T) {
 	defer app.Shutdown()
 
 	snap := app.StatusSnapshot()
-	if snap.Version != "1.3.6" {
-		t.Fatalf("expected AppVersion 1.3.6, got %q", snap.Version)
+	if snap.Version != "1.3.7" {
+		t.Fatalf("expected AppVersion 1.3.7, got %q", snap.Version)
 	}
 	if snap.OnCairnLAN {
 		t.Fatalf("expected on_cairn_lan=false when disconnected")
@@ -280,10 +280,14 @@ func TestWebPanelV134NoviceUXAndSingleSourceOfTruth(t *testing.T) {
 		`id="btnInstallRoamingSvc"`,
 		`id="btnUninstallRoamingSvc"`,
 		`卸载服务`,
+		`在成蹊路由器同一局域网内无需开启，仅外出离网使用时需要`,
 	} {
 		if !strings.Contains(settingsPane, requiredInSettings) {
 			t.Fatalf("Tab 3 (#paneSettings) missing required single-source-of-truth element %q", requiredInSettings)
 		}
+	}
+	if strings.Contains(html, `仅笔记本出差或休眠唤醒时需要，固定台式机无需开启`) {
+		t.Fatalf("stale roaming service desktop/laptop copy must be replaced in v1.3.7")
 	}
 
 	// JS must use human-friendly connected subtitle and wire dismiss API.

@@ -52,25 +52,28 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 		}
 	}
 
-	// 2. ADR-016 / Browser Extension v3.6.23 Light + Dark CSS tokens & 3-tier typography
+	// 2. ADR-016 / v1.3.7 Crisp DirectWrite Light + Dark CSS tokens & 3-tier typography
 	for _, tok := range []string{
+		`--font-sans: "Segoe UI", "Microsoft YaHei UI"`,
+		`text-rendering: optimizeLegibility;`,
 		`--text-title: 14px;`,
-		`--text-action: 12.5px;`,
-		`--text-body: 12px;`,
-		`--text-badge: 11px;`,
+		`--text-action: 13px;`,
+		`--text-body: 12.5px;`,
+		`--text-badge: 11.5px;`,
 		`--h-pill: 22px;`,
 		`--h-btn: 34px;`,
 		`--radius: 10px;`,
-		`--radius-md: 6px;`,
-		`--bg: #f1f5f9;`,
-		`--topbar-bg: rgba(255,255,255,0.96);`,
+		`--radius-md: 7px;`,
+		`--bg: #edf1f7;`,
+		`--topbar-bg: rgba(248, 250, 252, 0.96);`,
 		`--card: #ffffff;`,
 		`--card-alt: #f8fafc;`,
-		`--border: #e2e8f0;`,
-		`--border-strong: #cbd5e1;`,
-		`--text: #0f172b;`,
-		`--text-2: #2d384d;`,
-		`--muted: #526075;`,
+		`--border: rgba(15, 23, 42, 0.09);`,
+		`--border-strong: rgba(15, 23, 42, 0.16);`,
+		`--divider: rgba(15, 23, 42, 0.08);`,
+		`--text: #0f172a;`,
+		`--text-2: #334155;`,
+		`--muted: #64748b;`,
 		`--primary: #2563eb;`,
 		`--primary-btn: #2563eb;`,
 		`--primary-hover: #1d4ed8;`,
@@ -80,31 +83,35 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 		`--amber-text: #b45309;`,
 		`--red: #e5484d;`,
 		`--red-text: #b91c1c;`,
-		`--btn-sec-bg: #f8fafc;`,
+		`--btn-sec-bg: #ffffff;`,
 		`--input-bg: #ffffff;`,
 		`html[data-theme="dark"]`,
 		`html:not([data-theme="light"])`,
-		`--bg: #070708;`,
-		`--topbar-bg: rgba(13,15,20,0.94);`,
-		`--card: #111318;`,
-		`--card-alt: #191d26;`,
-		`--border: #283042;`,
-		`--border-strong: #374158;`,
-		`--text: #ffffff;`,
-		`--text-2: #e2e8f0;`,
-		`--muted: #b4bed2;`,
-		`--primary: #4d8eff;`,
+		`--bg: #0b0f17;`,
+		`--topbar-bg: rgba(15, 20, 30, 0.96);`,
+		`--card: #131a26;`,
+		`--card-alt: #182030;`,
+		`--border: rgba(148, 163, 184, 0.16);`,
+		`--border-strong: rgba(148, 163, 184, 0.28);`,
+		`--divider: rgba(148, 163, 184, 0.12);`,
+		`--text: #f3f6fb;`,
+		`--text-2: #cbd5e1;`,
+		`--muted: #94a3b8;`,
+		`--primary: #5b9bff;`,
 		`--primary-btn: #2f71e3;`,
-		`--primary-hover: #6fa6ff;`,
+		`--primary-hover: #4b8ff8;`,
 		`--green-text: #57c26c;`,
 		`--amber-text: #ffc53d;`,
-		`--red-text: #ff6369;`,
-		`--btn-sec-bg: #1c212c;`,
-		`--input-bg: #09090b;`,
+		`--red-text: #ff6b70;`,
+		`--btn-sec-bg: #1c2536;`,
+		`--input-bg: #0d131d;`,
 	} {
 		if !strings.Contains(html, tok) {
-			t.Fatalf("P0-3 CSS missing required ADR-016 token %q", tok)
+			t.Fatalf("P0-3 CSS missing required ADR-016/v1.3.7 token %q", tok)
 		}
+	}
+	if strings.Contains(html, `-webkit-font-smoothing: antialiased`) {
+		t.Fatalf("v1.3.7 CSS must not set -webkit-font-smoothing: antialiased (causes thin/blurry CJK text on Windows ClearType)")
 	}
 
 	// 3. First-paint Zero-CLS / Anti-FOUC synchronous script in <head>
