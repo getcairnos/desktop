@@ -164,8 +164,8 @@ func TestAwayAIPromptDismissEndpointAndPersistence(t *testing.T) {
 	defer app.Shutdown()
 
 	snap := app.StatusSnapshot()
-	if snap.Version != "1.3.4" {
-		t.Fatalf("expected AppVersion 1.3.4, got %q", snap.Version)
+	if snap.Version != "1.3.5" {
+		t.Fatalf("expected AppVersion 1.3.5, got %q", snap.Version)
 	}
 	if snap.OnCairnLAN {
 		t.Fatalf("expected on_cairn_lan=false when disconnected")
@@ -288,7 +288,7 @@ func TestWebPanelV134NoviceUXAndSingleSourceOfTruth(t *testing.T) {
 
 	// JS must use human-friendly connected subtitle and wire dismiss API.
 	for _, mustJS := range []string{
-		`已就绪，正常使用即可（关闭窗口会在右下角安静运行）`,
+		`已就绪，正常上网即可（关闭窗口会在右下角安静运行）`,
 		`/api/roaming/away-prompt/dismiss`,
 		`function updateRoamingCardVisibility()`,
 		`function renderAwayAIPrompt(prompt)`,

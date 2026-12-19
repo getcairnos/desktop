@@ -182,6 +182,7 @@ const panelBodyHTML = `<body>
           <span class="section-title">本机运行状态</span>
           <span class="pill" id="localOverallPill">检测中</span>
         </div>
+        <div class="local-guide-tip" id="localStatusGuide">正在检测本机网络环境...</div>
         <div class="status-pills-grid" id="localStatusPills" role="group" aria-label="本机五项核心状态">
           <button type="button" class="pill status-pill" id="pillLocalRouter" data-status-key="router" title="点击查看路由器连通与内网指纹校验详情">
             <span class="status-dot"></span><span>路由连通</span>
@@ -224,6 +225,9 @@ const panelBodyHTML = `<body>
         <div class="compact-list" id="lanDevicesList">
           <div class="router-sub">连接路由器后将展示可交互的在线设备</div>
         </div>
+        <button type="button" class="collapse-toggle hidden" id="lanDevicesExpandToggle" aria-expanded="false">
+          <span id="lanDevicesExpandText">展开全部 (0) ▾</span>
+        </button>
         <button type="button" class="collapse-toggle hidden" id="otherDevicesToggle">
           <span id="otherDevicesToggleText">其他局域网终端 (0) ▾</span>
         </button>
@@ -247,14 +251,12 @@ const panelBodyHTML = `<body>
       </section>
       </div>
 
-      <!-- Tab 3: 设置（外观主题 + 本机桥接与偏好 + 角色与可逆修复备份 + 检查更新） -->
+      <!-- Tab 3: 设置（面向新手小白：常规设置 3 项 + 默认折叠的高级设置与系统服务） -->
       <div class="tab-pane" id="paneSettings" data-pane="settings" role="tabpanel" aria-labelledby="btnTabSettings">
       <section class="section-card" id="popoverPrefsCard">
         <div class="section-head">
-          <span class="section-title">偏好与本机桥接</span>
-          <span class="pill" id="busStatePill">离线</span>
+          <span class="section-title">常规设置</span>
         </div>
-        <div class="router-sub" id="busDetailText" style="margin-bottom:6px">工具总线就绪后，可在路由器后台统一操控本机协同能力。</div>
 
         <div class="toggle-row">
           <div>
@@ -271,7 +273,7 @@ const panelBodyHTML = `<body>
         <div class="toggle-row">
           <div>
             <div class="toggle-label">开机自动启动</div>
-            <div class="toggle-desc">登录 Windows 后静默驻留系统托盘</div>
+            <div class="toggle-desc">开机后在右下角静默运行，随时保护网络</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="chkAutoStart">
@@ -280,29 +282,37 @@ const panelBodyHTML = `<body>
         </div>
         <div class="toggle-row">
           <div>
-            <div class="toggle-label">开机自动连接上次路由器</div>
-            <div class="toggle-desc">启动电脑助手后自动恢复上次异地组网连接</div>
-          </div>
-          <label class="switch">
-            <input type="checkbox" id="chkRemoteLanAutoConnect">
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="toggle-row">
-          <div>
-            <div class="toggle-label">免打扰通知</div>
-            <div class="toggle-desc">静音非紧急气泡，点击系统通知直达路由器后台</div>
+            <div class="toggle-label">免打扰模式</div>
+            <div class="toggle-desc">关闭常规气泡提醒，仅保留重要异常通知</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="chkMuteNotif">
             <span class="slider"></span>
           </label>
         </div>
+        <div class="msg-hint" id="settingsHint"></div>
+      </section>
+
+      <button type="button" class="roaming-collapse-link" id="settingsAdvancedToggle" aria-expanded="false" aria-controls="popoverAdvancedSettingsCard">
+        <span id="settingsAdvancedToggleText">高级设置与系统服务 ▸</span>
+      </button>
+
+      <section class="section-card hidden" id="popoverAdvancedSettingsCard">
+        <div class="section-head">
+          <span class="section-title">高级设置与系统服务</span>
+        </div>
+        <div class="toggle-row">
+          <div style="min-width:0;flex:1">
+            <div class="toggle-label">路由器协同状态</div>
+            <div class="toggle-desc" id="busDetailText">连接成蹊路由器后，可在路由器后台统一管理本机协同能力</div>
+          </div>
+          <span class="pill" id="busStatePill">未连接</span>
+        </div>
         <div class="toggle-row" id="roamingServiceActionRow" title="Windows 后台防抢跑护航服务（CairnRoamingSvc）：离家出差或电脑休眠唤醒时自动保护 AI 账号不直连泄露">
           <div style="min-width:0;flex:1">
             <div class="toggle-label roaming-svc-title">
               <span class="row-dot" id="roamingSvcStatusDot"></span>
-              <span>防抢跑护航服务</span>
+              <span>出差防抢跑系统服务</span>
               <span class="pill" id="roamingSvcStatusBadge">未开启</span>
             </div>
             <div class="toggle-desc" id="roamingSvcSettingsDesc">离家出差或休眠唤醒时自动保护 AI 账号不直连泄露</div>
@@ -312,27 +322,36 @@ const panelBodyHTML = `<body>
             <button type="button" class="btn btn-xs btn-ghost-danger hidden" id="btnUninstallRoamingSvc" title="停用并彻底清理 CairnRoamingSvc 系统服务与防火墙规则">停用并卸载</button>
           </div>
         </div>
-        <div class="toggle-row" id="repairBackupRow">
-          <div style="min-width:0">
-            <div class="toggle-label" id="settingsRoleText">当前权限：待配对</div>
-            <div class="toggle-desc" id="repairBackupSummary">暂无代理修复备份</div>
+        <div class="toggle-row">
+          <div style="min-width:0;flex:1">
+            <div class="toggle-label">启动后自动恢复上次异地连接</div>
+            <div class="toggle-desc">打开电脑助手时自动重连上次保存的异地网络</div>
           </div>
-          <button type="button" class="btn btn-xs hidden" id="btnSettingsRestoreBackup">还原代理备份</button>
+          <label class="switch">
+            <input type="checkbox" id="chkRemoteLanAutoConnect">
+            <span class="slider"></span>
+          </label>
         </div>
-        <div class="msg-hint" id="settingsHint"></div>
+        <div class="toggle-row" id="repairBackupRow">
+          <div style="min-width:0;flex:1">
+            <div class="toggle-label" id="settingsRoleText">当前权限：待配对</div>
+            <div class="toggle-desc hidden" id="repairBackupSummary"></div>
+          </div>
+          <button type="button" class="btn btn-xs hidden" id="btnSettingsRestoreBackup">还原配置备份</button>
+        </div>
       </section>
-
-      <div class="footer-meta">
-        <span id="hostIdentityText">本机静默桥接</span>
-        <div class="footer-right">
-          <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
-          <span class="status-sep" id="adminLinkSep">·</span>
-          <span class="brand-ver" id="helperVersionPill">v1.3.4</span>
-          <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
-        </div>
-      </div>
       </div>
     </div>
+    <footer class="popover-footer" id="popoverFooter">
+      <div class="footer-left">
+        <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
+      </div>
+      <div class="footer-right">
+        <span class="brand-ver" id="helperVersionPill">v1.3.5</span>
+        <span class="status-sep">·</span>
+        <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
+      </div>
+    </footer>
     <!-- 防风控安全提醒处理抽屉（壳内覆盖层，默认 hidden，点击顶部单行告警条“查看处理”展开） -->
     <section class="ai-drawer risk-drawer hidden" id="riskAlertDrawer" role="dialog" aria-modal="true" aria-labelledby="riskDrawerTitle">
       <header class="ai-drawer-head">

@@ -21,13 +21,18 @@ var (
 	modShell32        = syscall.NewLazyDLL("shell32.dll")
 	procShellExecuteW = modShell32.NewProc("ShellExecuteW")
 
-	procEnumWindows      = modUser32.NewProc("EnumWindows")
-	procGetWindowTextW   = modUser32.NewProc("GetWindowTextW")
-	procGetClassNameW    = modUser32.NewProc("GetClassNameW")
-	procIsWindowVisible  = modUser32.NewProc("IsWindowVisible")
-	procIsIconic         = modUser32.NewProc("IsIconic")
-	procShowWindow       = modUser32.NewProc("ShowWindow")
-	procBringWindowToTop = modUser32.NewProc("BringWindowToTop")
+	procEnumWindows           = modUser32.NewProc("EnumWindows")
+	procGetWindowTextW        = modUser32.NewProc("GetWindowTextW")
+	procGetClassNameW         = modUser32.NewProc("GetClassNameW")
+	procIsWindowVisible       = modUser32.NewProc("IsWindowVisible")
+	procIsIconic              = modUser32.NewProc("IsIconic")
+	procShowWindow            = modUser32.NewProc("ShowWindow")
+	procBringWindowToTop      = modUser32.NewProc("BringWindowToTop")
+	procSystemParametersInfoW = modUser32.NewProc("SystemParametersInfoW")
+	procGetDpiForSystem       = modUser32.NewProc("GetDpiForSystem")
+	procGetDC                 = modUser32.NewProc("GetDC")
+	procReleaseDC             = modUser32.NewProc("ReleaseDC")
+	procGetDeviceCaps         = modGdi32.NewProc("GetDeviceCaps")
 )
 
 const (
@@ -36,8 +41,20 @@ const (
 	singleMutexName                = "Local\\CairnHelper_SingleInstance_v1"
 
 	swRestore           = 9
-	PanelWindowSizeFlag = "--window-size=460,680"
+	spiGetWorkArea      = 0x0030
+	logPixelsX          = 88
+	defaultSystemDPI    = 96
+	PanelWindowWidth    = 436
+	PanelWindowHeight   = 580
+	PanelWindowSizeFlag = "--window-size=436,580"
 )
+
+type winWorkAreaRect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
 
 // AcquireSingleInstance creates a named Win32 mutex.
 // If another instance is already running, it wakes that instance to open its Web panel and returns (0, false).
@@ -109,13 +126,88 @@ func findPanelAppBrowser() string {
 	return ""
 }
 
+func getPrimarySystemDPI() int {
+	if err := procGetDpiForSystem.Find(); err == nil {
+		dpi, _, _ := procGetDpiForSystem.Call()
+		if dpi >= 72 && dpi <= 960 {
+			return int(dpi)
+		}
+	}
+	hdc, _, _ := procGetDC.Call(0)
+	if hdc != 0 {
+		defer procReleaseDC.Call(0, hdc)
+		dpi, _, _ := procGetDeviceCaps.Call(hdc, logPixelsX)
+		if dpi >= 72 && dpi <= 960 {
+			return int(dpi)
+		}
+	}
+	return defaultSystemDPI
+}
+
+// computeCenteredWindowPosition converts a primary monitor work area (in pixels matching
+// the current process DPI awareness) into 96-DPI logical pixels (DIPs) expected by
+// Edge/Chrome --window-size and --window-position flags, and returns the centered (x, y).
+func computeCenteredWindowPosition(workLeft, workTop, workRight, workBottom, dpi, winW, winH int) (int, int, bool) {
+	if workRight <= workLeft || workBottom <= workTop || winW <= 0 || winH <= 0 {
+		return 0, 0, false
+	}
+	if dpi < 72 || dpi > 960 {
+		dpi = defaultSystemDPI
+	}
+	scaleToDIP := func(v int) int {
+		if dpi == defaultSystemDPI {
+			return v
+		}
+		if v >= 0 {
+			return (v*defaultSystemDPI + dpi/2) / dpi
+		}
+		return (v*defaultSystemDPI - dpi/2) / dpi
+	}
+	leftDIP := scaleToDIP(workLeft)
+	topDIP := scaleToDIP(workTop)
+	rightDIP := scaleToDIP(workRight)
+	bottomDIP := scaleToDIP(workBottom)
+	workW := rightDIP - leftDIP
+	workH := bottomDIP - topDIP
+	if workW <= 0 || workH <= 0 {
+		return 0, 0, false
+	}
+	x := leftDIP + (workW-winW)/2
+	y := topDIP + (workH-winH)/2
+	if x < leftDIP {
+		x = leftDIP
+	}
+	if y < topDIP {
+		y = topDIP
+	}
+	return x, y, true
+}
+
+func getCenteredPanelWindowPosition(winW, winH int) (int, int, bool) {
+	var rc winWorkAreaRect
+	ok, _, _ := procSystemParametersInfoW.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&rc)), 0)
+	if ok == 0 {
+		return 0, 0, false
+	}
+	return computeCenteredWindowPosition(
+		int(rc.Left), int(rc.Top), int(rc.Right), int(rc.Bottom),
+		getPrimarySystemDPI(),
+		winW, winH,
+	)
+}
+
 func buildPanelBrowserArgs(rawURL, profileDir string) []string {
 	args := []string{
 		"--app=" + rawURL,
 		PanelWindowSizeFlag,
+	}
+	if x, y, ok := getCenteredPanelWindowPosition(PanelWindowWidth, PanelWindowHeight); ok {
+		args = append(args, fmt.Sprintf("--window-position=%d,%d", x, y))
+	}
+	args = append(args,
 		"--no-first-run",
 		"--no-default-browser-check",
-	}
+	)
 	if strings.TrimSpace(profileDir) != "" {
 		args = append(args, "--user-data-dir="+profileDir)
 	}

@@ -435,7 +435,7 @@ func TestWebPanelRemoteLanHTTPHandlersAndUI(t *testing.T) {
 		`id="rlPairRouterUrlInput"`,
 		`id="rlPairCodeInput"`,
 		`id="chkRemoteLanAutoConnect"`,
-		`max-width: 450px`,
+		`width: 436px`,
 	} {
 		if !strings.Contains(html, must) {
 			t.Fatalf("WebPanel HTML missing expected Remote LAN element %s", must)

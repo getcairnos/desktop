@@ -302,11 +302,75 @@ func TestStartupZeroDisturbanceAndConsistentPanelWindow(t *testing.T) {
 	if !strings.Contains(joined, "--app=http://127.0.0.1:18618/") {
 		t.Fatalf("expected --app flag in panel browser args, got %v", args)
 	}
-	if !strings.Contains(joined, "--window-size=460,680") {
-		t.Fatalf("expected consistent --window-size=460,680 in panel browser args, got %v", args)
+	if !strings.Contains(joined, "--window-size=436,580") {
+		t.Fatalf("expected consistent --window-size=436,580 in panel browser args, got %v", args)
+	}
+	if !strings.Contains(joined, "--window-position=") {
+		t.Fatalf("expected centered --window-position flag in panel browser args, got %v", args)
 	}
 	if !isPanelWindowTitle(AppNameCN) || !isPanelWindowTitle(AppNameCN+" - Microsoft Edge") || isPanelWindowTitle("Other Window") {
 		t.Fatalf("unexpected isPanelWindowTitle matching behavior")
+	}
+}
+
+func TestComputeCenteredWindowPosition(t *testing.T) {
+	cases := []struct {
+		name                             string
+		left, top, right, bottom, dpi    int
+		winW, winH                       int
+		wantX, wantY                     int
+		wantOK                           bool
+	}{
+		{
+			name: "1080p_100pct_bottom_taskbar",
+			left: 0, top: 0, right: 1920, bottom: 1040, dpi: 96,
+			winW: 436, winH: 580,
+			wantX: 742, wantY: 230, wantOK: true,
+		},
+		{
+			name: "1080p_125pct_bottom_taskbar",
+			left: 0, top: 0, right: 1920, bottom: 1032, dpi: 120,
+			winW: 436, winH: 580,
+			// 1920*96/120=1536, 1032*96/120=826 => x=(1536-436)/2=550, y=(826-580)/2=123
+			wantX: 550, wantY: 123, wantOK: true,
+		},
+		{
+			name: "1440p_150pct_bottom_taskbar",
+			left: 0, top: 0, right: 2560, bottom: 1380, dpi: 144,
+			winW: 436, winH: 580,
+			// 2560*96/144=1707, 1380*96/144=920 => x=(1707-436)/2=635, y=(920-580)/2=170
+			wantX: 635, wantY: 170, wantOK: true,
+		},
+		{
+			name: "4k_200pct_left_taskbar",
+			left: 120, top: 0, right: 3840, bottom: 2160, dpi: 192,
+			winW: 436, winH: 580,
+			// leftDIP=60, rightDIP=1920 (w=1860), bottomDIP=1080 => x=60+(1860-436)/2=772, y=(1080-580)/2=250
+			wantX: 772, wantY: 250, wantOK: true,
+		},
+		{
+			name: "small_screen_clamps_to_work_origin",
+			left: 40, top: 30, right: 400, bottom: 500, dpi: 96,
+			winW: 436, winH: 580,
+			wantX: 40, wantY: 30, wantOK: true,
+		},
+		{
+			name: "invalid_rect",
+			left: 0, top: 0, right: 0, bottom: 0, dpi: 96,
+			winW: 436, winH: 580,
+			wantOK: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			x, y, ok := computeCenteredWindowPosition(tc.left, tc.top, tc.right, tc.bottom, tc.dpi, tc.winW, tc.winH)
+			if ok != tc.wantOK {
+				t.Fatalf("ok=%v, want %v", ok, tc.wantOK)
+			}
+			if ok && (x != tc.wantX || y != tc.wantY) {
+				t.Fatalf("got (%d,%d), want (%d,%d)", x, y, tc.wantX, tc.wantY)
+			}
+		})
 	}
 }
 

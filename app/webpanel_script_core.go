@@ -9,8 +9,10 @@ const panelScriptHTML = `<script>
     pairExpandedManual: false,
     tunDegraded: false,
     lanDevices: [],
+    lanDevicesExpanded: false,
     otherDevices: [],
     otherDevicesExpanded: false,
+    settingsAdvancedExpanded: false,
     lanDevicesHintText: '',
     lastLanFetchMs: 0,
     lastComputeFetchMs: 0,
@@ -247,9 +249,6 @@ const panelScriptHTML = `<script>
     var verEl = $('helperVersionPill');
     if (verEl) verEl.textContent = snap.version_display || snap.version || 'v1.0.0';
 
-    var hostEl = $('hostIdentityText');
-    if (hostEl) hostEl.textContent = (snap.client_name || '本机') + ' · 静默桥接';
-
     var ipInput = $('pairRouterIpInput');
     if (ipInput && !ipInput.value && snap.router_ip) {
       ipInput.value = snap.router_ip;
@@ -267,26 +266,26 @@ const panelScriptHTML = `<script>
       if (connPill) connPill.className = 'pill conn-pill ok';
       if (connText) connText.textContent = '已连接';
       setPill($('routerOnlinePill'), '已连接', 'ok');
-      setPill($('busStatePill'), '工具总线在线', 'ok');
+      setPill($('busStatePill'), '已就绪', 'ok');
       setHint($('pairHintText'), '', '');
     } else if (busSt === 'connecting' || snap.pairing) {
       if (dot) dot.className = 'brand-dot warn';
       if (connPill) connPill.className = 'pill conn-pill warn';
       if (connText) connText.textContent = snap.pairing ? '配对中' : '连接中';
       setPill($('routerOnlinePill'), snap.pairing ? '配对中' : '连接中', 'warn');
-      setPill($('busStatePill'), '重连中', 'warn');
+      setPill($('busStatePill'), '连接中', 'warn');
     } else if (busSt === 'auth_expired') {
       if (dot) dot.className = 'brand-dot err';
       if (connPill) connPill.className = 'pill conn-pill err';
       if (connText) connText.textContent = '需重连';
       setPill($('routerOnlinePill'), '需重新配对', 'err');
-      setPill($('busStatePill'), '凭证失效', 'err');
+      setPill($('busStatePill'), '需重连', 'err');
     } else {
       if (dot) dot.className = 'brand-dot';
       if (connPill) connPill.className = 'pill conn-pill';
       if (connText) connText.textContent = '未连接';
       setPill($('routerOnlinePill'), state.paired ? '离线' : '未配对', state.paired ? 'warn' : '');
-      setPill($('busStatePill'), '离线', '');
+      setPill($('busStatePill'), '未连接', '');
     }
     updateHeaderConnTooltip();
 
@@ -308,7 +307,7 @@ const panelScriptHTML = `<script>
     $('routerDisplayName').textContent = snap.router_ip ? ('成蹊路由器 (' + snap.router_ip + ')') : '成蹊路由器';
     var subText = '';
     if (busSt === 'connected') {
-      subText = '已就绪，正常使用即可（关闭窗口会在右下角安静运行）';
+      subText = '已就绪，正常上网即可（关闭窗口会在右下角安静运行）';
     } else if (busSt === 'connecting' || snap.pairing) {
       subText = snap.pair_message || '正在连接成蹊路由器，请稍候...';
     } else if (busSt === 'auth_expired') {
@@ -324,11 +323,11 @@ const panelScriptHTML = `<script>
     var busDetail = $('busDetailText');
     if (busDetail) {
       if (snap.last_tool_call) {
-        busDetail.textContent = '最近远程协同：' + snap.last_tool_call;
+        busDetail.textContent = '最近协同操作：' + snap.last_tool_call;
       } else if (busSt === 'connected') {
-        busDetail.textContent = '已就绪 · 路由器后台可直接遥控本机 AI 接入、算力共享、环境对齐与独立工作舱。';
+        busDetail.textContent = '已就绪 · 可在路由器后台统一管理本机 AI 协同能力';
       } else {
-        busDetail.textContent = '工具总线在线后，所有本机协同能力均在路由器后台统一操控。';
+        busDetail.textContent = '连接成蹊路由器后，可在路由器后台统一管理本机协同能力';
       }
     }
 
@@ -368,11 +367,9 @@ const panelScriptHTML = `<script>
     if (chkMute) chkMute.checked = !!snap.mute_notifications;
 
     var adminBtn = $('btnOpenRouterAdmin');
-    var adminSep = $('adminLinkSep');
     var curRole = String(snap.role || snap.user_role || '').toLowerCase();
     var hideAdmin = curRole === 'member';
     if (adminBtn) adminBtn.className = hideAdmin ? 'footer-link hidden' : 'footer-link';
-    if (adminSep) adminSep.className = hideAdmin ? 'status-sep hidden' : 'status-sep';
 
     renderLocalStatusPills();
   }
@@ -481,12 +478,14 @@ const panelScriptHTML = `<script>
     var btnEl = $('btnSettingsRestoreBackup');
     if (!sumEl || !btnEl) return;
     if (rep && rep.has_backup) {
-      var text = rep.backup_summary || '已保存代理修复前备份';
+      var text = rep.backup_summary || '已保存修复前配置备份';
       if (rep.backup_at) text += '（可一键还原）';
       sumEl.textContent = text;
+      sumEl.classList.remove('hidden');
       btnEl.classList.remove('hidden');
     } else {
-      sumEl.textContent = '暂无代理修复备份';
+      sumEl.textContent = '';
+      sumEl.classList.add('hidden');
       btnEl.classList.add('hidden');
     }
   }
@@ -592,6 +591,23 @@ const panelScriptHTML = `<script>
         setPill(overall, '运行正常', 'ok');
       } else {
         setPill(overall, '检测中', '');
+      }
+    }
+
+    var guideEl = $('localStatusGuide');
+    if (guideEl) {
+      if (critical > 0) {
+        guideEl.textContent = '发现 ' + issues + ' 项环境异常，请点下方异常胶囊或「一键本机体检」自动修复';
+        guideEl.className = 'local-guide-tip err';
+      } else if (issues > 0) {
+        guideEl.textContent = '发现 ' + issues + ' 项待关注提醒，可点对应胶囊查看或点下方「AI 诊断」协助排查';
+        guideEl.className = 'local-guide-tip warn';
+      } else if (conflicts) {
+        guideEl.textContent = '本机网络环境正常，遇到 AI 网页打不开可点下方「一键本机体检」或「AI 诊断」自动排查';
+        guideEl.className = 'local-guide-tip';
+      } else {
+        guideEl.textContent = '正在检测本机网络环境...';
+        guideEl.className = 'local-guide-tip';
       }
     }
 
@@ -878,10 +894,13 @@ const panelScriptHTML = `<script>
   function renderLanDevices(devices, otherDevices, errMsg, hintMsg) {
     var listEl = $('lanDevicesList');
     var cntPill = $('lanDevicesCountPill');
+    var expBtn = $('lanDevicesExpandToggle');
+    var expTxt = $('lanDevicesExpandText');
     if (!listEl) return;
     if (errMsg) {
       setPill(cntPill, '未获取', '');
       listEl.innerHTML = '<div class="router-sub">' + escHTML(errMsg) + '</div>';
+      if (expBtn) expBtn.classList.add('hidden');
       renderOtherDevices([]);
       return;
     }
@@ -892,11 +911,14 @@ const panelScriptHTML = `<script>
     setPill(cntPill, arr.length + ' 台', arr.length > 0 ? 'ok' : '');
     if (arr.length === 0) {
       listEl.innerHTML = '<div class="router-sub">' + escHTML(hintMsg || '暂未发现可交互的在线设备') + '</div>';
+      if (expBtn) expBtn.classList.add('hidden');
     } else {
       var rdpDisabledAttr = state.tunDegraded
         ? ' disabled title="当前仅后台隧道已通，请先点击上方「一键启动/修复服务」恢复原 IP 透传"'
         : ' title="使用系统远程桌面 (mstsc) 连接该设备"';
-      listEl.innerHTML = arr.map(function (d) {
+      var maxDefault = 5;
+      var visibleArr = (arr.length > maxDefault && !state.lanDevicesExpanded) ? arr.slice(0, maxDefault) : arr;
+      listEl.innerHTML = visibleArr.map(function (d) {
         var ip = escHTML(d.ip);
         var name = escHTML(d.name || d.ip);
         var actionHtml = '';
@@ -916,6 +938,15 @@ const panelScriptHTML = `<script>
           + actionHtml
           + '</div>';
       }).join('');
+      if (expBtn && expTxt) {
+        if (arr.length > maxDefault) {
+          expBtn.classList.remove('hidden');
+          expBtn.setAttribute('aria-expanded', state.lanDevicesExpanded ? 'true' : 'false');
+          expTxt.textContent = state.lanDevicesExpanded ? '收起设备列表 ▴' : ('展开全部 (' + arr.length + ') ▾');
+        } else {
+          expBtn.classList.add('hidden');
+        }
+      }
     }
     renderOtherDevices(others);
     if (hintMsg && arr.length > 0) {
@@ -1555,7 +1586,7 @@ const panelScriptHTML = `<script>
       if (res.ok) {
         state.pairExpandedManual = false;
         $('pairCodeInput').value = '';
-        setHint($('pairHintText'), '配对成功，工具总线正在接入！', 'ok');
+        setHint($('pairHintText'), '配对成功，正在连接路由器！', 'ok');
         if (res.data.status) renderStatus(res.data.status);
         refreshLanDevices(true);
       } else {
@@ -1804,10 +1835,29 @@ const panelScriptHTML = `<script>
     }
   });
 
+  if ($('lanDevicesExpandToggle')) {
+    $('lanDevicesExpandToggle').addEventListener('click', function () {
+      state.lanDevicesExpanded = !state.lanDevicesExpanded;
+      renderLanDevices(state.lanDevices, state.otherDevices, '', state.lanDevicesHintText);
+    });
+  }
+
   $('otherDevicesToggle').addEventListener('click', function () {
     state.otherDevicesExpanded = !state.otherDevicesExpanded;
     renderOtherDevices(state.otherDevices);
   });
+
+  if ($('settingsAdvancedToggle')) {
+    $('settingsAdvancedToggle').addEventListener('click', function () {
+      state.settingsAdvancedExpanded = !state.settingsAdvancedExpanded;
+      var card = $('popoverAdvancedSettingsCard');
+      var btn = $('settingsAdvancedToggle');
+      var txt = $('settingsAdvancedToggleText');
+      if (card) card.classList.toggle('hidden', !state.settingsAdvancedExpanded);
+      if (btn) btn.setAttribute('aria-expanded', state.settingsAdvancedExpanded ? 'true' : 'false');
+      if (txt) txt.textContent = state.settingsAdvancedExpanded ? '收起高级设置与系统服务 ▾' : '高级设置与系统服务 ▸';
+    });
+  }
 
   function handleCopyIPClick(ev) {
     var copyEl = ev.target.closest('[data-copy-ip]');
