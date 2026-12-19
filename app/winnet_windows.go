@@ -4,7 +4,9 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -14,6 +16,7 @@ var (
 	modIphlpapi          = syscall.NewLazyDLL("iphlpapi.dll")
 	procGetAdaptersInfo  = modIphlpapi.NewProc("GetAdaptersInfo")
 	procGetNetworkParams = modIphlpapi.NewProc("GetNetworkParams")
+	procGetIpNetTable    = modIphlpapi.NewProc("GetIpNetTable")
 )
 
 const errBufferOverflow = 111
@@ -169,4 +172,193 @@ func collectWindowsNetworkSnapshot() adapterSnapshot {
 	}
 
 	return snap
+}
+
+type mibIPNetRow struct {
+	Index       uint32
+	PhysAddrLen uint32
+	PhysAddr    [8]byte
+	Addr        uint32
+	Type        uint32
+}
+
+const (
+	mibIPNetTypeInvalid uint32 = 2
+	mibIPNetTypeDynamic uint32 = 3
+	mibIPNetTypeStatic  uint32 = 4
+)
+
+func formatMACBytes(b []byte) string {
+	if len(b) < 6 {
+		return ""
+	}
+	allZero := true
+	for _, v := range b[:6] {
+		if v != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return ""
+	}
+	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4], b[5])
+}
+
+// NormalizeMAC canonicalizes a MAC address string to lowercase colon-separated hex (aa:bb:cc:dd:ee:ff).
+func NormalizeMAC(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	s = strings.ReplaceAll(s, "-", ":")
+	if s == "" {
+		return ""
+	}
+	hw, err := net.ParseMAC(s)
+	if err != nil || len(hw) < 6 {
+		return ""
+	}
+	return formatMACBytes(hw)
+}
+
+// LookupARPMACForIP queries the local Windows IPv4 ARP table via iphlpapi!GetIpNetTable
+// and returns the normalized MAC address (aa:bb:cc:dd:ee:ff) for the target IPv4 address.
+// Performs zero network requests and spawns zero subprocesses.
+func LookupARPMACForIP(ipStr string) string {
+	ip := net.ParseIP(strings.TrimSpace(ipStr)).To4()
+	if ip == nil {
+		return ""
+	}
+	targetAddr := uint32(ip[0]) | uint32(ip[1])<<8 | uint32(ip[2])<<16 | uint32(ip[3])<<24
+
+	var bufLen uint32 = 16 * 1024
+	buf := make([]byte, bufLen)
+	r0, _, _ := procGetIpNetTable.Call(
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&bufLen)),
+		0,
+	)
+	const errInsufficientBuffer = 122
+	if (r0 == errInsufficientBuffer || r0 == errBufferOverflow) && bufLen > 0 && bufLen <= 4*1024*1024 {
+		buf = make([]byte, bufLen)
+		r0, _, _ = procGetIpNetTable.Call(
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&bufLen)),
+			0,
+		)
+	}
+	if r0 != 0 || len(buf) < 4 {
+		return ""
+	}
+	numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
+	rowSize := unsafe.Sizeof(mibIPNetRow{})
+	offset := uintptr(4)
+	for i := uint32(0); i < numEntries; i++ {
+		if int(offset+rowSize) > len(buf) {
+			break
+		}
+		row := (*mibIPNetRow)(unsafe.Pointer(&buf[offset]))
+		offset += rowSize
+		if row.Addr != targetAddr {
+			continue
+		}
+		if row.Type != mibIPNetTypeDynamic && row.Type != mibIPNetTypeStatic {
+			continue
+		}
+		if row.PhysAddrLen >= 6 {
+			if mac := formatMACBytes(row.PhysAddr[:6]); mac != "" {
+				return mac
+			}
+		}
+	}
+	return ""
+}
+
+// isGlobalPublicIPv6 returns true if ip is a non-loopback, non-link-local, non-ULA global unicast IPv6 address.
+func isGlobalPublicIPv6(ip net.IP) bool {
+	if ip == nil || ip.To4() != nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	// Exclude RFC 4193 Unique Local Addresses (fc00::/7) which are local-only.
+	if ip.IsPrivate() {
+		return false
+	}
+	return ip.IsGlobalUnicast()
+}
+
+// DetectIPv6DirectLeak checks local active non-tunnel network interfaces for global unicast IPv6 addresses.
+// Strictly zero public network requests (ADR-012 compliant).
+func DetectIPv6DirectLeak(adapters []AdapterItem) (bool, []string) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false, nil
+	}
+	vpnCheck := DetectVpnAdapters(adapters)
+	vpnNames := make(map[string]struct{}, len(vpnCheck.VpnTunAdapters)+1)
+	for _, a := range vpnCheck.VpnTunAdapters {
+		vpnNames[strings.ToLower(strings.TrimSpace(a.Name))] = struct{}{}
+	}
+	vpnNames[strings.ToLower(easyTierTunDevName)] = struct{}{}
+
+	var leaked []string
+	seen := make(map[string]struct{})
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		lowName := strings.ToLower(strings.TrimSpace(iface.Name))
+		if _, isVPN := vpnNames[lowName]; isVPN || strings.Contains(lowName, "cairn") {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			var ip net.IP
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if isGlobalPublicIPv6(ip) {
+				s := ip.String()
+				if _, ok := seen[s]; !ok {
+					seen[s] = struct{}{}
+					leaked = append(leaked, s)
+				}
+			}
+		}
+	}
+	return len(leaked) > 0, leaked
+}
+
+// ReadWindowsOSVersion returns a human-readable Windows version string from the registry.
+func ReadWindowsOSVersion() string {
+	const subkey = `SOFTWARE\Microsoft\Windows NT\CurrentVersion`
+	product, _, _ := regReadString(hkeyLocalMachine, subkey, "ProductName")
+	displayVer, _, _ := regReadString(hkeyLocalMachine, subkey, "DisplayVersion")
+	buildStr, _, _ := regReadString(hkeyLocalMachine, subkey, "CurrentBuildNumber")
+	product = strings.TrimSpace(product)
+	displayVer = strings.TrimSpace(displayVer)
+	buildStr = strings.TrimSpace(buildStr)
+	if buildNum, err := strconv.Atoi(buildStr); err == nil && buildNum >= 22000 {
+		product = strings.Replace(product, "Windows 10", "Windows 11", 1)
+	}
+	parts := make([]string, 0, 3)
+	if product != "" {
+		parts = append(parts, product)
+	}
+	if displayVer != "" {
+		parts = append(parts, displayVer)
+	}
+	if buildStr != "" {
+		parts = append(parts, "Build "+buildStr)
+	}
+	if len(parts) == 0 {
+		return "Windows"
+	}
+	return strings.Join(parts, " ")
 }

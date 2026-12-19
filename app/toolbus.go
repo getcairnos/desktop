@@ -193,7 +193,7 @@ func DispatchBusTool(ctx context.Context, toolName string, args map[string]any, 
 		settings := ReadHelperSettingsAt(GetHelperSettingsPath())
 		return ToolExecResult{
 			OK:     true,
-			Result: GetEnvSyncStatusWithRegion(ctx, routerIP, routerPort, cached, settings.TargetRegion),
+			Result: GetEnvSyncStatusWithOptions(ctx, routerIP, routerPort, cached, settings.TargetRegion, true),
 		}
 	case "sync_env_mode":
 		modeRaw := ""
@@ -229,7 +229,7 @@ func DispatchBusTool(ctx context.Context, toolName string, args map[string]any, 
 			_ = SaveHelperSettingsAt(settingsPath, HelperSettings{TargetRegion: normRegion})
 		}
 		cached, _ := ReadPairingCacheAt(GetPairingCachePath())
-		res := ApplyEnvSyncModeWithRegion(ctx, mode, useRegion, routerIP, routerPort, cached)
+		res := ApplyEnvSyncModeWithOptions(ctx, mode, useRegion, routerIP, routerPort, cached, true)
 		return ToolExecResult{
 			OK:     res.OK,
 			Result: res,

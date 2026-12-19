@@ -342,9 +342,10 @@ type RoamingTunnelManager struct {
 	installPathFn      func() string
 	downloadBaseURLOvr string
 	directTargetOvr    string
-	pickForwardPortFn  func() (int, error)
-	probePortFn        func(ctx context.Context, port int) (bool, int64)
-	startProcessFn     func(ctx context.Context, binPath string, args []string, extraEnv []string) (*exec.Cmd, *limitedBuffer, error)
+	pickForwardPortFn      func() (int, error)
+	probePortFn            func(ctx context.Context, port int) (bool, int64)
+	startProcessFn         func(ctx context.Context, binPath string, args []string, extraEnv []string) (*exec.Cmd, *limitedBuffer, error)
+	roamingForwardResolver func() (string, int)
 
 	// Local unified reverse proxy state
 	proxyLn             net.Listener
@@ -1667,6 +1668,15 @@ func (m *RoamingTunnelManager) ensureServiceTunStoppedIfActive() {
 	_, _ = stopFn(ctx)
 }
 
+// SetRoamingForwardResolver attaches an optional resolver that returns router-advertised
+// roaming_forward_addr / roaming_forward_port from /api/remote-lan/client/bootstrap.
+// When empty or 0, ensureEasyTierTunnelStarted gracefully falls back to homeLANIP / routerPort.
+func (m *RoamingTunnelManager) SetRoamingForwardResolver(fn func() (string, int)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.roamingForwardResolver = fn
+}
+
 func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg EasyTierRoamingConfig, homeLANIP string, routerPort int, gwFP string) {
 	m.mu.Lock()
 	if m.tunnelRunning {
@@ -1680,7 +1690,19 @@ func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg E
 	}
 	startTunFn := m.svcStartTunFn
 	probeFn := m.probePortFn
+	fwdResolver := m.roamingForwardResolver
 	m.mu.Unlock()
+
+	if fwdResolver != nil {
+		if ovrAddr, ovrPort := fwdResolver(); strings.TrimSpace(ovrAddr) != "" || (ovrPort >= 1 && ovrPort <= 65535) {
+			if strings.TrimSpace(ovrAddr) != "" {
+				homeLANIP = strings.TrimSpace(ovrAddr)
+			}
+			if ovrPort >= 1 && ovrPort <= 65535 {
+				routerPort = ovrPort
+			}
+		}
+	}
 
 	fwdPort, err := pickFn()
 	if err != nil {

@@ -109,6 +109,10 @@ func (c *RouterClient) baseURL() string {
 }
 
 func (c *RouterClient) doJSON(ctx context.Context, method, fullURL, bearerToken string, body any, timeout time.Duration) (map[string]any, string, int, error) {
+	return c.doJSONWithHeaders(ctx, method, fullURL, bearerToken, body, nil, timeout)
+}
+
+func (c *RouterClient) doJSONWithHeaders(ctx context.Context, method, fullURL, bearerToken string, body any, extraHeaders map[string]string, timeout time.Duration) (map[string]any, string, int, error) {
 	var reqBody io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -136,6 +140,11 @@ func (c *RouterClient) doJSON(ctx context.Context, method, fullURL, bearerToken 
 	}
 	if strings.TrimSpace(bearerToken) != "" {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(bearerToken))
+	}
+	for k, v := range extraHeaders {
+		if strings.TrimSpace(k) != "" {
+			req.Header.Set(k, v)
+		}
 	}
 
 	client := c.HTTP
@@ -217,6 +226,18 @@ func ExtractPairingCredentials(resp map[string]any, routerIP string, routerPort 
 	if busURL == "" {
 		busURL = BusEndpointURL(routerIP, routerPort)
 	}
+	role := strings.ToLower(firstString(inner, "role"))
+	if role == "" {
+		role = strings.ToLower(firstString(resp, "role"))
+	}
+	var canWrite *bool
+	if b, ok := mapBool(inner, "can_write"); ok {
+		v := b
+		canWrite = &v
+	} else if b, ok := mapBool(resp, "can_write"); ok {
+		v := b
+		canWrite = &v
+	}
 	return PairingCache{
 		RouterIP:   routerIP,
 		RouterPort: routerPort,
@@ -224,6 +245,8 @@ func ExtractPairingCredentials(resp map[string]any, routerIP string, routerPort 
 		McpURL:     strings.TrimSpace(mcpURL),
 		BusURL:     strings.TrimRight(strings.TrimSpace(busURL), "/"),
 		PairedAt:   time.Now().Format(time.RFC3339),
+		Role:       role,
+		CanWrite:   canWrite,
 	}
 }
 
@@ -233,6 +256,7 @@ type SessionProbeResult struct {
 	BaseURL    string `json:"base_url"`
 	HTTPStatus int    `json:"http_status"`
 	LatencyMs  int64  `json:"latency_ms"`
+	GatewayID  string `json:"gateway_id,omitempty"`
 	Error      string `json:"error"`
 }
 
@@ -247,8 +271,17 @@ func (c *RouterClient) ProbeSessionWithTimeout(ctx context.Context, timeout time
 	base := c.baseURL()
 	sessionURL := base + "/api/session"
 	start := time.Now()
-	_, _, status, err := c.doJSON(ctx, http.MethodGet, sessionURL, "", nil, timeout)
+	parsed, _, status, err := c.doJSON(ctx, http.MethodGet, sessionURL, "", nil, timeout)
 	elapsed := time.Since(start).Milliseconds()
+
+	gwID := ""
+	if parsed != nil {
+		inner := nestedPayload(parsed)
+		gwID = firstString(inner, "gateway_id", "router_id", "device_id", "node_id")
+		if gwID == "" {
+			gwID = firstString(parsed, "gateway_id", "router_id", "device_id", "node_id")
+		}
+	}
 
 	if err == nil {
 		return SessionProbeResult{
@@ -257,6 +290,7 @@ func (c *RouterClient) ProbeSessionWithTimeout(ctx context.Context, timeout time
 			BaseURL:    base,
 			HTTPStatus: status,
 			LatencyMs:  elapsed,
+			GatewayID:  gwID,
 		}
 	}
 	if status == 401 || status == 403 {
@@ -266,6 +300,7 @@ func (c *RouterClient) ProbeSessionWithTimeout(ctx context.Context, timeout time
 			BaseURL:    base,
 			HTTPStatus: status,
 			LatencyMs:  elapsed,
+			GatewayID:  gwID,
 		}
 	}
 	return SessionProbeResult{
@@ -274,6 +309,7 @@ func (c *RouterClient) ProbeSessionWithTimeout(ctx context.Context, timeout time
 		BaseURL:    base,
 		HTTPStatus: status,
 		LatencyMs:  elapsed,
+		GatewayID:  gwID,
 		Error:      err.Error(),
 	}
 }

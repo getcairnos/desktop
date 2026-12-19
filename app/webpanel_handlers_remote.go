@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -10,11 +12,81 @@ import (
 	"time"
 )
 
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	addr := strings.TrimSpace(remoteAddr)
+	if addr == "" {
+		return false
+	}
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (wp *WebPanelServer) requireLocalControlOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if !isLoopbackRemoteAddr(r.RemoteAddr) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "仅允许本机控制面板执行系统服务操作"})
+		return false
+	}
+	// Reject DNS rebinding attacks where Host is a non-loopback domain pointing to 127.0.0.1.
+	host := strings.TrimSpace(r.Host)
+	if host != "" && !isLoopbackRemoteAddr(host) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "拒绝来自非本机域名的系统服务操作请求"})
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		lowOrigin := strings.ToLower(origin)
+		lowHost := strings.ToLower(host)
+		if lowHost == "" || (lowOrigin != "http://"+lowHost && lowOrigin != "https://"+lowHost) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "拒绝来自外部页面或第三方扩展的系统服务操作请求"})
+			return false
+		}
+	}
+	return true
+}
+
 func (wp *WebPanelServer) handleRoamingStatus(w http.ResponseWriter, r *http.Request) {
 	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	writeJSON(w, http.StatusOK, wp.app.GetRoamingStatus(ctx, refresh))
+}
+
+func (wp *WebPanelServer) handleRoamingGuardStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, wp.app.GetRoamingGuardStatus())
+}
+
+func (wp *WebPanelServer) handleRoamingGuardConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	var req struct {
+		SplitMode         *string `json:"split_mode"`
+		FailClosedEnabled *bool   `json:"fail_closed_enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的 JSON 请求"})
+		return
+	}
+	st, err := wp.app.SetRoamingGuardConfig(req.SplitMode, req.FailClosedEnabled)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "guard": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "guard": st})
 }
 
 func (wp *WebPanelServer) handleRoamingInviteApply(w http.ResponseWriter, r *http.Request) {
@@ -67,20 +139,25 @@ func (wp *WebPanelServer) handleRoamingTunnelConfig(w http.ResponseWriter, r *ht
 		return
 	}
 	var req struct {
-		AutoTunnelEnabled *bool `json:"auto_tunnel_enabled"`
-		TunModeEnabled    *bool `json:"tun_mode_enabled"`
-		LocalProxyPort    *int  `json:"local_proxy_port"`
+		AutoTunnelEnabled *bool   `json:"auto_tunnel_enabled"`
+		TunModeEnabled    *bool   `json:"tun_mode_enabled"`
+		LocalProxyPort    *int    `json:"local_proxy_port"`
+		SplitMode         *string `json:"split_mode"`
+		FailClosedEnabled *bool   `json:"fail_closed_enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的 JSON 请求"})
 		return
+	}
+	if req.SplitMode != nil || req.FailClosedEnabled != nil {
+		_, _ = wp.app.SetRoamingGuardConfig(req.SplitMode, req.FailClosedEnabled)
 	}
 	st, err := wp.app.SetRoamingTunnelConfig(req.AutoTunnelEnabled, req.TunModeEnabled, req.LocalProxyPort)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": st})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "guard": wp.app.GetRoamingGuardStatus()})
 }
 
 func (wp *WebPanelServer) handleRoamingServiceInstall(w http.ResponseWriter, r *http.Request) {
@@ -88,12 +165,34 @@ func (wp *WebPanelServer) handleRoamingServiceInstall(w http.ResponseWriter, r *
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
-	st, err := wp.app.InstallRoamingService()
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": st})
+	if !wp.requireLocalControlOrigin(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "message": "CairnRoamingSvc 原 IP 透明直连服务已安装并开启，离家将自动拉起 TUN 虚拟网卡接管内网路由。"})
+	st, err := wp.app.InstallRoamingService()
+	guardSt := wp.app.GetRoamingGuardStatus()
+	if err != nil {
+		code := http.StatusBadRequest
+		cancelled := false
+		if errors.Is(err, ErrRoamingServiceOpInProgress) {
+			code = http.StatusConflict
+		} else if errors.Is(err, ErrRoamingServiceElevationCancelled) {
+			cancelled = true
+		}
+		writeJSON(w, code, map[string]any{
+			"ok":        false,
+			"cancelled": cancelled,
+			"error":     err.Error(),
+			"status":    st,
+			"guard":     guardSt,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"status":  st,
+		"guard":   guardSt,
+		"message": "护航服务已开启，出差连热点时将自动防抢跑护航。",
+	})
 }
 
 func (wp *WebPanelServer) handleRoamingServiceToggle(w http.ResponseWriter, r *http.Request) {
@@ -157,12 +256,34 @@ func (wp *WebPanelServer) handleRoamingServiceUninstall(w http.ResponseWriter, r
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
-	st, err := wp.app.UninstallRoamingService()
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": st})
+	if !wp.requireLocalControlOrigin(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "message": "已彻底卸载轻量系统服务，离家将平滑降级为零驱动模式。"})
+	st, err := wp.app.UninstallRoamingService()
+	guardSt := wp.app.GetRoamingGuardStatus()
+	if err != nil {
+		code := http.StatusBadRequest
+		cancelled := false
+		if errors.Is(err, ErrRoamingServiceOpInProgress) {
+			code = http.StatusConflict
+		} else if errors.Is(err, ErrRoamingServiceElevationCancelled) {
+			cancelled = true
+		}
+		writeJSON(w, code, map[string]any{
+			"ok":        false,
+			"cancelled": cancelled,
+			"error":     err.Error(),
+			"status":    st,
+			"guard":     guardSt,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"status":  st,
+		"guard":   guardSt,
+		"message": "已停用并清理护航服务，电脑网络已恢复默认状态。",
+	})
 }
 
 func (wp *WebPanelServer) handleRoamingServiceDiagnoseRDP(w http.ResponseWriter, r *http.Request) {
@@ -200,43 +321,6 @@ func (wp *WebPanelServer) handleRoamingTunnelDownloadEngine(w http.ResponseWrite
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": savedPath, "status": st})
 }
 
-func (wp *WebPanelServer) handleRemoteAssistStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
-		return
-	}
-	writeJSON(w, http.StatusOK, wp.app.GetRemoteAssistStatus())
-}
-
-func (wp *WebPanelServer) handleRemoteAssistConnect(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
-		return
-	}
-	var req struct {
-		Code string `json:"code"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效"})
-		return
-	}
-	st, err := wp.app.ConnectRemoteAssist(req.Code)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": st})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "open_url": st.OpenURL})
-}
-
-func (wp *WebPanelServer) handleRemoteAssistDisconnect(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
-		return
-	}
-	st := wp.app.DisconnectRemoteAssist()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
-}
-
 func (wp *WebPanelServer) handleUniversalCodeApply(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
@@ -257,69 +341,6 @@ func (wp *WebPanelServer) handleUniversalCodeApply(w http.ResponseWriter, r *htt
 		statusCode = http.StatusBadRequest
 	}
 	writeJSON(w, statusCode, res)
-}
-
-func (wp *WebPanelServer) handleExitShareStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
-		return
-	}
-	writeJSON(w, http.StatusOK, wp.app.GetExitShareStatus())
-}
-
-func (wp *WebPanelServer) handleExitShareStart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
-		return
-	}
-	var cfg ExitShareStartConfig
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&cfg)
-	}
-	st, err := wp.app.StartExitShareServer(cfg)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "server": st})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "server": st})
-}
-
-func (wp *WebPanelServer) handleExitShareStop(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
-		return
-	}
-	st := wp.app.StopExitShareServer()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "server": st})
-}
-
-func (wp *WebPanelServer) handleExitShareConnect(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
-		return
-	}
-	var req struct {
-		Code string `json:"code"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效"})
-		return
-	}
-	st, err := wp.app.ConnectExitShare(req.Code)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "client": st})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "client": st})
-}
-
-func (wp *WebPanelServer) handleExitShareDisconnect(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
-		return
-	}
-	st := wp.app.DisconnectExitShare()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "client": st})
 }
 
 func (wp *WebPanelServer) handleAutoStart(w http.ResponseWriter, r *http.Request) {

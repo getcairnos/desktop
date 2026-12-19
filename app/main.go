@@ -136,8 +136,9 @@ func main() {
 		OnToggleAuto: func() {
 			_, _ = app.ToggleAutoStart()
 		},
-		OnOpenRouter: app.OpenRouterAdmin,
-		OnExit:       app.Shutdown,
+		OnOpenRouter:  app.OpenRouterAdmin,
+		OnPowerResume: app.OnPowerResume,
+		OnExit:        app.Shutdown,
 	})
 	app.SetTray(tray)
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -246,11 +247,168 @@ func containsString(slice []string, target string) bool {
 	return false
 }
 
-func RunProxyConflictCheck() ProxyConflictReport {
+type WinHTTPProxyCheck struct {
+	Enabled     bool   `json:"enabled"`
+	ProxyServer string `json:"proxy_server,omitempty"`
+	Source      string `json:"source,omitempty"` // "registry" | "netsh"
+}
+
+// LocalOSConflictSnapshot unifies all 5 categories of local OS network/proxy conflicts
+// across doctor.go, device_env_reporter.go, repair.go, and anti_risk.go (single source of truth).
+type LocalOSConflictSnapshot struct {
+	SystemProxy          SystemProxyCheck      `json:"system_proxy"`
+	WinHTTPProxy         WinHTTPProxyCheck     `json:"winhttp_proxy"`
+	EnvProxy             EnvProxyCheck         `json:"env_proxy"`
+	VpnTun               VpnTunCheck           `json:"vpn_tun"`
+	ConflictingAdapters  []DeviceEnvVPNAdapter `json:"conflicting_adapters"`
+	HostsFile            HostsFileCheck        `json:"hosts_file"`
+	HostsOverrideDomains []string              `json:"hosts_override_domains"`
+	DefaultGateways      []string              `json:"default_gateways"`
+	DNSServers           []string              `json:"dns_servers"`
+	DNSBypass            bool                  `json:"dns_bypass"`
+	IPv6DirectLeak       bool                  `json:"ipv6_direct_leak"`
+	IPv6GlobalAddrs      []string              `json:"ipv6_global_addrs,omitempty"`
+	AnyConflict          bool                  `json:"any_conflict"`
+}
+
+// ParseWinHTTPSettingsBinary parses HKLM\...\Internet Settings\Connections\WinHttpSettings (REG_BINARY).
+// Byte 8..11 holds flags (bit 0x02 = manual proxy enabled); byte 12..15 holds ASCII proxy string length.
+func ParseWinHTTPSettingsBinary(data []byte) (bool, string) {
+	if len(data) < 16 {
+		return false, ""
+	}
+	flags := binary.LittleEndian.Uint32(data[8:12])
+	if flags&0x02 == 0 {
+		return false, ""
+	}
+	strLen := int(binary.LittleEndian.Uint32(data[12:16]))
+	if strLen <= 0 || 16+strLen > len(data) {
+		return true, ""
+	}
+	server := strings.TrimSpace(string(data[16 : 16+strLen]))
+	if server == "" {
+		return false, ""
+	}
+	return true, server
+}
+
+// ParseNetshWinHTTPProxyOutput parses `netsh winhttp show proxy` output (English & Chinese Windows).
+func ParseNetshWinHTTPProxyOutput(out string) (bool, string) {
+	low := strings.ToLower(out)
+	if strings.Contains(low, "direct access") || strings.Contains(out, "直接访问") {
+		return false, ""
+	}
+	scanner := bufio.NewScanner(strings.NewReader(out))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		lowLine := strings.ToLower(line)
+		if strings.Contains(lowLine, "proxy server") || strings.Contains(line, "代理服务器") {
+			if idx := strings.IndexAny(line, ":："); idx >= 0 {
+				val := strings.TrimSpace(line[idx+1:])
+				if val != "" && !strings.EqualFold(val, "(none)") && val != "无" {
+					return true, val
+				}
+			}
+		}
+	}
+	return false, ""
+}
+
+// CheckWinHTTPProxy checks whether Windows WinHTTP service-level proxy is configured.
+// Reads the registry binary value directly (<0.1ms, zero subprocess) and falls back to netsh only if unreadable.
+func CheckWinHTTPProxy() WinHTTPProxyCheck {
+	const subkey = `SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections`
+	if data, ok, err := regReadBinary(hkeyLocalMachine, subkey, "WinHttpSettings"); err == nil && ok {
+		enabled, srv := ParseWinHTTPSettingsBinary(data)
+		return WinHTTPProxyCheck{
+			Enabled:     enabled,
+			ProxyServer: srv,
+			Source:      "registry",
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := runHiddenCmd(ctx, "netsh", "winhttp", "show", "proxy")
+	if err == nil && out != "" {
+		enabled, srv := ParseNetshWinHTTPProxyOutput(out)
+		return WinHTTPProxyCheck{
+			Enabled:     enabled,
+			ProxyServer: srv,
+			Source:      "netsh",
+		}
+	}
+	return WinHTTPProxyCheck{Source: "registry"}
+}
+
+// EvaluateDNSBypass returns true when connected to a Cairn router and the active NIC DNS servers
+// do not point to the Cairn router IP (indicating manual DNS override bypassing router smart DNS).
+func EvaluateDNSBypass(connected bool, routerIP string, dnsServers []string) bool {
+	if !connected {
+		return false
+	}
+	rip := strings.TrimSpace(routerIP)
+	if rip == "" || len(dnsServers) == 0 {
+		return false
+	}
+	return !containsString(dnsServers, rip)
+}
+
+func extractUniqueHostsDomains(h HostsFileCheck) []string {
+	if !h.HasAIOverride || len(h.AIDomainOverrides) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(h.AIDomainOverrides))
+	out := make([]string, 0, len(h.AIDomainOverrides))
+	for _, o := range h.AIDomainOverrides {
+		d := strings.ToLower(strings.TrimSpace(o.Domain))
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	return out
+}
+
+// CollectLocalOSConflicts is the unified single-source-of-truth collector for all 5 local OS conflict classes:
+// 1) System/WinHTTP proxy, 2) Env proxy, 3) Third-party VPN/TUN, 4) DNS bypass / hosts AI override, 5) IPv6 direct leak.
+func CollectLocalOSConflicts(routerIP string, connected bool, ownRoamingActive bool) LocalOSConflictSnapshot {
 	sysProxy := CheckWindowsSystemProxy()
+	winHTTP := CheckWinHTTPProxy()
 	envProxy := CheckEnvProxy()
 	netSnap := collectWindowsNetworkSnapshot()
 	vpnCheck := DetectVpnAdapters(netSnap.Adapters)
+	conflictingVPN := FilterConflictingVPNAdapters(netSnap.Adapters, ownRoamingActive)
+	hostsCheck := CheckHostsFile("")
+	hostsDomains := extractUniqueHostsDomains(hostsCheck)
+	dnsBypass := EvaluateDNSBypass(connected, routerIP, netSnap.DNSServers)
+	ipv6Leak, ipv6Addrs := DetectIPv6DirectLeak(netSnap.Adapters)
+
+	anyConflict := sysProxy.HasConflict || winHTTP.Enabled || envProxy.HasConflict ||
+		len(conflictingVPN) > 0 || hostsCheck.HasAIOverride || dnsBypass || ipv6Leak
+
+	return LocalOSConflictSnapshot{
+		SystemProxy:          sysProxy,
+		WinHTTPProxy:         winHTTP,
+		EnvProxy:             envProxy,
+		VpnTun:               vpnCheck,
+		ConflictingAdapters:  conflictingVPN,
+		HostsFile:            hostsCheck,
+		HostsOverrideDomains: hostsDomains,
+		DefaultGateways:      netSnap.DefaultGateways,
+		DNSServers:           netSnap.DNSServers,
+		DNSBypass:            dnsBypass,
+		IPv6DirectLeak:       ipv6Leak,
+		IPv6GlobalAddrs:      ipv6Addrs,
+		AnyConflict:          anyConflict,
+	}
+}
+
+func RunProxyConflictCheck() ProxyConflictReport {
+	local := CollectLocalOSConflicts("", false, false)
+	sysProxy := local.SystemProxy
+	envProxy := local.EnvProxy
+	vpnCheck := local.VpnTun
 
 	suggestions := []string{}
 	if sysProxy.HasConflict {
@@ -285,11 +443,11 @@ func RunNetworkDoctor(ctx context.Context, routerIP string, routerPort int) Doct
 		routerPort = DefaultRouterPort
 	}
 
-	sysProxy := CheckWindowsSystemProxy()
-	envProxy := CheckEnvProxy()
-	netSnap := collectWindowsNetworkSnapshot()
-	vpnCheck := DetectVpnAdapters(netSnap.Adapters)
-	hostsCheck := CheckHostsFile("")
+	local := CollectLocalOSConflicts(routerIP, false, false)
+	sysProxy := local.SystemProxy
+	envProxy := local.EnvProxy
+	vpnCheck := local.VpnTun
+	hostsCheck := local.HostsFile
 
 	client := NewRouterClient(routerIP, routerPort)
 	probe := client.ProbeSession(ctx)
@@ -297,10 +455,10 @@ func RunNetworkDoctor(ctx context.Context, routerIP string, routerPort int) Doct
 	routerCheck := RouterNetworkCheck{
 		TargetRouterIP:        routerIP,
 		SessionURL:            probe.SessionURL,
-		DefaultGateways:       netSnap.DefaultGateways,
-		DNSServers:            netSnap.DNSServers,
-		GatewayPointsToRouter: containsString(netSnap.DefaultGateways, routerIP),
-		DNSPointsToRouter:     containsString(netSnap.DNSServers, routerIP),
+		DefaultGateways:       local.DefaultGateways,
+		DNSServers:            local.DNSServers,
+		GatewayPointsToRouter: containsString(local.DefaultGateways, routerIP),
+		DNSPointsToRouter:     containsString(local.DNSServers, routerIP),
 		RouterReachable:       probe.Reachable,
 		RouterHTTPStatus:      probe.HTTPStatus,
 		RouterLatencyMs:       probe.LatencyMs,

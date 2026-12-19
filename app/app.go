@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,7 +37,9 @@ type AppController struct {
 	roamingAutoTunnel bool
 	roamingTunMode    bool
 	roamingProxyPort  int
-	workspacesCfg    []WorkspaceProfile
+	roamingSplitMode  string
+	roamingFailClosed bool
+	workspacesCfg     []WorkspaceProfile
 	savedRouters     []SavedRouterProfile
 	creds            *PairingCache
 	busState         BusState
@@ -51,6 +54,9 @@ type AppController struct {
 	sentinel       *ToolBusSentinel
 	feed           *DesktopFeedManager
 	deviceEnv      *DeviceEnvReporter
+	procCatalog    *ProcessCatalogManager
+	repair         *RepairManager
+	antiRisk       *AntiRiskGuardManager
 	compute        *ComputeBridgeManager
 	computeGateway *ComputeGatewayServer
 	keepAwake      *KeepAwakeGuard
@@ -60,9 +66,10 @@ type AppController struct {
 	purity     *SlotPurityManager
 	roaming       *RoamingGuardManager
 	roamingTunnel *RoamingTunnelManager
+	aiGuard          *RoamingAIGuardEngine
+	wfpPushMu        sync.Mutex
+	roamingSvcOpBusy atomic.Bool
 	remoteLan     *RemoteLanManager
-	remoteAssist  *RemoteAssistManager
-	exitShare     *ExitShareManager
 	selfUpdate    *SelfUpdateManager
 	clientSync    *ClientConfigSyncManager
 	tray          *TrayManager
@@ -114,6 +121,8 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		roamingAutoTunnel:     savedSettings.RoamingAutoTunnelEnabled,
 		roamingTunMode:        savedSettings.RoamingTunMode,
 		roamingProxyPort:      NormalizeRoamingLocalProxyPort(savedSettings.RoamingLocalProxyPort),
+		roamingSplitMode:      NormalizeRoamingSplitMode(savedSettings.RoamingSplitMode),
+		roamingFailClosed:     savedSettings.RoamingFailClosedEnabled,
 		workspacesCfg:         savedSettings.Workspaces,
 		savedRouters:          savedSettings.SavedRouters,
 		busState:              BusStateDisconnected,
@@ -159,9 +168,13 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.roamingProxyPort,
 		a.getRouterConnSnapshot,
 	)
+	a.aiGuard = NewRoamingAIGuardEngine(a.roamingSplitMode, a.roamingFailClosed)
 	a.roamingTunnel.SetTunMode(a.roamingTunMode)
 	a.roaming.preProbeStopTunnelFn = a.roamingTunnel.StopTunnelForHomeLAN
-	a.roaming.onStateEvaluated = a.roamingTunnel.OnRoamingStateChanged
+	a.roaming.onStateEvaluated = func(st RoamingStatus, profWithSecret *RoamingHomeProfile) {
+		a.roamingTunnel.OnRoamingStateChanged(st, profWithSecret)
+		a.syncAIGuardFromRoamingState(st)
+	}
 	a.roaming.onHomeLANEntered = func(st RoamingStatus) {
 		a.requestTrayRefresh()
 		if a.deviceEnv != nil {
@@ -174,9 +187,18 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 			a.feed.TriggerRefresh()
 		}
 	}
+	a.roaming.onNetChange = func() {
+		if a.deviceEnv != nil {
+			a.deviceEnv.TriggerReport()
+		}
+	}
 	a.roaming.localTunnelCheckFn = a.roamingTunnel.TunnelReachability
 	a.roamingTunnel.SetOnTunnelConnected(func(endpoint string, latencyMs int64) {
 		a.roaming.NotifyZeroDriverTunnelConnected(endpoint, latencyMs)
+		if a.aiGuard != nil {
+			a.aiGuard.UpdateGuardState(GuardStateRoamingConnected)
+			go a.pushWFPPolicyToService()
+		}
 		a.requestTrayRefresh()
 		if a.sentinel != nil {
 			a.sentinel.TriggerReconnect()
@@ -189,6 +211,12 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		}
 	})
 	a.roamingTunnel.SetOnTunnelExited(func() {
+		if a.aiGuard != nil && a.roaming != nil {
+			if a.roaming.Status().State != RoamingStateAtHomeLAN {
+				a.aiGuard.UpdateGuardState(GuardStateRoamingFailClosed)
+				go a.pushWFPPolicyToService()
+			}
+		}
 		time.AfterFunc(2*time.Second, func() {
 			if a.roaming != nil {
 				a.roaming.ProbeNow()
@@ -197,6 +225,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	})
 	a.roamingTunnel.SetOnStateChanged(a.requestTrayRefresh)
 	a.feed.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
+	a.feed.SetForegroundProvider(a.IsPanelForeground)
 	a.sentinel.SetBusBaseResolver(func() string {
 		if a.roamingTunnel == nil {
 			return ""
@@ -206,6 +235,8 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		}
 		return ""
 	})
+	a.procCatalog = NewProcessCatalogManager("")
+	a.antiRisk = NewAntiRiskGuardManager()
 	a.preflight = NewPreflightGuardManager(
 		a.IsPreflightGuardEnabled,
 		a.IsNotificationsMuted,
@@ -213,6 +244,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.GetEnvStatus,
 		a.onFeedBalloon,
 	)
+	a.preflight.SetCatalogManager(a.procCatalog)
 	a.preflight.roamingExposedFn = a.roaming.IsRoamingExposed
 	a.deviceEnv = NewDeviceEnvReporter(
 		func() (PairingCache, bool) {
@@ -232,9 +264,20 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.IsNotificationsMuted,
 		a.onFeedBalloon,
 		func() []string { return a.preflight.Status().RunningApps },
-		func() bool { return a.roamingTunnel != nil && a.roamingTunnel.Status().TunActive },
+		a.isOwnRoamingActive,
 	)
 	a.deviceEnv.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
+	a.roamingTunnel.SetRoamingForwardResolver(func() (string, int) {
+		if a.remoteLan == nil {
+			return "", 0
+		}
+		return a.remoteLan.ActiveRoamingForwardEndpoint()
+	})
+	a.repair = NewRepairManager("", func() {
+		if a.deviceEnv != nil {
+			a.deviceEnv.TriggerReport()
+		}
+	})
 	a.selfUpdate = NewSelfUpdateManager(
 		a.getRouterConnSnapshot,
 		a.getRoamingProxyPort,
@@ -246,11 +289,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.getRouterConnSnapshot,
 		a.getRoamingProxyPort,
 	)
-	a.remoteAssist = NewRemoteAssistManager()
-	a.remoteAssist.SetOnStateChanged(a.requestTrayRefresh)
 	a.remoteLan = NewRemoteLanManager("", a.clientName, a.onFeedBalloon)
-	a.exitShare = NewExitShareManager()
-	a.exitShare.SetOnClientStateChanged(a.requestTrayRefresh)
 	return a
 }
 
@@ -313,6 +352,8 @@ func (a *AppController) currentSettingsLocked() HelperSettings {
 		RoamingAutoTunnelEnabled:   a.roamingAutoTunnel,
 		RoamingTunMode:             a.roamingTunMode,
 		RoamingLocalProxyPort:      NormalizeRoamingLocalProxyPort(a.roamingProxyPort),
+		RoamingSplitMode:           NormalizeRoamingSplitMode(a.roamingSplitMode),
+		RoamingFailClosedEnabled:   a.roamingFailClosed,
 		Workspaces:                 wsCopy,
 		SavedRouters:               srCopy,
 	}
@@ -503,6 +544,8 @@ func (a *AppController) LoadCacheAndConnect() bool {
 		McpURL:     cached.McpURL,
 		BusURL:     cached.BusURL,
 		PairedAt:   cached.PairedAt,
+		Role:       cached.Role,
+		CanWrite:   cached.CanWrite,
 	})
 	sPath := a.settingsPath
 	settings := a.currentSettingsLocked()
@@ -517,6 +560,7 @@ func (a *AppController) LoadCacheAndConnect() bool {
 
 	a.sentinel.Start(*cached, nil)
 	a.feed.Start(*cached, nil)
+	go a.syncProcessCatalogAsync()
 	go a.maybeAutoEnableComputeShareAfterPairing()
 	a.compute.Start(*cached, nil)
 	go a.workspaces.FetchRouterSlots(context.Background())
@@ -608,15 +652,9 @@ func (a *AppController) VisualState() TrayVisualState {
 	if a.roaming != nil {
 		in.RoamingGuardState = a.roaming.Status().State
 	}
-	if a.remoteAssist != nil {
-		ra := a.remoteAssist.Status()
-		in.RemoteAssistState = ra.State
-		in.RemoteAssistRouterName = ra.RouterName
-	}
-	if a.exitShare != nil {
-		ex := a.exitShare.Status().Client
-		in.ExitShareClientState = ex.State
-		in.ExitShareClientLabel = ex.Label
+	if a.aiGuard != nil {
+		gs := a.aiGuard.Status()
+		in.RoamingFailClosed = gs.FailClosedEnabled && gs.GuardState == GuardStateRoamingFailClosed
 	}
 
 	return ComputeTrayVisualState(in)
@@ -636,6 +674,8 @@ type StatusSnapshot struct {
 	PairMessage       string                `json:"pair_message"`
 	HasCreds          bool                  `json:"has_creds"`
 	Paired            bool                  `json:"paired"`
+	Role              string                `json:"role,omitempty"`
+	CanWrite          bool                  `json:"can_write"`
 	SavedRouters      []SavedRouterSummary  `json:"saved_routers,omitempty"`
 	MaskedToken       string                `json:"masked_token"`
 	PairedAt          string                `json:"paired_at"`
@@ -643,6 +683,8 @@ type StatusSnapshot struct {
 	MuteNotifications bool                  `json:"mute_notifications"`
 	AlertCount        int                   `json:"alert_count"`
 	ApprovalCount     int                   `json:"approval_count"`
+	LANVerified       bool                  `json:"lan_verified"`
+	LANMismatchReason string                `json:"lan_mismatch_reason,omitempty"`
 	LastToolCall      string                `json:"last_tool_call"`
 	LastSync          []McpClientSyncResult `json:"last_sync"`
 }
@@ -688,9 +730,16 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 		LastToolCall:      ltc,
 		LastSync:          lsync,
 	}
+	if a.roaming != nil {
+		rst := a.roaming.Status()
+		snap.LANVerified = rst.LANVerified
+		snap.LANMismatchReason = rst.LANMismatchReason
+	}
 	if creds != nil && creds.McpToken != "" {
 		snap.HasCreds = true
 		snap.Paired = true
+		snap.Role = creds.EffectiveRole()
+		snap.CanWrite = creds.EffectiveCanWrite()
 		snap.MaskedToken = FormatMaskedToken(creds.McpToken)
 		snap.PairedAt = creds.PairedAt
 	}
@@ -712,6 +761,7 @@ func (a *AppController) ListSavedRouters() []SavedRouterSummary {
 		if !ok {
 			continue
 		}
+		pc := PairingCache{Role: norm.Role, CanWrite: norm.CanWrite}
 		out = append(out, SavedRouterSummary{
 			ID:         norm.ID,
 			Name:       norm.Name,
@@ -720,6 +770,8 @@ func (a *AppController) ListSavedRouters() []SavedRouterSummary {
 			RouterURL:  RouterBaseURL(norm.RouterIP, norm.RouterPort),
 			PairedAt:   norm.PairedAt,
 			LastUsedAt: norm.LastUsedAt,
+			Role:       pc.EffectiveRole(),
+			CanWrite:   pc.EffectiveCanWrite(),
 			Active:     hasCreds && strings.EqualFold(norm.ID, activeID),
 		})
 	}
@@ -754,6 +806,8 @@ func (a *AppController) SwitchSavedRouter(id string) (StatusSnapshot, error) {
 		McpURL:     found.McpURL,
 		BusURL:     found.BusURL,
 		PairedAt:   found.PairedAt,
+		Role:       found.Role,
+		CanWrite:   found.CanWrite,
 	}
 	a.creds = &creds
 	a.routerIP = creds.RouterIP
@@ -777,6 +831,7 @@ func (a *AppController) SwitchSavedRouter(id string) (StatusSnapshot, error) {
 	a.sentinel.Start(creds, nil)
 	a.feed.Start(creds, nil)
 	a.compute.Start(creds, nil)
+	go a.syncProcessCatalogAsync()
 	go a.workspaces.FetchRouterSlots(context.Background())
 	go a.procTel.SyncOnce(context.Background(), true)
 	go a.roaming.CheckOnce(context.Background())
@@ -965,6 +1020,8 @@ func (a *AppController) finishPairing(creds PairingCache) {
 		BusURL:     creds.BusURL,
 		PairedAt:   creds.PairedAt,
 		LastUsedAt: time.Now().Format(time.RFC3339),
+		Role:       creds.Role,
+		CanWrite:   creds.CanWrite,
 	})
 	sPath := a.settingsPath
 	settings := a.currentSettingsLocked()
@@ -980,6 +1037,7 @@ func (a *AppController) finishPairing(creds PairingCache) {
 	a.sentinel.Start(creds, nil)
 	a.feed.Start(creds, nil)
 	a.compute.Start(creds, nil)
+	go a.syncProcessCatalogAsync()
 	go a.workspaces.FetchRouterSlots(context.Background())
 	go a.procTel.SyncOnce(context.Background(), true)
 	go a.roaming.CheckOnce(context.Background())
@@ -1518,6 +1576,146 @@ func (a *AppController) GetRoamingTunnelStatus() RoamingTunnelStatus {
 	return a.roamingTunnel.Status()
 }
 
+// isOwnRoamingActive reports whether CairnHelper's own roaming guard or tunnel is actively engaged
+// (ROAMING_CONNECTED, ROAMING_FAIL_CLOSED, active TUN/tunnel, or legacy roaming_tunnel_home).
+func (a *AppController) isOwnRoamingActive() bool {
+	if a.aiGuard != nil {
+		gs := a.aiGuard.Status().GuardState
+		if gs == GuardStateRoamingConnected || gs == GuardStateRoamingFailClosed {
+			return true
+		}
+	}
+	if a.roamingTunnel != nil {
+		ts := a.roamingTunnel.Status()
+		if ts.TunActive || ts.TunnelConnected {
+			return true
+		}
+	}
+	return a.roaming != nil && a.roaming.Status().State == RoamingStateRoamingTunnelHome
+}
+
+func (a *AppController) GetRoamingGuardStatus() RoamingAIGuardStatus {
+	if a.aiGuard == nil {
+		return RoamingAIGuardStatus{
+			GuardState:        GuardStateUnpaired,
+			GuardStateLabel:   GuardStateLabel(GuardStateUnpaired),
+			SplitMode:         RoamingSplitModeAIFocus,
+			SplitModeLabel:    RoamingSplitModeLabel(RoamingSplitModeAIFocus),
+			FailClosedEnabled: true,
+			RecentBlocks:      []FailClosedBlockEvent{},
+			GeoIPAttribution:  DBIPAttribution,
+		}
+	}
+	return a.aiGuard.Status()
+}
+
+func (a *AppController) SetRoamingGuardConfig(splitMode *string, failClosedEnabled *bool) (RoamingAIGuardStatus, error) {
+	a.mu.Lock()
+	if splitMode != nil {
+		a.roamingSplitMode = NormalizeRoamingSplitMode(*splitMode)
+	}
+	if failClosedEnabled != nil {
+		a.roamingFailClosed = *failClosedEnabled
+	}
+	sPath := a.settingsPath
+	settings := a.currentSettingsLocked()
+	a.mu.Unlock()
+
+	if strings.TrimSpace(sPath) != "" {
+		_ = SaveHelperSettingsAt(sPath, settings)
+	}
+	if a.aiGuard != nil {
+		a.aiGuard.SetConfig(splitMode, failClosedEnabled)
+	}
+	go a.pushWFPPolicyToService()
+	a.requestTrayRefresh()
+	return a.GetRoamingGuardStatus(), nil
+}
+
+// OnPowerResume reacts to Windows WM_POWERBROADCAST suspend/resume at 0ms by forcing
+// ROAMING_FAIL_CLOSED before any background AI client can leak direct SYN packets.
+func (a *AppController) OnPowerResume() {
+	if a.aiGuard != nil {
+		a.aiGuard.OnPowerResume()
+		go a.pushWFPPolicyToService()
+	}
+	if a.roaming != nil {
+		a.roaming.OnPowerResume()
+	}
+	a.requestTrayRefresh()
+}
+
+func (a *AppController) syncAIGuardFromRoamingState(st RoamingStatus) {
+	if a.aiGuard == nil {
+		return
+	}
+	tunnelConn := false
+	if a.roamingTunnel != nil {
+		q := a.roamingTunnel.QuickState()
+		tunnelConn = q.TunnelConnected || q.TunActive
+	}
+	cur := a.aiGuard.Status()
+	next := MapLegacyRoamingState(st.State, tunnelConn, cur.SlotPinTripped)
+	a.aiGuard.UpdateGuardState(next)
+	go a.pushWFPPolicyToService()
+}
+
+func (a *AppController) pushWFPPolicyToService() {
+	if a.aiGuard == nil {
+		return
+	}
+	// Serialize IPC pushes so stale goroutines can never overwrite a newer ROAMING_FAIL_CLOSED state.
+	a.wfpPushMu.Lock()
+	defer a.wfpPushMu.Unlock()
+
+	st := a.aiGuard.Status()
+	client := NewRoamingServiceClient("", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	homeIP, _, _ := a.getRouterConnSnapshot()
+	protectedExes := DiscoverProtectedAIExePaths(os.Getenv("LOCALAPPDATA"), os.Getenv("ProgramFiles"))
+
+	if st.GuardState == GuardStateUnpaired || !st.FailClosedEnabled {
+		if resp, err := client.DisarmGuard(ctx); err == nil {
+			a.aiGuard.UpdateWFPStatus(WFPGuardStatus{
+				BackendName:    resp.WFPBackend,
+				Armed:          resp.WFPArmed,
+				DynamicSession: true,
+				GuardState:     resp.GuardState,
+				SplitMode:      resp.SplitMode,
+				RuleCount:      resp.WFPRuleCount,
+				LastHealthOK:   true,
+				LastError:      resp.GuardLastError,
+			})
+		}
+		return
+	}
+
+	// For LAN_GUARD, ApplyGuard still disarms all WFP filters (0 rules) while priming
+	// CairnRoamingSvc with ProtectedExePaths so 0ms sleep/wake Fail-Closed works immediately.
+	pol := WFPGuardPolicy{
+		GuardState:        st.GuardState,
+		SplitMode:         st.SplitMode,
+		FailClosedEnabled: st.FailClosedEnabled,
+		ProtectedExePaths: protectedExes,
+		TunInterfaceName:  easyTierTunDevName,
+		HomeRouterIP:      homeIP,
+	}
+	if resp, err := client.ApplyGuard(ctx, pol); err == nil {
+		a.aiGuard.UpdateWFPStatus(WFPGuardStatus{
+			BackendName:    resp.WFPBackend,
+			Armed:          resp.WFPArmed,
+			DynamicSession: true,
+			GuardState:     resp.GuardState,
+			SplitMode:      resp.SplitMode,
+			RuleCount:      resp.WFPRuleCount,
+			LastHealthOK:   resp.GuardLastError == "",
+			LastError:      resp.GuardLastError,
+		})
+	}
+}
+
 func (a *AppController) SetRoamingTunnelConfig(autoEnabled *bool, tunMode *bool, proxyPort *int) (RoamingTunnelStatus, error) {
 	if proxyPort != nil && (*proxyPort < 1 || *proxyPort > 65535) {
 		return a.GetRoamingTunnelStatus(), fmt.Errorf("本地统一入口端口必须在 1 ~ 65535 之间")
@@ -1569,10 +1767,15 @@ func (a *AppController) probeRoamingLiveAndReevaluate() {
 }
 
 func (a *AppController) InstallRoamingService() (RoamingTunnelStatus, error) {
-	if err := InstallRoamingServiceElevated(); err != nil {
+	if !a.roamingSvcOpBusy.CompareAndSwap(false, true) {
+		return a.GetRoamingTunnelStatus(), ErrRoamingServiceOpInProgress
+	}
+	defer a.roamingSvcOpBusy.Store(false)
+
+	if err := installRoamingServiceElevatedFn(); err != nil {
 		return a.GetRoamingTunnelStatus(), err
 	}
-	// Clicking "一键安装并开启原 IP 透明直连" ensures TUN mode and auto-tunnel are enabled immediately,
+	// Clicking "开启护航服务" ensures TUN mode and auto-tunnel are enabled immediately,
 	// then triggers a live network probe so roaming/hotspot laptops launch TUN right away.
 	enableTrue := true
 	_, _ = a.SetRoamingTunnelConfig(&enableTrue, &enableTrue, nil)
@@ -1603,10 +1806,15 @@ func (a *AppController) RetryRoamingTun() (RoamingTunnelStatus, error) {
 }
 
 func (a *AppController) UninstallRoamingService() (RoamingTunnelStatus, error) {
+	if !a.roamingSvcOpBusy.CompareAndSwap(false, true) {
+		return a.GetRoamingTunnelStatus(), ErrRoamingServiceOpInProgress
+	}
+	defer a.roamingSvcOpBusy.Store(false)
+
 	if a.roamingTunnel != nil {
 		a.roamingTunnel.ensureServiceTunStoppedIfActive()
 	}
-	if err := UninstallRoamingServiceElevated(); err != nil {
+	if err := uninstallRoamingServiceElevatedFn(); err != nil {
 		return a.GetRoamingTunnelStatus(), err
 	}
 	if a.roamingTunnel != nil {
@@ -1721,7 +1929,141 @@ func (a *AppController) GetEnvStatusWithRegion(ctx context.Context, regionOverri
 			useRegion = norm
 		}
 	}
-	return GetEnvSyncStatusWithRegion(ctx, ip, port, creds, useRegion)
+	return GetEnvSyncStatusWithOptions(ctx, ip, port, creds, useRegion, a.isOnCairnLAN())
+}
+
+func (a *AppController) isOnCairnLAN() bool {
+	if a.roaming != nil && a.roaming.Status().State == RoamingStateAtHomeLAN {
+		return true
+	}
+	a.mu.RLock()
+	bst := a.busState
+	a.mu.RUnlock()
+	return bst == BusStateConnected
+}
+
+func (a *AppController) IsPanelForeground() bool {
+	a.mu.RLock()
+	p := a.panel
+	a.mu.RUnlock()
+	if p == nil {
+		return false
+	}
+	return p.IsRecentlyActive(45 * time.Second)
+}
+
+func (a *AppController) syncProcessCatalogAsync() {
+	if a.procCatalog == nil {
+		return
+	}
+	ip, port, creds := a.getRouterConnSnapshot()
+	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
+		return
+	}
+	cp := *creds
+	if cp.RouterIP == "" {
+		cp.RouterIP = ip
+	}
+	if cp.RouterPort == 0 {
+		cp.RouterPort = port
+	}
+	rc := NewRouterClientForCreds(cp)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if updated, _ := a.procCatalog.SyncFromRouter(ctx, rc, cp.McpToken); updated && a.preflight != nil {
+		a.preflight.SetCatalogManager(a.procCatalog)
+	}
+}
+
+func (a *AppController) GetRepairStatus() RepairStatusResponse {
+	if a.repair == nil {
+		return RepairStatusResponse{CheckedAt: time.Now().Format(time.RFC3339)}
+	}
+	ip, _, creds := a.getRouterConnSnapshot()
+	connected := creds != nil && strings.TrimSpace(creds.McpToken) != ""
+	return a.repair.Status(ip, connected, a.isOwnRoamingActive())
+}
+
+func (a *AppController) RepairSystemProxy() (RepairActionResult, error) {
+	if a.repair == nil {
+		return RepairActionResult{OK: false, Action: "repair_proxy"}, fmt.Errorf("修复模块未初始化")
+	}
+	return a.repair.RepairSystemProxy()
+}
+
+func (a *AppController) RepairEnvProxy() (RepairActionResult, error) {
+	if a.repair == nil {
+		return RepairActionResult{OK: false, Action: "repair_env_proxy"}, fmt.Errorf("修复模块未初始化")
+	}
+	return a.repair.RepairEnvProxy()
+}
+
+func (a *AppController) RestoreRepairBackup() (RepairActionResult, error) {
+	if a.repair == nil {
+		return RepairActionResult{OK: false, Action: "restore"}, fmt.Errorf("修复模块未初始化")
+	}
+	return a.repair.RestoreBackup()
+}
+
+func (a *AppController) OpenNetworkConnectionsPanel() error {
+	if a.repair == nil {
+		return fmt.Errorf("修复模块未初始化")
+	}
+	return a.repair.OpenNetPanel()
+}
+
+func (a *AppController) GetAntiRiskAlerts() AntiRiskAlertsResponse {
+	if a.antiRisk == nil {
+		return AntiRiskAlertsResponse{CheckedAt: time.Now().Format(time.RFC3339), Alerts: []AntiRiskAlertCard{}}
+	}
+	ip, port, _ := a.getRouterConnSnapshot()
+
+	repSt := a.GetRepairStatus()
+	pfSt := a.preflight.Status()
+	var routerEnvAlerts []DeviceEnvAlertNotice
+	if a.deviceEnv != nil {
+		routerEnvAlerts = a.deviceEnv.LastAlerts()
+	}
+	var feedAlerts []DesktopAlertItem
+	if a.feed != nil {
+		feedAlerts = a.feed.Snapshot().Alerts
+	}
+	lanVerified := false
+	lanMismatch := ""
+	if a.roaming != nil {
+		rst := a.roaming.Status()
+		lanVerified = rst.LANVerified
+		lanMismatch = rst.LANMismatchReason
+	}
+	return a.antiRisk.EvaluateAlerts(AntiRiskEvalInput{
+		RouterBaseURL:     RouterBaseURL(ip, port),
+		LocalConflicts:    repSt.Conflicts,
+		RouterEnvAlerts:   routerEnvAlerts,
+		FeedAlerts:        feedAlerts,
+		MatchedProcesses:  pfSt.MatchedApps,
+		ActiveRiskApps:    pfSt.RunningApps,
+		LANVerified:       lanVerified,
+		LANMismatchReason: lanMismatch,
+		HasRepairBackup:   repSt.HasBackup,
+	})
+}
+
+func (a *AppController) SnoozeAntiRiskAlert(id string, minutes int) time.Time {
+	if a.antiRisk == nil {
+		return time.Time{}
+	}
+	dur := DefaultAntiRiskSnoozeDuration
+	if minutes > 0 {
+		dur = time.Duration(minutes) * time.Minute
+	}
+	return a.antiRisk.Snooze(id, dur)
+}
+
+func (a *AppController) DismissAntiRiskAlert(id string) {
+	if a.antiRisk == nil {
+		return
+	}
+	a.antiRisk.Dismiss(id)
 }
 
 func (a *AppController) SyncEnvMode(ctx context.Context, mode EnvSyncMode) EnvSyncApplyResult {
@@ -1751,7 +2093,7 @@ func (a *AppController) SyncEnvModeWithRegion(ctx context.Context, mode EnvSyncM
 	}
 	a.mu.RUnlock()
 
-	res := ApplyEnvSyncModeWithRegion(ctx, mode, useRegion, ip, port, creds)
+	res := ApplyEnvSyncModeWithOptions(ctx, mode, useRegion, ip, port, creds, a.isOnCairnLAN())
 	if tray != nil {
 		if res.OK {
 			body := fmt.Sprintf("%s：时区 %s，区域 %s（不动输入法与 Wi-Fi）", res.ModeLabel, res.Plan.TargetTimezone, res.Plan.TargetCulture)
@@ -1772,75 +2114,23 @@ func (a *AppController) SyncEnvModeWithRegion(ctx context.Context, mode EnvSyncM
 	return res
 }
 
-func (a *AppController) GetRemoteAssistStatus() RemoteAssistStatus {
-	if a.remoteAssist == nil {
-		return RemoteAssistStatus{State: RemoteAssistStateIdle}
+// DetectUniversalCodeType identifies the protocol scheme of a pasted Cairn code.
+func DetectUniversalCodeType(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(s, "cairn-roam://") {
+		return "roam"
 	}
-	return a.remoteAssist.Status()
+	return ""
 }
 
-func (a *AppController) ConnectRemoteAssist(code string) (RemoteAssistStatus, error) {
-	if a.remoteAssist == nil {
-		return RemoteAssistStatus{State: RemoteAssistStateIdle}, fmt.Errorf("远程协助模块未初始化")
-	}
-	return a.remoteAssist.Connect(code)
-}
-
-func (a *AppController) DisconnectRemoteAssist() RemoteAssistStatus {
-	if a.remoteAssist == nil {
-		return RemoteAssistStatus{State: RemoteAssistStateIdle}
-	}
-	return a.remoteAssist.Disconnect()
-}
-
-func (a *AppController) GetExitShareStatus() ExitShareCombinedStatus {
-	if a.exitShare == nil {
-		return ExitShareCombinedStatus{
-			Client: ExitShareClientStatus{State: ExitClientStateIdle},
-		}
-	}
-	return a.exitShare.Status()
-}
-
-func (a *AppController) StartExitShareServer(cfg ExitShareStartConfig) (ExitShareServerStatus, error) {
-	if a.exitShare == nil {
-		return ExitShareServerStatus{}, fmt.Errorf("宽带出口共享模块未初始化")
-	}
-	return a.exitShare.StartServer(cfg)
-}
-
-func (a *AppController) StopExitShareServer() ExitShareServerStatus {
-	if a.exitShare == nil {
-		return ExitShareServerStatus{}
-	}
-	return a.exitShare.StopServer()
-}
-
-func (a *AppController) ConnectExitShare(code string) (ExitShareClientStatus, error) {
-	if a.exitShare == nil {
-		return ExitShareClientStatus{State: ExitClientStateIdle}, fmt.Errorf("宽带出口借用模块未初始化")
-	}
-	return a.exitShare.ConnectClient(code)
-}
-
-func (a *AppController) DisconnectExitShare() ExitShareClientStatus {
-	if a.exitShare == nil {
-		return ExitShareClientStatus{State: ExitClientStateIdle}
-	}
-	return a.exitShare.DisconnectClient()
-}
-
-// UniversalCodeResult is returned by POST /api/universal-code/apply for any of
-// cairn-roam://, cairn-assist://, or cairn-exit:// codes.
+// UniversalCodeResult is returned by POST /api/universal-code/apply for cairn-roam:// codes.
 type UniversalCodeResult struct {
-	OK               bool                   `json:"ok"`
-	CodeType         string                 `json:"code_type"` // "roam" | "assist" | "exit" | ""
-	TypeLabel        string                 `json:"type_label,omitempty"`
-	Message          string                 `json:"message,omitempty"`
-	Error            string                 `json:"error,omitempty"`
-	RoamingResult    *RoamingInviteResult   `json:"roaming_result,omitempty"`
-	AssistStatus     *RemoteAssistStatus    `json:"assist_status,omitempty"`
-	ExitClientStatus *ExitShareClientStatus `json:"exit_client_status,omitempty"`
+	OK            bool                 `json:"ok"`
+	CodeType      string               `json:"code_type"` // "roam" | ""
+	TypeLabel     string               `json:"type_label,omitempty"`
+	Message       string               `json:"message,omitempty"`
+	Error         string               `json:"error,omitempty"`
+	RoamingResult *RoamingInviteResult `json:"roaming_result,omitempty"`
 }
 
 func (a *AppController) ApplyUniversalCode(ctx context.Context, rawCode string) UniversalCodeResult {
@@ -1848,7 +2138,7 @@ func (a *AppController) ApplyUniversalCode(ctx context.Context, rawCode string) 
 	if code == "" {
 		return UniversalCodeResult{
 			OK:    false,
-			Error: "请粘贴 cairn-roam://（回家漫游）、cairn-assist://（远程帮配）或 cairn-exit://（宽带共享）接入码",
+			Error: "请粘贴 cairn-roam://（回家漫游）接入码",
 		}
 	}
 	kind := DetectUniversalCodeType(code)
@@ -1875,46 +2165,10 @@ func (a *AppController) ApplyUniversalCode(ctx context.Context, rawCode string) 
 			Message:       msg,
 			RoamingResult: res,
 		}
-	case "assist":
-		st, err := a.ConnectRemoteAssist(code)
-		if err != nil {
-			return UniversalCodeResult{
-				OK:           false,
-				CodeType:     "assist",
-				TypeLabel:    "远程帮配协助码",
-				Error:        err.Error(),
-				AssistStatus: &st,
-			}
-		}
-		return UniversalCodeResult{
-			OK:           true,
-			CodeType:     "assist",
-			TypeLabel:    "远程帮配协助码",
-			Message:      fmt.Sprintf("已识别为远程帮配协助码，正在连入 %s 管理后台（就绪后自动免密打开）...", st.RouterName),
-			AssistStatus: &st,
-		}
-	case "exit":
-		st, err := a.ConnectExitShare(code)
-		if err != nil {
-			return UniversalCodeResult{
-				OK:               false,
-				CodeType:         "exit",
-				TypeLabel:        "宽带出口共享码",
-				Error:            err.Error(),
-				ExitClientStatus: &st,
-			}
-		}
-		return UniversalCodeResult{
-			OK:               true,
-			CodeType:         "exit",
-			TypeLabel:        "宽带出口共享码",
-			Message:          fmt.Sprintf("已识别为宽带共享码，正在建立「%s」零驱动出口通道（本地 SOCKS5 端口 %d）...", st.Label, st.LocalPort),
-			ExitClientStatus: &st,
-		}
 	default:
 		return UniversalCodeResult{
 			OK:    false,
-			Error: "无法识别该接入码格式：请确认以 cairn-roam://、cairn-assist:// 或 cairn-exit:// 开头",
+			Error: "无法识别该接入码格式：请确认以 cairn-roam:// 开头",
 		}
 	}
 }
@@ -1949,14 +2203,14 @@ func (a *AppController) Shutdown() {
 	if a.roamingTunnel != nil {
 		a.roamingTunnel.Stop()
 	}
-	if a.remoteAssist != nil {
-		a.remoteAssist.Stop()
+	// Best-effort disarm of any service-side WFP rules when user explicitly exits CairnHelper.
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		_, _ = NewRoamingServiceClient("", "").DisarmGuard(ctx)
+		cancel()
 	}
 	if a.remoteLan != nil {
 		a.remoteLan.Stop()
-	}
-	if a.exitShare != nil {
-		a.exitShare.Stop()
 	}
 	a.workspaces.Shutdown()
 	if panel != nil {

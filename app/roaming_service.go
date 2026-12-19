@@ -24,22 +24,50 @@ import (
 )
 
 const (
-	RoamingServiceName        = "CairnRoamingSvc"
-	RoamingServiceDisplayName = "成蹊零感漫游服务 (Cairn Roaming Service)"
-	RoamingServiceDescription = "成蹊电脑助手轻量后台漫游服务，用于离家时免弹窗创建虚拟网卡原 IP 直连公司内网。"
-	RoamingServiceListenAddr  = "127.0.0.1:18089"
+	RoamingServiceName          = "CairnRoamingSvc"
+	RoamingServiceDisplayName   = "成蹊零感漫游服务 (Cairn Roaming Service)"
+	RoamingServiceDescription   = "成蹊电脑助手轻量后台漫游服务，用于离家时免弹窗创建虚拟网卡原 IP 直连公司内网。"
+	RoamingServiceListenAddr    = "127.0.0.1:18089"
+	RoamingServiceInstallFlag   = "--install-roaming-service"
+	RoamingServiceUninstallFlag = "--uninstall-roaming-service"
 )
 
-// RoamingSvcStatusResp is returned by GET /svc/status, POST /svc/start-tun, and POST /svc/stop-tun.
+var (
+	// ErrRoamingServiceElevationCancelled indicates the user clicked "No" on the Windows UAC prompt.
+	ErrRoamingServiceElevationCancelled = errors.New("你取消了系统管理员授权，未做任何改动")
+	// ErrRoamingServiceOpInProgress prevents concurrent UAC prompts or overlapping SCM operations.
+	ErrRoamingServiceOpInProgress = errors.New("护航服务操作正在进行中，请在系统授权弹窗中完成确认或稍后再试")
+
+	// Testable hooks (default to real platform implementations).
+	installRoamingServiceElevatedFn   = InstallRoamingServiceElevated
+	uninstallRoamingServiceElevatedFn = UninstallRoamingServiceElevated
+)
+
+// isAllowedRoamingServiceElevateFlag enforces a strict constant allowlist for self-elevation arguments
+// so no arbitrary external parameters can ever be passed to ShellExecuteExW("runas").
+func isAllowedRoamingServiceElevateFlag(flagArg string) bool {
+	return flagArg == RoamingServiceInstallFlag || flagArg == RoamingServiceUninstallFlag
+}
+
+// RoamingSvcStatusResp is returned by GET /svc/status, POST /svc/start-tun, POST /svc/stop-tun,
+// POST /svc/guard/apply, and POST /svc/guard/disarm.
 type RoamingSvcStatusResp struct {
-	OK           bool   `json:"ok"`
-	Running      bool   `json:"running"`
-	TunActive    bool   `json:"tun_active"`
-	TunVirtualIP string `json:"tun_virtual_ip,omitempty"`
-	RouterMeshIP string `json:"router_mesh_ip,omitempty"`
-	ForwardPort  int    `json:"forward_port,omitempty"`
-	LastError    string `json:"last_error,omitempty"`
-	DiagTail     string `json:"diag_tail,omitempty"`
+	OK               bool   `json:"ok"`
+	Running          bool   `json:"running"`
+	TunActive        bool   `json:"tun_active"`
+	TunVirtualIP     string `json:"tun_virtual_ip,omitempty"`
+	RouterMeshIP     string `json:"router_mesh_ip,omitempty"`
+	ForwardPort      int    `json:"forward_port,omitempty"`
+	LastError        string `json:"last_error,omitempty"`
+	DiagTail         string `json:"diag_tail,omitempty"`
+	GuardState       string `json:"guard_state,omitempty"`
+	SplitMode        string `json:"split_mode,omitempty"`
+	WFPArmed         bool   `json:"wfp_armed"`
+	WFPRuleCount     int    `json:"wfp_rule_count,omitempty"`
+	WFPBackend       string `json:"wfp_backend,omitempty"`
+	PowerResumeCount int    `json:"power_resume_count,omitempty"`
+	LastPowerEvent   string `json:"last_power_event,omitempty"`
+	GuardLastError   string `json:"guard_last_error,omitempty"`
 }
 
 // RoamingServiceSCMStatus is a non-elevated read-only snapshot of CairnRoamingSvc in Windows SCM.
@@ -138,6 +166,14 @@ type RoamingServiceServer struct {
 	tunDone       chan struct{}
 	tunLogBuf     *limitedBuffer
 	networkSecret string
+
+	// ADR-014 WFP 0ms anti-race guard & power-resume protection
+	wfpGuard         *WFPGuardController
+	healthInterval   time.Duration
+	healthCancel     context.CancelFunc
+	healthDone       chan struct{}
+	powerResumeCount int
+	lastPowerEvent   string
 }
 
 func NewRoamingServiceServer(listenAddr, tokenPath string) *RoamingServiceServer {
@@ -155,6 +191,8 @@ func NewRoamingServiceServer(listenAddr, tokenPath string) *RoamingServiceServer
 		reloadExitFn:        os.Exit,
 		listenRetryAttempts: 10,
 		listenRetryDelay:    200 * time.Millisecond,
+		wfpGuard:            NewWFPGuardController(nil),
+		healthInterval:      15 * time.Second,
 	}
 }
 
@@ -208,11 +246,22 @@ func (s *RoamingServiceServer) Start() error {
 		}
 	}
 
+	// Self-heal cleanup of any orphaned WFP sublayer before starting the IPC server.
+	s.mu.Lock()
+	if s.wfpGuard == nil {
+		s.wfpGuard = NewWFPGuardController(nil)
+	}
+	wfp := s.wfpGuard
+	s.mu.Unlock()
+	_ = wfp.StartupSelfHeal()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/svc/status", s.withAuth(s.handleStatus))
 	mux.HandleFunc("/svc/start-tun", s.withAuth(s.handleStartTun))
 	mux.HandleFunc("/svc/stop-tun", s.withAuth(s.handleStopTun))
 	mux.HandleFunc("/svc/reload-self", s.withAuth(s.handleReloadSelf))
+	mux.HandleFunc("/svc/guard/apply", s.withAuth(s.handleGuardApply))
+	mux.HandleFunc("/svc/guard/disarm", s.withAuth(s.handleGuardDisarm))
 
 	srv := &http.Server{
 		Handler:           mux,
@@ -222,11 +271,34 @@ func (s *RoamingServiceServer) Start() error {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	hCtx, hCancel := context.WithCancel(context.Background())
+	hDone := make(chan struct{})
+
 	s.mu.Lock()
 	s.token = tok
 	s.ln = ln
 	s.srv = srv
+	s.healthCancel = hCancel
+	s.healthDone = hDone
+	hInterval := s.healthInterval
 	s.mu.Unlock()
+	if hInterval <= 0 {
+		hInterval = 15 * time.Second
+	}
+
+	go func() {
+		defer close(hDone)
+		ticker := time.NewTicker(hInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hCtx.Done():
+				return
+			case <-ticker.C:
+				_ = wfp.HealthCheck()
+			}
+		}
+	}()
 
 	go func() {
 		_ = srv.Serve(ln)
@@ -235,6 +307,29 @@ func (s *RoamingServiceServer) Start() error {
 }
 
 func (s *RoamingServiceServer) Stop() {
+	s.mu.Lock()
+	hCancel := s.healthCancel
+	hDone := s.healthDone
+	wfp := s.wfpGuard
+	s.healthCancel = nil
+	s.healthDone = nil
+	s.mu.Unlock()
+
+	if hCancel != nil {
+		hCancel()
+	}
+	if hDone != nil {
+		select {
+		case <-hDone:
+		case <-time.After(1 * time.Second):
+		}
+	}
+
+	// Anti-lockout guarantee: always disarm and clean up ALL WFP rules on stop.
+	if wfp != nil {
+		_ = wfp.DisarmAndCleanup()
+	}
+
 	s.stopManagedTun()
 
 	s.mu.Lock()
@@ -299,6 +394,9 @@ func (s *RoamingServiceServer) statusSnapshot() RoamingSvcStatusResp {
 	diag := s.diagTail
 	logBuf := s.tunLogBuf
 	secret := s.networkSecret
+	wfp := s.wfpGuard
+	powerCount := s.powerResumeCount
+	lastPowerEv := s.lastPowerEvent
 	s.mu.RUnlock()
 
 	rawLog := ""
@@ -312,15 +410,27 @@ func (s *RoamingServiceServer) statusSnapshot() RoamingSvcStatusResp {
 	if tunActive {
 		virtualIP = detectEasyTierTunVirtualIP(routerMeshIP, rawLog)
 	}
+	var wfpSt WFPGuardStatus
+	if wfp != nil {
+		wfpSt = wfp.Status()
+	}
 	return RoamingSvcStatusResp{
-		OK:           true,
-		Running:      running,
-		TunActive:    tunActive,
-		TunVirtualIP: virtualIP,
-		RouterMeshIP: routerMeshIP,
-		ForwardPort:  forwardPort,
-		LastError:    lastError,
-		DiagTail:     diag,
+		OK:               true,
+		Running:          running,
+		TunActive:        tunActive,
+		TunVirtualIP:     virtualIP,
+		RouterMeshIP:     routerMeshIP,
+		ForwardPort:      forwardPort,
+		LastError:        lastError,
+		DiagTail:         diag,
+		GuardState:       wfpSt.GuardState,
+		SplitMode:        wfpSt.SplitMode,
+		WFPArmed:         wfpSt.Armed,
+		WFPRuleCount:     wfpSt.RuleCount,
+		WFPBackend:       wfpSt.BackendName,
+		PowerResumeCount: powerCount,
+		LastPowerEvent:   lastPowerEv,
+		GuardLastError:   wfpSt.LastError,
 	}
 }
 
@@ -604,6 +714,86 @@ func (s *RoamingServiceServer) handleStopTun(w http.ResponseWriter, r *http.Requ
 	writeSvcJSON(w, http.StatusOK, s.statusSnapshot())
 }
 
+func (s *RoamingServiceServer) handleGuardApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeSvcJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var policy WFPGuardPolicy
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&policy); err != nil {
+		writeSvcJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的 WFP 护航策略 JSON"})
+		return
+	}
+	s.mu.RLock()
+	wfp := s.wfpGuard
+	s.mu.RUnlock()
+	if wfp == nil {
+		writeSvcJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "WFP 护航控制器未初始化"})
+		return
+	}
+	if _, err := wfp.ApplyPolicy(policy); err != nil {
+		snap := s.statusSnapshot()
+		snap.OK = false
+		snap.GuardLastError = err.Error()
+		writeSvcJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":               false,
+			"error":            err.Error(),
+			"running":          snap.Running,
+			"wfp_armed":        snap.WFPArmed,
+			"wfp_rule_count":   snap.WFPRuleCount,
+			"guard_state":      snap.GuardState,
+			"guard_last_error": err.Error(),
+		})
+		return
+	}
+	writeSvcJSON(w, http.StatusOK, s.statusSnapshot())
+}
+
+func (s *RoamingServiceServer) handleGuardDisarm(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeSvcJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	s.mu.RLock()
+	wfp := s.wfpGuard
+	s.mu.RUnlock()
+	if wfp != nil {
+		_ = wfp.DisarmAndCleanup()
+	}
+	writeSvcJSON(w, http.StatusOK, s.statusSnapshot())
+}
+
+// OnPowerEvent reacts to Windows SCM SERVICE_CONTROL_POWEREVENT (suspend/resume) at 0ms
+// by arming Fail-Closed WFP lock before user-mode apps can leak direct SYN packets.
+func (s *RoamingServiceServer) OnPowerEvent(eventType uint32) {
+	const (
+		pbtSuspend         = 0x0004
+		pbtResumeSuspend   = 0x0007
+		pbtResumeAutomatic = 0x0012
+	)
+	var label string
+	switch eventType {
+	case pbtSuspend:
+		label = "suspend"
+	case pbtResumeSuspend:
+		label = "resume_suspend"
+	case pbtResumeAutomatic:
+		label = "resume_automatic"
+	default:
+		return
+	}
+
+	s.mu.Lock()
+	s.powerResumeCount++
+	s.lastPowerEvent = fmt.Sprintf("%s@%s", label, time.Now().Format("15:04:05"))
+	wfp := s.wfpGuard
+	s.mu.Unlock()
+
+	if wfp != nil {
+		_, _ = wfp.TriggerPowerResumeFailClosed()
+	}
+}
+
 // handleReloadSelf gracefully stops the managed easytier-core child process after a short delay
 // and exits with a non-zero code so Windows SCM automatically restarts CairnRoamingSvc on the
 // newly replaced CairnHelper.exe without requiring UAC.
@@ -631,6 +821,12 @@ func (s *RoamingServiceServer) handleReloadSelf(w http.ResponseWriter, r *http.R
 	s.reloadOnce.Do(func() {
 		go func() {
 			time.Sleep(delay)
+			s.mu.RLock()
+			wfp := s.wfpGuard
+			s.mu.RUnlock()
+			if wfp != nil {
+				_ = wfp.DisarmAndCleanup()
+			}
 			s.stopManagedTun()
 			// Release 127.0.0.1:18089 listener explicitly before exiting so the restarted SCM instance binds cleanly.
 			s.mu.Lock()
@@ -751,6 +947,14 @@ func (c *RoamingServiceClient) StartTun(ctx context.Context, req RoamingSvcStart
 
 func (c *RoamingServiceClient) StopTun(ctx context.Context) (RoamingSvcStatusResp, error) {
 	return c.doJSON(ctx, http.MethodPost, "/svc/stop-tun", nil)
+}
+
+func (c *RoamingServiceClient) ApplyGuard(ctx context.Context, policy WFPGuardPolicy) (RoamingSvcStatusResp, error) {
+	return c.doJSON(ctx, http.MethodPost, "/svc/guard/apply", policy)
+}
+
+func (c *RoamingServiceClient) DisarmGuard(ctx context.Context) (RoamingSvcStatusResp, error) {
+	return c.doJSON(ctx, http.MethodPost, "/svc/guard/disarm", nil)
 }
 
 func (c *RoamingServiceClient) ReloadSelf(ctx context.Context) error {

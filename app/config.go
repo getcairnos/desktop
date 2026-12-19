@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	AppVersion        = "1.2.25"
+	AppVersion        = "1.3.0"
 	AppNameCN         = "成蹊电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"
@@ -61,6 +61,32 @@ type PairingCache struct {
 	McpURL     string `json:"mcp_url"`
 	BusURL     string `json:"bus_url"`
 	PairedAt   string `json:"paired_at"`
+	Role       string `json:"role,omitempty"`
+	CanWrite   *bool  `json:"can_write,omitempty"`
+}
+
+// EffectiveCanWrite returns whether this paired credential has write permission on the router.
+// When the router does not emit role/can_write (legacy compatibility), it defaults to true.
+func (c PairingCache) EffectiveCanWrite() bool {
+	if c.CanWrite != nil {
+		return *c.CanWrite
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Role), "member") {
+		return false
+	}
+	return true
+}
+
+// EffectiveRole returns the normalized role ("admin" or "member") for this paired credential.
+func (c PairingCache) EffectiveRole() string {
+	if !c.EffectiveCanWrite() {
+		return "member"
+	}
+	r := strings.ToLower(strings.TrimSpace(c.Role))
+	if r == "member" {
+		return "member"
+	}
+	return "admin"
 }
 
 const (
@@ -135,6 +161,8 @@ type SavedRouterProfile struct {
 	BusURL       string `json:"bus_url,omitempty"`
 	PairedAt     string `json:"paired_at,omitempty"`
 	LastUsedAt   string `json:"last_used_at,omitempty"`
+	Role         string `json:"role,omitempty"`
+	CanWrite     *bool  `json:"can_write,omitempty"`
 }
 
 // SavedRouterSummary is the sanitized UI view of SavedRouterProfile (never exposes McpToken).
@@ -146,6 +174,8 @@ type SavedRouterSummary struct {
 	RouterURL  string `json:"router_url"`
 	PairedAt   string `json:"paired_at,omitempty"`
 	LastUsedAt string `json:"last_used_at,omitempty"`
+	Role       string `json:"role,omitempty"`
+	CanWrite   bool   `json:"can_write"`
 	Active     bool   `json:"active"`
 }
 
@@ -183,6 +213,11 @@ func NormalizeSavedRouterProfile(r SavedRouterProfile) (SavedRouterProfile, bool
 	if busURL == "" {
 		busURL = BusEndpointURL(ip, port)
 	}
+	var cwCopy *bool
+	if r.CanWrite != nil {
+		v := *r.CanWrite
+		cwCopy = &v
+	}
 	return SavedRouterProfile{
 		ID:           id,
 		Name:         name,
@@ -194,6 +229,8 @@ func NormalizeSavedRouterProfile(r SavedRouterProfile) (SavedRouterProfile, bool
 		BusURL:       busURL,
 		PairedAt:     strings.TrimSpace(r.PairedAt),
 		LastUsedAt:   strings.TrimSpace(r.LastUsedAt),
+		Role:         strings.ToLower(strings.TrimSpace(r.Role)),
+		CanWrite:     cwCopy,
 	}, true
 }
 
@@ -215,6 +252,13 @@ func UpsertSavedRouter(list []SavedRouterProfile, item SavedRouterProfile) []Sav
 		if strings.EqualFold(exNorm.ID, norm.ID) {
 			if norm.PairedAt == "" {
 				norm.PairedAt = exNorm.PairedAt
+			}
+			if norm.Role == "" {
+				norm.Role = exNorm.Role
+			}
+			if norm.CanWrite == nil && exNorm.CanWrite != nil {
+				v := *exNorm.CanWrite
+				norm.CanWrite = &v
 			}
 			if norm.GatewayToken == "" {
 				norm.GatewayToken = exNorm.GatewayToken
@@ -267,6 +311,8 @@ type HelperSettings struct {
 	RoamingAutoTunnelEnabled   bool                 `json:"roaming_auto_tunnel_enabled"`
 	RoamingTunMode             bool                 `json:"roaming_tun_mode"`
 	RoamingLocalProxyPort      int                  `json:"roaming_local_proxy_port"`
+	RoamingSplitMode           string               `json:"roaming_split_mode,omitempty"`
+	RoamingFailClosedEnabled   bool                 `json:"roaming_fail_closed_enabled"`
 	Workspaces                 []WorkspaceProfile   `json:"workspaces"`
 	SavedRouters               []SavedRouterProfile `json:"saved_routers,omitempty"`
 	UpdatedAt                  string               `json:"updated_at,omitempty"`
@@ -296,6 +342,8 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		RoamingAutoTunnelEnabled:   true, // Auto-roaming tunnel defaults to ON
 		RoamingTunMode:             true, // Original-IP TUN transparent direct defaults to ON
 		RoamingLocalProxyPort:      DefaultRoamingLocalProxyPort,
+		RoamingSplitMode:           RoamingSplitModeAIFocus, // ADR-014 default: AI 专注护航
+		RoamingFailClosedEnabled:   true,                    // ADR-014 default: Fail-Closed ON
 		Workspaces:                 DefaultWorkspaceTemplates(),
 	}
 	data, err := os.ReadFile(path)
@@ -318,9 +366,11 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		PreflightGuardEnabled      *bool               `json:"preflight_guard_enabled"`
 		ProcessTelemetryEnabled    *bool               `json:"process_telemetry_enabled"`
 		AutoPurityPatrolEnabled    bool                `json:"auto_purity_patrol_enabled"`
-		RoamingAutoTunnelEnabled   *bool               `json:"roaming_auto_tunnel_enabled"`
-		RoamingTunMode             *bool               `json:"roaming_tun_mode"`
+		RoamingAutoTunnelEnabled   *bool                 `json:"roaming_auto_tunnel_enabled"`
+		RoamingTunMode             *bool                 `json:"roaming_tun_mode"`
 		RoamingLocalProxyPort      int                   `json:"roaming_local_proxy_port"`
+		RoamingSplitMode           string                `json:"roaming_split_mode"`
+		RoamingFailClosedEnabled   *bool                 `json:"roaming_fail_closed_enabled"`
 		Workspaces                 *[]WorkspaceProfile   `json:"workspaces"`
 		SavedRouters               *[]SavedRouterProfile `json:"saved_routers"`
 		UpdatedAt                  string                `json:"updated_at"`
@@ -372,6 +422,12 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 	if parsed.RoamingLocalProxyPort >= 1 && parsed.RoamingLocalProxyPort <= 65535 {
 		out.RoamingLocalProxyPort = parsed.RoamingLocalProxyPort
 	}
+	if strings.TrimSpace(parsed.RoamingSplitMode) != "" {
+		out.RoamingSplitMode = NormalizeRoamingSplitMode(parsed.RoamingSplitMode)
+	}
+	if parsed.RoamingFailClosedEnabled != nil {
+		out.RoamingFailClosedEnabled = *parsed.RoamingFailClosedEnabled
+	}
 	if parsed.Workspaces != nil {
 		cleanWS := make([]WorkspaceProfile, 0, len(*parsed.Workspaces))
 		for _, ws := range *parsed.Workspaces {
@@ -402,6 +458,7 @@ func SaveHelperSettingsAt(path string, s HelperSettings) error {
 	s.ComputeGatewayPort = NormalizeComputeGatewayPort(s.ComputeGatewayPort)
 	s.ComputeGatewayToken = strings.TrimSpace(s.ComputeGatewayToken)
 	s.RoamingLocalProxyPort = NormalizeRoamingLocalProxyPort(s.RoamingLocalProxyPort)
+	s.RoamingSplitMode = NormalizeRoamingSplitMode(s.RoamingSplitMode)
 	if s.Workspaces == nil {
 		s.Workspaces = []WorkspaceProfile{}
 	} else {
@@ -544,6 +601,12 @@ func ReadPairingCacheAt(path string) (*PairingCache, error) {
 		busURL = BusEndpointURL(ip, port)
 	}
 	pairedAt := firstString(raw, "paired_at")
+	role := strings.ToLower(firstString(raw, "role"))
+	var canWrite *bool
+	if b, ok := mapBool(raw, "can_write"); ok {
+		v := b
+		canWrite = &v
+	}
 
 	return &PairingCache{
 		RouterIP:   ip,
@@ -552,6 +615,8 @@ func ReadPairingCacheAt(path string) (*PairingCache, error) {
 		McpURL:     strings.TrimSpace(mcpURL),
 		BusURL:     busURL,
 		PairedAt:   pairedAt,
+		Role:       role,
+		CanWrite:   canWrite,
 	}, nil
 }
 

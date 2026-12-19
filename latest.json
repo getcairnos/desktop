@@ -1,0 +1,15 @@
+{
+    "ok":  true,
+    "available":  true,
+    "filename":  "CairnHelper.exe",
+    "version":  "v1.3.0",
+    "version_display":  "v1.3.0 (1219-0425)",
+    "sha256":  "54b8349c5adf9a590814670c074d8a59cb4ff2cc32f3e5fb41375277dd062092",
+    "size_bytes":  15417344,
+    "zip_filename":  "CairnHelper-v1.3.0-windows-amd64.zip",
+    "zip_sha256":  "95eae98522e108f4fe2d8516c535a33ab09d93a78ab4589980410543483f162c",
+    "zip_size_bytes":  8559989,
+    "zip_download_url":  "https://github.com/getcairnos/desktop/releases/download/v1.3.0/CairnHelper-v1.3.0-windows-amd64.zip",
+    "updated_at":  "2026-12-19T10:25:51Z",
+    "download_url":  "https://github.com/getcairnos/desktop/releases/download/v1.3.0/CairnHelper-v1.3.0-windows-amd64.zip"
+}

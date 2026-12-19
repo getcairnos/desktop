@@ -21,8 +21,53 @@ const panelScriptHTML = `<script>
     ucDrawerExpanded: false,
     activeTab: 'connect',
     lanDeviceCount: 0,
-    readyEngineCount: 0
+    readyEngineCount: 0,
+    themePref: 'system',
+    statusSnap: null,
+    repairSnap: null,
+    antiRiskSnap: null,
+    feedSnap: null,
+    selectedStatusPill: '',
+    lastDoctorLatencyMs: 0,
+    canWrite: true,
+    role: '',
+    lastFullDiagReport: null,
+    aiOpen: false,
+    aiSending: false,
+    aiAttachments: [],
+    aiMessages: [],
+    roamingSvcBusy: false
   };
+
+  var THEME_ICONS = {
+    system: '<circle cx="12" cy="12" r="9"></circle><path d="M12 3v18"></path><path d="M12 8l5-3"></path><path d="M12 12l6-3"></path><path d="M12 16l5-2"></path>',
+    light: '<circle cx="12" cy="12" r="4"></circle><path d="M12 2v2"></path><path d="M12 20v2"></path><path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path><path d="M2 12h2"></path><path d="M20 12h2"></path><path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path>',
+    dark: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>'
+  };
+
+  var THEME_LABELS = { system: '跟随系统', light: '浅色', dark: '深色' };
+
+  function applyThemePref(pref, persist) {
+    if (pref !== 'light' && pref !== 'dark' && pref !== 'system') pref = 'system';
+    state.themePref = pref;
+    document.documentElement.setAttribute('data-theme-pref', pref);
+    if (pref === 'light' || pref === 'dark') {
+      document.documentElement.setAttribute('data-theme', pref);
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+    }
+    if (persist !== false) {
+      try { window.localStorage.setItem('cairn_helper_theme', pref); } catch (_) {}
+    }
+    var quickBtn = $('btnQuickTheme');
+    var quickIcon = $('quickThemeIcon');
+    if (quickBtn) {
+      quickBtn.title = '切换外观主题（当前：' + (THEME_LABELS[pref] || '跟随系统') + '）';
+    }
+    if (quickIcon && THEME_ICONS[pref]) {
+      quickIcon.innerHTML = THEME_ICONS[pref];
+    }
+  }
 
   function updateDevicesTabBadge() {
     var badge = $('tabDevicesBadge');
@@ -69,7 +114,22 @@ const panelScriptHTML = `<script>
   function $(id) { return document.getElementById(id); }
 
   function escHTML(s) {
-    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function handleSafeJump(url) {
+    if (!url) return;
+    if (url.charAt(0) === '#') {
+      setActiveTab('connect', true);
+      var target = document.getElementById(url.slice(1));
+      if (target && target.scrollIntoView) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      return;
+    }
+    if (/^https?:\/\//i.test(url)) {
+      window.open(url, '_blank', 'noopener');
+    }
   }
 
   function setHint(el, text, cls) {
@@ -88,7 +148,12 @@ const panelScriptHTML = `<script>
     var resp = await fetch(url, opts || { cache: 'no-store' });
     var data = {};
     try { data = await resp.json(); } catch (_) {}
-    if (!resp.ok && data && !data.error) {
+    if (resp.status === 403) {
+      if (!data || !data.error) {
+        data = data || {};
+        data.error = '当前为普通成员（只读）模式，无权修改路由器配置，如需修改请联系管理员';
+      }
+    } else if (!resp.ok && data && !data.error) {
       data.error = 'HTTP ' + resp.status;
     }
     return { ok: resp.ok && data.ok !== false, status: resp.status, data: data };
@@ -126,10 +191,47 @@ const panelScriptHTML = `<script>
     }).join('');
   }
 
+  function getRoleDisplay(snap) {
+    if (!snap || !(snap.paired || snap.has_creds)) {
+      return { label: '待配对', cls: 'pill role-pill', tip: '完成路由器配对后显示设备权限角色' };
+    }
+    var r = String(snap.role || '').toLowerCase();
+    if (r === 'member' || snap.can_write === false) {
+      return { label: '普通成员', cls: 'pill role-pill', tip: '当前以普通成员身份配对（路由器配置仅只读）' };
+    }
+    return { label: '管理员', cls: 'pill role-pill primary', tip: '当前以管理员身份配对' };
+  }
+
+  function updateHeaderConnTooltip() {
+    var pill = $('headerConnPill');
+    var snap = state.statusSnap;
+    if (!pill || !snap) return;
+    var parts = [];
+    parts.push('路由器：' + (snap.router_ip || '未配置'));
+    var ms = 0;
+    if (state.rlSnap && state.rlSnap.active_router && state.rlSnap.active_router.latency_ms) {
+      ms = state.rlSnap.active_router.latency_ms;
+    } else if (state.lastDoctorLatencyMs > 0) {
+      ms = state.lastDoctorLatencyMs;
+    }
+    if (ms > 0) parts.push('延迟：' + ms + 'ms');
+    if (snap.paired || snap.has_creds) {
+      if (snap.lan_verified) {
+        parts.push('内网指纹：已校验');
+      } else if (snap.lan_mismatch_reason) {
+        parts.push('内网指纹异常：' + snap.lan_mismatch_reason);
+      } else {
+        parts.push('内网指纹：待校验');
+      }
+    }
+    pill.title = parts.join(' · ');
+  }
+
   function renderStatus(snap) {
     if (!snap) return;
+    state.statusSnap = snap;
     var verEl = $('helperVersionPill');
-    if (verEl) verEl.textContent = snap.version_display || snap.version || 'Cairn Helper';
+    if (verEl) verEl.textContent = snap.version_display || snap.version || 'v1.0.0';
 
     var hostEl = $('hostIdentityText');
     if (hostEl) hostEl.textContent = (snap.client_name || '本机') + ' · 静默桥接';
@@ -143,26 +245,51 @@ const panelScriptHTML = `<script>
     state.paired = !!(snap.paired || snap.has_creds);
 
     var dot = $('headerOnlineDot');
+    var connPill = $('headerConnPill');
+    var connText = $('headerConnText');
     var busSt = String(snap.bus_state || 'disconnected');
     if (busSt === 'connected') {
-      dot.className = 'brand-dot online';
+      if (dot) dot.className = 'brand-dot online';
+      if (connPill) connPill.className = 'pill conn-pill ok';
+      if (connText) connText.textContent = '已连接';
       setPill($('routerOnlinePill'), '已连接', 'ok');
       setPill($('busStatePill'), '工具总线在线', 'ok');
-      // Auto-clear stale pairing error once connected.
       setHint($('pairHintText'), '', '');
     } else if (busSt === 'connecting' || snap.pairing) {
-      dot.className = 'brand-dot warn';
+      if (dot) dot.className = 'brand-dot warn';
+      if (connPill) connPill.className = 'pill conn-pill warn';
+      if (connText) connText.textContent = snap.pairing ? '配对中' : '连接中';
       setPill($('routerOnlinePill'), snap.pairing ? '配对中' : '连接中', 'warn');
       setPill($('busStatePill'), '重连中', 'warn');
     } else if (busSt === 'auth_expired') {
-      dot.className = 'brand-dot warn';
+      if (dot) dot.className = 'brand-dot err';
+      if (connPill) connPill.className = 'pill conn-pill err';
+      if (connText) connText.textContent = '需重连';
       setPill($('routerOnlinePill'), '需重新配对', 'err');
       setPill($('busStatePill'), '凭证失效', 'err');
     } else {
-      dot.className = 'brand-dot';
+      if (dot) dot.className = 'brand-dot';
+      if (connPill) connPill.className = 'pill conn-pill';
+      if (connText) connText.textContent = '未连接';
       setPill($('routerOnlinePill'), state.paired ? '离线' : '未配对', state.paired ? 'warn' : '');
       setPill($('busStatePill'), '离线', '');
     }
+    updateHeaderConnTooltip();
+
+    var roleInfo = getRoleDisplay(snap);
+    state.role = String(snap.role || '').toLowerCase();
+    state.canWrite = !state.paired ? false : (snap.can_write !== false && state.role !== 'member');
+    var rolePill = $('headerRolePill');
+    if (rolePill) {
+      rolePill.textContent = roleInfo.label;
+      rolePill.className = roleInfo.cls;
+      rolePill.title = roleInfo.tip;
+    }
+    var settingsRole = $('settingsRoleText');
+    if (settingsRole) {
+      settingsRole.textContent = '当前权限：' + roleInfo.label;
+    }
+    updateAIRoleBadge();
 
     $('routerDisplayName').textContent = snap.router_ip ? ('成蹊路由器 (' + snap.router_ip + ')') : '成蹊路由器';
     var subText = '';
@@ -200,6 +327,263 @@ const panelScriptHTML = `<script>
     if (chkAuto) chkAuto.checked = !!snap.auto_start;
     var chkMute = $('chkMuteNotif');
     if (chkMute) chkMute.checked = !!snap.mute_notifications;
+
+    renderLocalStatusPills();
+  }
+
+  function renderAntiRiskAlerts(resp) {
+    var card = $('popoverAntiRiskCard');
+    var listEl = $('antiRiskList');
+    var cntPill = $('antiRiskCountPill');
+    if (!card || !listEl) return;
+    state.antiRiskSnap = resp || null;
+    var alerts = (resp && Array.isArray(resp.alerts)) ? resp.alerts : [];
+    if (alerts.length === 0) {
+      card.className = 'section-card anti-risk-card hidden';
+      listEl.innerHTML = '';
+      if (cntPill) setPill(cntPill, '0 项', '');
+      return;
+    }
+    var hasCritical = alerts.some(function (a) { return a && a.severity === 'critical'; });
+    card.className = 'section-card anti-risk-card' + (hasCritical ? '' : ' sev-warn');
+    if (cntPill) setPill(cntPill, alerts.length + ' 项', hasCritical ? 'err' : 'warn');
+
+    listEl.innerHTML = alerts.map(function (a) {
+      var id = escHTML(a.id);
+      var sev = String(a.severity || 'warn');
+      var sevLabel = sev === 'critical' ? '严重' : (sev === 'info' ? '提示' : '提醒');
+      var sevCls = sev === 'critical' ? 'err' : (sev === 'info' ? '' : 'warn');
+      var apps = Array.isArray(a.active_risk_apps) ? a.active_risk_apps : [];
+      var appsHtml = apps.length > 0
+        ? '<div class="anti-risk-apps"><span>受影响应用：</span>' + apps.map(function (app) { return '<span class="pill">' + escHTML(app) + '</span>'; }).join('') + '</div>'
+        : '';
+      var btns = [];
+      var actions = Array.isArray(a.actions) ? a.actions : [];
+      for (var i = 0; i < actions.length; i++) {
+        var act = actions[i];
+        if (!act) continue;
+        if (act.kind === 'repair' && act.endpoint) {
+          btns.push('<button type="button" class="btn btn-xs btn-primary" data-ar-repair="' + escHTML(act.endpoint) + '">' + escHTML(act.label || '一键修复') + '</button>');
+        } else if (act.kind === 'jump' && act.jump_url) {
+          btns.push('<button type="button" class="btn btn-xs" data-ar-jump="' + escHTML(act.jump_url) + '">' + escHTML(act.label || '前往路由器查看') + ' ↗</button>');
+        }
+      }
+      btns.push('<button type="button" class="btn btn-xs" data-ar-snooze="' + id + '">暂缓 30 分钟</button>');
+
+      return '<div class="anti-risk-item">'
+        + '<div class="anti-risk-item-head">'
+        + '<div class="anti-risk-item-title-wrap">'
+        + '<span class="pill ' + sevCls + '">' + sevLabel + '</span>'
+        + '<span class="anti-risk-item-title" title="' + escHTML(a.title) + '">' + escHTML(a.title) + '</span>'
+        + '</div>'
+        + '<button type="button" class="btn-icon-del" data-ar-dismiss="' + id + '" title="忽略此提醒">×</button>'
+        + '</div>'
+        + appsHtml
+        + (a.risk_explanation ? '<div class="anti-risk-desc">' + escHTML(a.risk_explanation) + '</div>' : '')
+        + (a.guidance ? '<div class="router-sub">' + escHTML(a.guidance) + '</div>' : '')
+        + '<div class="anti-risk-actions">' + btns.join('') + '</div>'
+        + '</div>';
+    }).join('');
+  }
+
+  function renderRepairBackupSettings(rep) {
+    var sumEl = $('repairBackupSummary');
+    var btnEl = $('btnSettingsRestoreBackup');
+    if (!sumEl || !btnEl) return;
+    if (rep && rep.has_backup) {
+      var text = rep.backup_summary || '已保存代理修复前备份';
+      if (rep.backup_at) text += '（可一键还原）';
+      sumEl.textContent = text;
+      btnEl.classList.remove('hidden');
+    } else {
+      sumEl.textContent = '暂无代理修复备份';
+      btnEl.classList.add('hidden');
+    }
+  }
+
+  function setStatusPillState(id, cls, title) {
+    var el = $(id);
+    if (!el) return;
+    var key = el.getAttribute('data-status-key');
+    var sel = state.selectedStatusPill && state.selectedStatusPill === key ? ' selected' : '';
+    el.className = 'pill status-pill' + (cls ? ' ' + cls : '') + sel;
+    if (title) el.title = title;
+  }
+
+  function renderLocalStatusPills() {
+    var snap = state.statusSnap;
+    var rep = state.repairSnap;
+    var feed = state.feedSnap;
+    var conflicts = (rep && rep.conflicts) ? rep.conflicts : null;
+    var issues = 0;
+    var critical = 0;
+
+    // 1. 路由连通
+    var busSt = snap ? String(snap.bus_state || 'disconnected') : 'disconnected';
+    if (busSt === 'connected') {
+      if (snap && snap.paired && snap.lan_verified === false && snap.lan_mismatch_reason) {
+        setStatusPillState('pillLocalRouter', 'warn', '路由器已连接，但内网指纹告警：' + snap.lan_mismatch_reason);
+        issues++;
+      } else {
+        setStatusPillState('pillLocalRouter', 'ok', '路由器已连通（' + (snap.router_ip || '') + '）');
+      }
+    } else if (busSt === 'connecting' || (snap && snap.pairing)) {
+      setStatusPillState('pillLocalRouter', 'warn', '正在连接路由器...');
+      issues++;
+    } else {
+      setStatusPillState('pillLocalRouter', '', '路由器未连接，点击查看配对状态');
+    }
+
+    // 2. 本机 DNS
+    if (conflicts) {
+      var dnsBad = !!(conflicts.dns_bypass || (conflicts.hosts_file && conflicts.hosts_file.has_ai_override));
+      if (dnsBad) {
+        setStatusPillState('pillLocalDns', 'warn', '检测到 DNS 未指向路由器或 hosts 存在 AI 域名覆盖，点击处理');
+        issues++;
+      } else {
+        setStatusPillState('pillLocalDns', 'ok', '本机 DNS 与 hosts 正常');
+      }
+    } else {
+      setStatusPillState('pillLocalDns', '', '本机 DNS 检测中');
+    }
+
+    // 3. 系统代理
+    if (conflicts) {
+      var sysProxyBad = !!(conflicts.system_proxy && conflicts.system_proxy.has_conflict);
+      var winHttpBad = !!(conflicts.winhttp_proxy && conflicts.winhttp_proxy.enabled);
+      var envProxyBad = !!(conflicts.env_proxy && conflicts.env_proxy.has_conflict);
+      if (sysProxyBad || winHttpBad || envProxyBad) {
+        setStatusPillState('pillLocalProxy', 'warn', '检测到系统代理或终端环境变量代理残留，点击一键安全清理');
+        issues++;
+      } else {
+        setStatusPillState('pillLocalProxy', 'ok', '系统代理与终端环境变量代理干净');
+      }
+    } else {
+      setStatusPillState('pillLocalProxy', '', '系统代理检测中');
+    }
+
+    // 4. VPN 冲突
+    if (conflicts) {
+      var vpnList = Array.isArray(conflicts.conflicting_adapters) ? conflicts.conflicting_adapters : [];
+      if (vpnList.length > 0) {
+        setStatusPillState('pillLocalVpn', 'err', '检测到冲突第三方 VPN/TUN 网卡（' + vpnList.length + ' 个），点击打开网络连接面板');
+        issues++;
+        critical++;
+      } else {
+        setStatusPillState('pillLocalVpn', 'ok', '未检测到冲突第三方 VPN/TUN 网卡');
+      }
+    } else {
+      setStatusPillState('pillLocalVpn', '', 'VPN 冲突检测中');
+    }
+
+    // 5. 固定出口（只读状态 + 前往路由器配置，遵循 ADR-008 / ADR-011）
+    var geo = feed && feed.caller_env_geo ? feed.caller_env_geo : null;
+    var hasResRisk = !!(state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts) && state.antiRiskSnap.alerts.some(function (a) { return a && a.category === 'residential_risk'; }));
+    if (hasResRisk) {
+      setStatusPillState('pillLocalExit', 'err', '路由器上报固定出口风控异常，点击前往路由器查看');
+      issues++;
+      critical++;
+    } else if (geo && geo.detected) {
+      var exitTip = '固定出口（只读）：' + (geo.slot_name || geo.country_name || '已分配') + (geo.exit_ip ? (' · ' + geo.exit_ip) : '');
+      setStatusPillState('pillLocalExit', 'ok', exitTip);
+    } else if (busSt === 'connected') {
+      setStatusPillState('pillLocalExit', '', '路由器已连通，点击查看固定出口只读信息');
+    } else {
+      setStatusPillState('pillLocalExit', '', '连接路由器后显示本机固定出口只读状态');
+    }
+
+    var overall = $('localOverallPill');
+    if (overall) {
+      if (critical > 0) {
+        setPill(overall, '需处理 ' + issues + ' 项', 'err');
+      } else if (issues > 0) {
+        setPill(overall, '待处理 ' + issues + ' 项', 'warn');
+      } else if (conflicts) {
+        setPill(overall, '运行正常', 'ok');
+      } else {
+        setPill(overall, '检测中', '');
+      }
+    }
+
+    renderLocalPillActionBar();
+  }
+
+  function renderLocalPillActionBar() {
+    var bar = $('localPillActionBar');
+    var textEl = $('localPillActionText');
+    var btnsEl = $('localPillActionBtns');
+    if (!bar || !textEl || !btnsEl) return;
+    var key = state.selectedStatusPill;
+    if (!key) {
+      bar.className = 'pill-action-bar hidden';
+      return;
+    }
+    var snap = state.statusSnap || {};
+    var rep = state.repairSnap || {};
+    var conflicts = rep.conflicts || {};
+    var feed = state.feedSnap || {};
+    var adminTarget = state.optimalAdminUrl || state.routerUrl || 'http://192.168.101.1';
+    var msg = '';
+    var btns = [];
+
+    if (key === 'router') {
+      if (snap.bus_state === 'connected') {
+        msg = '已连接至 ' + (snap.router_ip || '成蹊路由器') + (snap.lan_verified ? '（内网指纹已校验）' : (snap.lan_mismatch_reason ? (' · ' + snap.lan_mismatch_reason) : ''));
+      } else {
+        msg = snap.bus_detail || '当前未连接到成蹊路由器，请在下方完成配对或连接。';
+      }
+      btns.push('<button type="button" class="btn btn-xs" data-local-jump="' + escHTML(adminTarget) + '">前往路由器配置 ↗</button>');
+    } else if (key === 'dns') {
+      var servers = Array.isArray(conflicts.dns_servers) ? conflicts.dns_servers.join(', ') : '';
+      if (conflicts.dns_bypass || (conflicts.hosts_file && conflicts.hosts_file.has_ai_override)) {
+        msg = 'DNS 异常：' + (conflicts.dns_bypass ? ('当前 DNS（' + (servers || '非路由') + '）未指向路由器') : 'hosts 文件存在 AI 域名覆盖') + '。';
+      } else {
+        msg = '本机 DNS 正常' + (servers ? ('（' + servers + '）') : '') + '。';
+      }
+      btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/flush-dns">刷新 DNS 缓存</button>');
+    } else if (key === 'proxy') {
+      var sp = conflicts.system_proxy || {};
+      var ep = conflicts.env_proxy || {};
+      var wh = conflicts.winhttp_proxy || {};
+      var parts = [];
+      if (sp.has_conflict) parts.push('Windows 系统代理已开启（' + (sp.proxy_server || sp.auto_config_url || '已启用') + '）');
+      if (wh.enabled) parts.push('WinHTTP 代理已开启（' + (wh.proxy_server || '已启用') + '）');
+      if (ep.has_conflict) parts.push('终端环境变量代理残留');
+      msg = parts.length > 0 ? ('检测到代理冲突：' + parts.join('；') + '。清理前会自动备份，可随时还原。') : '本机系统代理与环境变量代理干净。';
+      if (sp.has_conflict) {
+        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/proxy">一键清理系统代理（可还原）</button>');
+      }
+      if (ep.has_conflict) {
+        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/env-proxy">一键清理环境变量代理</button>');
+      }
+      if (rep.has_backup) {
+        btns.push('<button type="button" class="btn btn-xs" data-local-repair="/api/repair/restore">还原代理备份</button>');
+      }
+    } else if (key === 'vpn') {
+      var ads = Array.isArray(conflicts.conflicting_adapters) ? conflicts.conflicting_adapters : [];
+      if (ads.length > 0) {
+        var names = ads.map(function (ad) { return ad.name || ad.description || 'VPN'; }).join('、');
+        msg = '检测到冲突 VPN/TUN 网卡（' + names + '），请打开网络连接面板手动停用（不会强杀第三方软件）。';
+      } else {
+        msg = '未检测到与成蹊路由器冲突的第三方 VPN/TUN 网卡。';
+      }
+      btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/open-net-panel">打开网络连接面板</button>');
+    } else if (key === 'exit') {
+      var geo = feed.caller_env_geo || {};
+      if (geo.detected) {
+        msg = '当前固定出口（只读）：' + (geo.slot_name || geo.country_name || '已分配')
+          + (geo.exit_ip ? (' · IP ' + geo.exit_ip) : '')
+          + (geo.iana_tz ? (' · 时区 ' + geo.iana_tz) : '')
+          + '。所有分流与槽位配置均以路由器后台为唯一真源。';
+      } else {
+        msg = '暂未获取到本机固定出口信息，可前往路由器后台查看当前分流与槽位状态。';
+      }
+      btns.push('<button type="button" class="btn btn-xs" data-local-jump="' + escHTML(adminTarget) + '">前往路由器配置 ↗</button>');
+    }
+
+    bar.className = 'pill-action-bar';
+    textEl.textContent = msg;
+    btnsEl.innerHTML = btns.join('');
   }
 
   function renderRoaming(st) {
@@ -238,10 +622,46 @@ const panelScriptHTML = `<script>
       sub.textContent = '当前位于家里局域网，离家后自动接管';
     } else if (st.service_installed) {
       setPill(pill, st.tun_mode_enabled ? '待命' : '已关闭', '');
-      sub.textContent = st.service_status_text || st.status_text || 'CairnRoamingSvc 服务已安装';
+      sub.textContent = st.service_status_text || st.status_text || '出差护航服务已安装待命';
     } else {
       setPill(pill, '未启用', '');
       sub.textContent = '开启后离家自动建立加密通道连回家中路由器';
+    }
+
+    var svcDot = $('roamingSvcStatusDot');
+    var svcBadge = $('roamingSvcStatusBadge');
+    var svcDesc = $('roamingSvcActionDesc');
+    var btnInstallSvc = $('btnInstallRoamingSvc');
+    var btnUninstallSvc = $('btnUninstallRoamingSvc');
+    var svcHealthy = !!(st.service_installed && st.service_running && !st.service_needs_repair);
+    if (svcDot && svcBadge && svcDesc) {
+      if (svcHealthy) {
+        svcDot.className = 'row-dot on';
+        setPill(svcBadge, '护航运行中', 'ok');
+        svcDesc.textContent = '出差防抢跑护航已在后台静默守护，离家连热点将自动接管。';
+      } else if (st.service_installed) {
+        svcDot.className = 'row-dot warn';
+        setPill(svcBadge, '待恢复', 'warn');
+        svcDesc.textContent = '护航服务已安装但尚未就绪，可点下方修复按钮自动拉起，或停用清理。';
+      } else {
+        svcDot.className = 'row-dot';
+        setPill(svcBadge, '未开启', '');
+        svcDesc.textContent = '无需输入任何命令，点一下并在系统弹窗点「是」即可自动开启。';
+      }
+    }
+    if (btnInstallSvc) {
+      btnInstallSvc.className = st.service_installed ? 'btn btn-sm btn-primary hidden' : 'btn btn-sm btn-primary';
+      if (!state.roamingSvcBusy) {
+        btnInstallSvc.disabled = false;
+        btnInstallSvc.textContent = '开启护航服务（点一下并允许授权）';
+      }
+    }
+    if (btnUninstallSvc) {
+      btnUninstallSvc.className = st.service_installed ? 'btn btn-sm btn-ghost-danger' : 'btn btn-sm btn-ghost-danger hidden';
+      if (!state.roamingSvcBusy) {
+        btnUninstallSvc.disabled = false;
+        btnUninstallSvc.textContent = '停用并清理护航服务';
+      }
     }
 
     var repairBar = $('roamingRepairBar');
@@ -251,11 +671,11 @@ const panelScriptHTML = `<script>
       repairBar.className = showRepair ? 'repair-bar' : 'repair-bar hidden';
       if (repairText && showRepair) {
         if (st.service_path_mismatch) {
-          repairText.textContent = '后台服务路径已变更，点击一键修复并恢复原 IP 透传';
+          repairText.textContent = '程序位置有变动，点一下自动修复护航服务';
         } else if (st.service_scm_state === 'stopped') {
-          repairText.textContent = '后台漫游服务已停止，点击一键启动并恢复原 IP 透传';
+          repairText.textContent = '护航服务已停止，点一下自动拉起';
         } else {
-          repairText.textContent = '当前仅后台隧道已通，点击可一键启动/修复服务';
+          repairText.textContent = '护航服务待恢复，点一下自动启动/修复';
         }
       }
     }
@@ -547,6 +967,7 @@ const panelScriptHTML = `<script>
     if (snap.notice) {
       setHint($('rlHintText'), snap.notice, snap.noticeLevel || snap.notice_level || '');
     }
+    updateHeaderConnTooltip();
   }
 
   function renderComputeBadge(st) {
@@ -561,11 +982,33 @@ const panelScriptHTML = `<script>
     }
   }
 
+  async function refreshSecurityAndRepair() {
+    try {
+      var rep = await apiJSON('/api/repair/status');
+      if (rep.data) {
+        state.repairSnap = rep.data;
+        renderRepairBackupSettings(rep.data);
+      }
+    } catch (_) {}
+    try {
+      var ar = await apiJSON('/api/anti-risk/alerts');
+      if (ar.data) {
+        renderAntiRiskAlerts(ar.data);
+      }
+    } catch (_) {}
+    renderLocalStatusPills();
+  }
+
   async function refreshAll() {
     try {
       var res = await apiJSON('/api/status');
       renderStatus(res.data);
     } catch (_) {}
+    try {
+      var feed = await apiJSON('/api/desktop/feed');
+      if (feed.data) state.feedSnap = feed.data;
+    } catch (_) {}
+    await refreshSecurityAndRepair();
     try {
       var rl = await apiJSON('/api/remote-lan/status');
       renderRemoteLan(rl.data);
@@ -577,6 +1020,10 @@ const panelScriptHTML = `<script>
     try {
       var r = await apiJSON('/api/roaming-service/status');
       renderRoaming(r.data);
+    } catch (_) {}
+    try {
+      var rg = await apiJSON('/api/roaming/guard/status');
+      renderRoamingGuard(rg.data);
     } catch (_) {}
     refreshLanDevices(false);
     refreshComputeEngines(false);
@@ -836,6 +1283,33 @@ const panelScriptHTML = `<script>
     }
   });
 
+  function renderRoamingGuard(g) {
+    if (!g) return;
+    var chkSplit = $('chkRoamingAllOverseas');
+    var lbl = $('roamingSplitLabel');
+    var desc = $('roamingSplitDesc');
+    var isAll = g.split_mode === 'all_overseas';
+    if (chkSplit) chkSplit.checked = isAll;
+    if (lbl) lbl.textContent = '分流策略：' + (g.split_mode_label || (isAll ? '全海外回连' : 'AI 专注护航'));
+    if (desc) {
+      var wfpTag = g.wfp_status && g.wfp_status.armed ? (' · WFP 0ms 防抢跑已激活(' + g.wfp_status.rule_count + '条)') : '';
+      desc.textContent = (isAll
+        ? '全部海外流量经加密通道回连自家路由（国内直连）'
+        : '仅 AI 客户端与高风控生态回连自家路由，国内与普通流量直连省家宽') + wfpTag;
+    }
+    var alertBar = $('roamingGuardAlert');
+    var alertText = $('roamingGuardAlertText');
+    if (alertBar && alertText) {
+      if (g.alert_banner) {
+        alertText.textContent = g.alert_banner;
+        alertBar.className = 'repair-bar';
+      } else {
+        alertText.textContent = '';
+        alertBar.className = 'repair-bar hidden';
+      }
+    }
+  }
+
   $('chkRoamingAuto').addEventListener('change', async function () {
     var enabled = !!this.checked;
     try {
@@ -857,35 +1331,96 @@ const panelScriptHTML = `<script>
     }
   });
 
-  $('btnRepairRoamingSvc').addEventListener('click', async function () {
-    var btn = this;
-    btn.disabled = true;
-    btn.textContent = '正在启动/修复...';
-    setHint($('ucHintText'), '正在请求管理员权限启动/修复 CairnRoamingSvc 服务...', '');
+  if ($('chkRoamingAllOverseas')) {
+    $('chkRoamingAllOverseas').addEventListener('change', async function () {
+      var mode = this.checked ? 'all_overseas' : 'ai_focus';
+      try {
+        var res = await apiJSON('/api/roaming/guard/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ split_mode: mode })
+        });
+        if (res.data && res.data.guard) {
+          renderRoamingGuard(res.data.guard);
+        }
+        if (!res.ok) {
+          setHint($('ucHintText'), (res.data && res.data.error) || '切换漫游分流模式失败', 'err');
+        } else {
+          setHint($('ucHintText'), mode === 'all_overseas' ? '已切换为「全海外回连」模式' : '已切换为「AI 专注护航」模式（保护家宽上行）', 'ok');
+        }
+      } catch (e) {
+        setHint($('ucHintText'), '切换失败：' + e.message, 'err');
+      }
+    });
+  }
+
+  async function runRoamingServiceAction(action, triggerBtn, busyLabel, restoreLabel) {
+    if (state.roamingSvcBusy) return;
+    state.roamingSvcBusy = true;
+    var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('btnRepairRoamingSvc')];
+    for (var i = 0; i < allBtns.length; i++) {
+      if (allBtns[i]) allBtns[i].disabled = true;
+    }
+    if (triggerBtn && busyLabel) triggerBtn.textContent = busyLabel;
+    var endpoint = action === 'uninstall' ? '/api/roaming-service/uninstall' : '/api/roaming-service/install';
+    var waitHint = action === 'uninstall'
+      ? '请在系统管理员授权弹窗中点「是」，正在停用并清理护航服务...'
+      : '请在系统管理员授权弹窗中点「是」，正在自动开启护航服务...';
+    setHint($('ucHintText'), waitHint, '');
+    var scheduledRefresh = false;
     try {
-      var res = await apiJSON('/api/roaming-service/install', { method: 'POST' });
+      var res = await apiJSON(endpoint, { method: 'POST' });
       if (res.data && res.data.status) {
         renderRoaming(res.data.status);
       }
+      if (res.data && res.data.guard) {
+        renderRoamingGuard(res.data.guard);
+      }
       if (res.ok) {
-        setHint($('ucHintText'), (res.data && res.data.message) || '服务已启动，正在自动切回原 IP 透传模式！', 'ok');
-        setTimeout(refreshAll, 1200);
+        var okMsg = (res.data && res.data.message) || (action === 'uninstall' ? '已停用并清理护航服务。' : '护航服务已开启！');
+        setHint($('ucHintText'), okMsg, 'ok');
+        scheduledRefresh = true;
+        setTimeout(refreshAll, 800);
+      } else if (res.data && res.data.cancelled) {
+        setHint($('ucHintText'), res.data.error || '你取消了系统管理员授权，未做任何改动', '');
       } else {
-        setHint($('ucHintText'), (res.data && res.data.error) || '启动/修复服务失败', 'err');
+        setHint($('ucHintText'), (res.data && res.data.error) || '操作未完成，请重试', 'err');
       }
     } catch (e) {
-      setHint($('ucHintText'), '启动/修复失败：' + e.message, 'err');
+      setHint($('ucHintText'), '操作失败：' + e.message, 'err');
     } finally {
-      btn.disabled = false;
-      btn.textContent = '一键启动/修复服务';
+      state.roamingSvcBusy = false;
+      for (var j = 0; j < allBtns.length; j++) {
+        if (allBtns[j]) allBtns[j].disabled = false;
+      }
+      if (triggerBtn && restoreLabel) triggerBtn.textContent = restoreLabel;
+      if (!scheduledRefresh) {
+        refreshAll();
+      }
     }
+  }
+
+  if ($('btnInstallRoamingSvc')) {
+    $('btnInstallRoamingSvc').addEventListener('click', function () {
+      runRoamingServiceAction('install', this, '请在系统弹窗点「是」...', '开启护航服务（点一下并允许授权）');
+    });
+  }
+
+  if ($('btnUninstallRoamingSvc')) {
+    $('btnUninstallRoamingSvc').addEventListener('click', function () {
+      runRoamingServiceAction('uninstall', this, '正在停用并清理...', '停用并清理护航服务');
+    });
+  }
+
+  $('btnRepairRoamingSvc').addEventListener('click', function () {
+    runRoamingServiceAction('install', this, '正在启动/修复...', '一键启动/修复服务');
   });
 
   $('btnApplyUniversalCode').addEventListener('click', async function () {
     var btn = this;
     var code = ($('ucCodeInput').value || '').trim();
     if (!code) {
-      setHint($('ucHintText'), '请粘贴 cairn-roam:// 或 cairn-assist:// 接入码', 'err');
+      setHint($('ucHintText'), '请粘贴 cairn-roam:// 回家漫游接入码', 'err');
       return;
     }
     btn.disabled = true;
@@ -1146,6 +1681,1025 @@ const panelScriptHTML = `<script>
       if (state.ucDrawerExpanded) {
         var inp = $('ucCodeInput');
         if (inp) inp.focus();
+      }
+    });
+  }
+
+  // Theme switcher wiring (quick topbar cycle + Settings segmented control)
+  var initTheme = document.documentElement.getAttribute('data-theme-pref') || 'system';
+  applyThemePref(initTheme, false);
+
+  var quickThemeBtn = $('btnQuickTheme');
+  if (quickThemeBtn) {
+    quickThemeBtn.addEventListener('click', function () {
+      var order = { system: 'light', light: 'dark', dark: 'system' };
+      applyThemePref(order[state.themePref] || 'light', true);
+    });
+  }
+
+  var themeSeg = $('themeSegGroup');
+  if (themeSeg) {
+    themeSeg.addEventListener('click', function (ev) {
+      var btn = ev.target.closest('[data-theme-choice]');
+      if (!btn) return;
+      applyThemePref(btn.getAttribute('data-theme-choice'), true);
+    });
+  }
+
+  // Interactive Anti-Risk Alert Card actions
+  var antiRiskList = $('antiRiskList');
+  if (antiRiskList) {
+    antiRiskList.addEventListener('click', async function (ev) {
+      var jumpBtn = ev.target.closest('[data-ar-jump]');
+      if (jumpBtn) {
+        handleSafeJump(jumpBtn.getAttribute('data-ar-jump'));
+        return;
+      }
+      var snoozeBtn = ev.target.closest('[data-ar-snooze]');
+      if (snoozeBtn) {
+        var sid = snoozeBtn.getAttribute('data-ar-snooze');
+        snoozeBtn.disabled = true;
+        try {
+          var sres = await apiJSON('/api/anti-risk/snooze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: sid, minutes: 30 })
+          });
+          if (sres.data && sres.data.alerts) renderAntiRiskAlerts(sres.data.alerts);
+          setHint($('antiRiskHint'), '已暂缓提醒 30 分钟', 'ok');
+          setTimeout(function () { setHint($('antiRiskHint'), '', ''); }, 2500);
+        } catch (e) {
+          setHint($('antiRiskHint'), '操作失败：' + e.message, 'err');
+        } finally {
+          snoozeBtn.disabled = false;
+        }
+        return;
+      }
+      var dismissBtn = ev.target.closest('[data-ar-dismiss]');
+      if (dismissBtn) {
+        var did = dismissBtn.getAttribute('data-ar-dismiss');
+        dismissBtn.disabled = true;
+        try {
+          var dres = await apiJSON('/api/anti-risk/dismiss', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: did })
+          });
+          if (dres.data && dres.data.alerts) renderAntiRiskAlerts(dres.data.alerts);
+        } finally {
+          dismissBtn.disabled = false;
+        }
+        return;
+      }
+      var repBtn = ev.target.closest('[data-ar-repair]');
+      if (repBtn) {
+        var ep = repBtn.getAttribute('data-ar-repair');
+        if (!ep) return;
+        repBtn.disabled = true;
+        try {
+          var rres = await apiJSON(ep, { method: 'POST' });
+          if (rres.ok) {
+            setHint($('antiRiskHint'), (rres.data && rres.data.message) || '操作已完成', 'ok');
+            await refreshSecurityAndRepair();
+          } else {
+            setHint($('antiRiskHint'), (rres.data && rres.data.error) || '修复失败', 'err');
+          }
+        } catch (e) {
+          setHint($('antiRiskHint'), '修复失败：' + e.message, 'err');
+        } finally {
+          repBtn.disabled = false;
+        }
+      }
+    });
+  }
+
+  // 5-Pill Local Status Matrix interactions
+  var localPillsWrap = $('localStatusPills');
+  if (localPillsWrap) {
+    localPillsWrap.addEventListener('click', function (ev) {
+      var pillBtn = ev.target.closest('[data-status-key]');
+      if (!pillBtn) return;
+      var key = pillBtn.getAttribute('data-status-key');
+      state.selectedStatusPill = (state.selectedStatusPill === key) ? '' : key;
+      renderLocalStatusPills();
+    });
+  }
+
+  var localActionBar = $('localPillActionBar');
+  if (localActionBar) {
+    localActionBar.addEventListener('click', async function (ev) {
+      var jumpBtn = ev.target.closest('[data-local-jump]');
+      if (jumpBtn) {
+        handleSafeJump(jumpBtn.getAttribute('data-local-jump'));
+        return;
+      }
+      var repBtn = ev.target.closest('[data-local-repair]');
+      if (repBtn) {
+        var ep = repBtn.getAttribute('data-local-repair');
+        if (!ep) return;
+        repBtn.disabled = true;
+        try {
+          var rres = await apiJSON(ep, { method: 'POST' });
+          if (rres.ok) {
+            setHint($('localStatusHint'), (rres.data && (rres.data.message || rres.data.output)) || '操作已完成', 'ok');
+            await refreshSecurityAndRepair();
+          } else {
+            setHint($('localStatusHint'), (rres.data && rres.data.error) || '操作失败', 'err');
+          }
+        } catch (e) {
+          setHint($('localStatusHint'), '操作失败：' + e.message, 'err');
+        } finally {
+          repBtn.disabled = false;
+        }
+      }
+    });
+  }
+
+  function updateAIRoleBadge() {
+    var badge = $('aiRoleBadge');
+    if (!badge) return;
+    if (!state.paired) {
+      setPill(badge, '待配对', '');
+      badge.title = '配对路由器后可使用 AI 诊断';
+      return;
+    }
+    if (!state.canWrite) {
+      setPill(badge, '只读诊断', 'warn');
+      badge.title = '普通成员模式：仅支持只读 AI 诊断，路由器写操作已自动隐藏';
+      return;
+    }
+    setPill(badge, '管理员', 'ok');
+    badge.title = '管理员模式：支持白盒变更确认与快照撤回';
+  }
+
+  // ADR-017: Cross-chunk placeholder state machine preventing partial {{TOKEN}} leakage
+  function createPlaceholderStreamFilter() {
+    var pending = '';
+    return {
+      push: function (chunk) {
+        if (!chunk) return '';
+        var s = pending + String(chunk);
+        pending = '';
+        var out = '';
+        var i = 0;
+        while (i < s.length) {
+          var idx = s.indexOf('{{', i);
+          if (idx < 0) {
+            if (s.charAt(s.length - 1) === '{') {
+              out += s.slice(i, s.length - 1);
+              pending = '{';
+            } else {
+              out += s.slice(i);
+            }
+            return out;
+          }
+          out += s.slice(i, idx);
+          var closeIdx = s.indexOf('}}', idx + 2);
+          if (closeIdx < 0) {
+            var rem = s.slice(idx);
+            if (rem.length <= 64 && rem.indexOf('\n') < 0) {
+              pending = rem;
+              return out;
+            }
+            out += rem;
+            return out;
+          }
+          var token = s.slice(idx + 2, closeIdx).trim();
+          if (/^[A-Z0-9_:-]{2,48}$/.test(token)) {
+            out += '[已脱敏:' + token + ']';
+          } else {
+            out += s.slice(idx, closeIdx + 2);
+          }
+          i = closeIdx + 2;
+        }
+        return out;
+      },
+      flush: function () {
+        var rem = pending;
+        pending = '';
+        if (rem && rem.indexOf('{{') === 0) {
+          return '';
+        }
+        return rem;
+      }
+    };
+  }
+
+  // ADR-017: Whitelist-only safe Markdown renderer (zero raw HTML, blocks javascript: URLs)
+  function renderSafeMarkdown(rawText) {
+    var text = String(rawText || '').replace(/\r\n/g, '\n');
+    if (!text) return '';
+    var codeBlocks = [];
+    var fencedRe = new RegExp('\\x60\\x60\\x60(?:[a-zA-Z0-9_-]+)?\\n?([\\s\\S]*?)\\x60\\x60\\x60', 'g');
+    text = text.replace(fencedRe, function (_, body) {
+      var id = '@@CB' + codeBlocks.length + '@@';
+      codeBlocks.push('<pre><code>' + escHTML(body.replace(/\n$/, '')) + '</code></pre>');
+      return id;
+    });
+    var escaped = escHTML(text);
+    var inlineCodeRe = new RegExp('\\x60([^\\x60\\n]+)\\x60', 'g');
+    escaped = escaped.replace(inlineCodeRe, '<code>$1</code>');
+    escaped = escaped.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    escaped = escaped.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+    escaped = escaped.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_, label, href) {
+      return '<a href="' + href + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+    });
+
+    var lines = escaped.split('\n');
+    var htmlParts = [];
+    var inList = false;
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      var m = ln.match(/^\s*[-*]\s+(.+)$/);
+      if (m) {
+        if (!inList) {
+          htmlParts.push('<ul>');
+          inList = true;
+        }
+        htmlParts.push('<li>' + m[1] + '</li>');
+      } else {
+        if (inList) {
+          htmlParts.push('</ul>');
+          inList = false;
+        }
+        if (ln.trim() === '') {
+          continue;
+        }
+        if (/^@@CB\d+@@$/.test(ln.trim())) {
+          htmlParts.push(ln.trim());
+        } else {
+          htmlParts.push('<p>' + ln + '</p>');
+        }
+      }
+    }
+    if (inList) htmlParts.push('</ul>');
+    var out = htmlParts.join('');
+    for (var k = 0; k < codeBlocks.length; k++) {
+      (function (blockHTML) {
+        out = out.replace('@@CB' + k + '@@', function () { return blockHTML; });
+      })(codeBlocks[k]);
+    }
+    return out;
+  }
+
+  function setAIStage(visible, text) {
+    var bar = $('aiStageBar');
+    var txt = $('aiStageText');
+    if (!bar || !txt) return;
+    if (visible) {
+      txt.textContent = text || '正在分析...';
+      bar.className = 'ai-stage-bar';
+    } else {
+      bar.className = 'ai-stage-bar hidden';
+    }
+  }
+
+  function renderAIAttachments() {
+    var strip = $('aiAttachStrip');
+    var meta = $('aiAttachMeta');
+    if (meta) {
+      meta.textContent = state.aiAttachments.length + '/6 帧 · 内存态';
+    }
+    if (!strip) return;
+    if (state.aiAttachments.length === 0) {
+      strip.className = 'ai-attach-strip hidden';
+      strip.innerHTML = '';
+      return;
+    }
+    strip.className = 'ai-attach-strip';
+    strip.innerHTML = state.aiAttachments.map(function (a, idx) {
+      var tag = a.kind === 'video_frame' ? ('帧' + (idx + 1)) : '图';
+      return '<div class="ai-attach-item" title="' + escHTML(a.label || '截图附件') + '">'
+        + '<img src="' + escHTML(a.dataUrl) + '" alt="附件预览">'
+        + '<span class="ai-attach-tag">' + tag + '</span>'
+        + '<button type="button" class="ai-attach-rm" data-ai-rm-att="' + idx + '" aria-label="移除附件">×</button>'
+        + '</div>';
+    }).join('');
+  }
+
+  function addAIAttachment(kind, dataUrl, label) {
+    if (!dataUrl || dataUrl.indexOf('data:image/') !== 0) return false;
+    if (state.aiAttachments.length >= 6) {
+      setHint($('aiDrawerHint'), '最多支持 6 张图片或视频关键帧', 'err');
+      return false;
+    }
+    state.aiAttachments.push({ kind: kind, dataUrl: dataUrl, label: label || '截图' });
+    renderAIAttachments();
+    return true;
+  }
+
+  function compressImageFileToJPEG(file, maxW, quality) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onerror = function () { reject(new Error('读取图片失败')); };
+      reader.onload = function () {
+        var img = new Image();
+        img.onerror = function () { reject(new Error('解析图片失败')); };
+        img.onload = function () {
+          var w = img.naturalWidth || img.width || 1;
+          var h = img.naturalHeight || img.height || 1;
+          var limit = maxW || 1280;
+          if (w > limit) {
+            h = Math.max(1, Math.round(h * limit / w));
+            w = limit;
+          }
+          var cvs = document.createElement('canvas');
+          cvs.width = w;
+          cvs.height = h;
+          var ctx = cvs.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          try {
+            resolve(cvs.toDataURL('image/jpeg', quality || 0.75));
+          } catch (e) {
+            reject(e);
+          }
+        };
+        img.src = String(reader.result || '');
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // ADR-017: Extract 4~6 keyframes from short screen recordings on client side; never upload raw video
+  function extractVideoKeyframes(file, maxFrames) {
+    return new Promise(function (resolve, reject) {
+      var objUrl = URL.createObjectURL(file);
+      var video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = 'auto';
+      var cleanup = function () {
+        try { URL.revokeObjectURL(objUrl); } catch (_) {}
+      };
+      video.onerror = function () {
+        cleanup();
+        reject(new Error('无法解析该视频文件，请确认是常见 MP4/WebM 录屏'));
+      };
+      video.onloadedmetadata = async function () {
+        try {
+          var dur = isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
+          var count = Math.min(Math.max(4, Math.min(6, Math.round(dur))), maxFrames || 6);
+          if (count < 1) count = 1;
+          var frames = [];
+          var vw = video.videoWidth || 1280;
+          var vh = video.videoHeight || 720;
+          var tw = vw > 1024 ? 1024 : vw;
+          var th = Math.max(1, Math.round(vh * tw / vw));
+          var cvs = document.createElement('canvas');
+          cvs.width = tw;
+          cvs.height = th;
+          var ctx = cvs.getContext('2d');
+          for (var i = 0; i < count; i++) {
+            var ts = count === 1 ? 0 : Math.min(Math.max(0.05, (dur * (i + 0.5)) / count), Math.max(0.05, dur - 0.05));
+            await new Promise(function (resSeek) {
+              var done = false;
+              var finish = function () { if (!done) { done = true; resSeek(); } };
+              video.onseeked = finish;
+              setTimeout(finish, 1200);
+              try { video.currentTime = ts; } catch (_) { finish(); }
+            });
+            ctx.drawImage(video, 0, 0, tw, th);
+            frames.push(cvs.toDataURL('image/jpeg', 0.72));
+          }
+          cleanup();
+          resolve(frames);
+        } catch (err) {
+          cleanup();
+          reject(err);
+        }
+      };
+      video.src = objUrl;
+    });
+  }
+
+  async function handleIncomingMediaFiles(fileList) {
+    if (!fileList || fileList.length === 0) return;
+    setHint($('aiDrawerHint'), '正在内存中预处理图片/视频关键帧...', '');
+    for (var i = 0; i < fileList.length; i++) {
+      var f = fileList[i];
+      if (!f) continue;
+      var rem = 6 - state.aiAttachments.length;
+      if (rem <= 0) {
+        setHint($('aiDrawerHint'), '已达到 6 帧上限', 'err');
+        break;
+      }
+      if (f.type && f.type.indexOf('video/') === 0) {
+        try {
+          var frames = await extractVideoKeyframes(f, Math.min(6, rem));
+          for (var k = 0; k < frames.length; k++) {
+            addAIAttachment('video_frame', frames[k], (f.name || '录屏') + ' 第' + (k + 1) + '帧');
+          }
+          setHint($('aiDrawerHint'), '已从录屏抽取 ' + frames.length + ' 帧关键画面（原视频未上传）', 'ok');
+        } catch (e) {
+          setHint($('aiDrawerHint'), '录屏抽帧失败：' + e.message, 'err');
+        }
+      } else if (f.type && f.type.indexOf('image/') === 0) {
+        try {
+          var dataUrl = await compressImageFileToJPEG(f, 1280, 0.75);
+          addAIAttachment('image', dataUrl, f.name || '图片');
+          setHint($('aiDrawerHint'), '图片已压缩并载入内存', 'ok');
+        } catch (e) {
+          setHint($('aiDrawerHint'), '图片处理失败：' + e.message, 'err');
+        }
+      } else {
+        setHint($('aiDrawerHint'), '仅支持图片或短录屏视频文件', 'err');
+      }
+    }
+  }
+
+  function renderReceiptCardHTML(rec) {
+    if (!rec || typeof rec !== 'object') return '';
+    var menuPath = rec.menu_path || rec.menuPath || rec.title || '白盒配置变更';
+    var beforeVal = rec.before_value != null ? String(rec.before_value) : (rec.before != null ? String(rec.before) : '');
+    var afterVal = rec.after_value != null ? String(rec.after_value) : (rec.after != null ? String(rec.after) : '');
+    var planID = rec.plan_id || rec.planId || '';
+    var snapshotID = rec.snapshot_id || rec.snapshotId || '';
+    var jumpUrl = rec.jump_url || rec.jumpUrl || '';
+    if (!jumpUrl && state.routerUrl && rec.tab) {
+      jumpUrl = state.routerUrl + '/#' + encodeURIComponent(rec.tab) + (rec.sub ? ('/' + encodeURIComponent(rec.sub)) : '');
+    }
+    var diffHTML = (beforeVal || afterVal)
+      ? '<div class="ai-receipt-diff">' + escHTML(beforeVal || '(空)') + ' → ' + escHTML(afterVal || '(空)') + '</div>'
+      : '';
+    var actions = [];
+    if (jumpUrl && /^https?:\/\//i.test(jumpUrl)) {
+      actions.push('<button type="button" class="btn btn-xs" data-ai-jump="' + escHTML(jumpUrl) + '">前往查看该配置 ↗</button>');
+    }
+    if (state.canWrite) {
+      if (planID && !rec._confirmed) {
+        actions.push('<button type="button" class="btn btn-xs btn-primary" data-ai-confirm-plan="' + escHTML(planID) + '">确认执行</button>');
+      }
+      if (snapshotID && !rec._rolledBack) {
+        actions.push('<button type="button" class="btn btn-xs btn-warn" data-ai-rollback="' + escHTML(snapshotID) + '">撤回本次修改</button>');
+      }
+    } else if (planID || snapshotID) {
+      actions.push('<span class="rl-meta">普通成员只读模式：写操作已隐藏</span>');
+    }
+    return '<div class="ai-receipt-card">'
+      + '<div class="ai-receipt-head">'
+      + '<span class="ai-receipt-path">' + escHTML(menuPath) + '</span>'
+      + '<span class="pill ' + (rec._rolledBack ? '' : (rec._confirmed || snapshotID ? 'ok' : 'warn')) + '">'
+      + (rec._rolledBack ? '已撤回' : (rec._confirmed ? '已执行' : (planID ? '待确认' : '变更回执')))
+      + '</span>'
+      + '</div>'
+      + diffHTML
+      + (actions.length ? '<div class="ai-receipt-actions">' + actions.join('') + '</div>' : '')
+      + '</div>';
+  }
+
+  function renderAIMessages() {
+    var list = $('aiMessagesList');
+    if (!list) return;
+    if (state.aiMessages.length === 0) {
+      list.innerHTML = '<div class="ai-empty" id="aiEmptyState">'
+        + '<div class="ai-empty-title">联动路由器成蹊 AI 助手</div>'
+        + '<div class="router-sub">支持文字提问、一键桌面截屏、Ctrl+V 粘贴截图或拖入短录屏（端侧自动抽帧，零落盘）。</div>'
+        + '</div>';
+      return;
+    }
+    list.innerHTML = state.aiMessages.map(function (m) {
+      var thumbs = '';
+      if (Array.isArray(m.thumbs) && m.thumbs.length > 0) {
+        thumbs = '<div class="ai-msg-thumbs">' + m.thumbs.map(function (src) {
+          return '<img class="ai-msg-thumb" src="' + escHTML(src) + '" alt="附件">';
+        }).join('') + '</div>';
+      }
+      var receiptsHTML = '';
+      if (Array.isArray(m.receipts) && m.receipts.length > 0) {
+        receiptsHTML = m.receipts.map(renderReceiptCardHTML).join('');
+      }
+      var contentHTML = m.role === 'user'
+        ? '<p>' + escHTML(m.content || '').replace(/\n/g, '<br>') + '</p>'
+        : (m.content ? renderSafeMarkdown(m.content) : '<p class="router-sub">正在思考...</p>');
+      return '<div class="ai-msg ' + escHTML(m.role) + '">'
+        + '<div class="ai-bubble">' + contentHTML + thumbs + '</div>'
+        + receiptsHTML
+        + '</div>';
+    }).join('');
+    list.scrollTop = list.scrollHeight;
+  }
+
+  function openAIDrawer(prefillText) {
+    var drawer = $('aiDiagDrawer');
+    if (!drawer) return;
+    state.aiOpen = true;
+    drawer.className = 'ai-drawer';
+    updateAIRoleBadge();
+    renderAIAttachments();
+    renderAIMessages();
+    var input = $('aiPromptInput');
+    if (input) {
+      if (prefillText) {
+        input.value = prefillText;
+      }
+      input.focus();
+    }
+  }
+
+  function closeAIDrawer() {
+    var drawer = $('aiDiagDrawer');
+    if (!drawer) return;
+    state.aiOpen = false;
+    drawer.className = 'ai-drawer hidden';
+  }
+
+  async function sendAIChatMessage() {
+    if (state.aiSending) return;
+    var input = $('aiPromptInput');
+    var prompt = input ? input.value.trim() : '';
+    if (!prompt && state.aiAttachments.length === 0) {
+      setHint($('aiDrawerHint'), '请输入问题或添加截图后再发送', 'err');
+      return;
+    }
+    if (!state.paired) {
+      setHint($('aiDrawerHint'), '请先配对成蹊路由器后再使用 AI 诊断', 'err');
+      return;
+    }
+
+    var images = [];
+    var videoFrames = [];
+    var thumbs = [];
+    for (var i = 0; i < state.aiAttachments.length; i++) {
+      var att = state.aiAttachments[i];
+      thumbs.push(att.dataUrl);
+      if (att.kind === 'video_frame') {
+        videoFrames.push(att.dataUrl);
+      } else {
+        images.push(att.dataUrl);
+      }
+    }
+
+    state.aiMessages.push({
+      role: 'user',
+      content: prompt || '请帮我分析这张截图中的网络或配置问题',
+      thumbs: thumbs
+    });
+    var assistantMsg = { role: 'assistant', content: '', receipts: [] };
+    state.aiMessages.push(assistantMsg);
+
+    if (input) input.value = '';
+    state.aiAttachments = [];
+    renderAIAttachments();
+    renderAIMessages();
+
+    state.aiSending = true;
+    var sendBtn = $('btnAISend');
+    if (sendBtn) {
+      sendBtn.disabled = true;
+      sendBtn.textContent = '诊断中...';
+    }
+    setHint($('aiDrawerHint'), '', '');
+    setAIStage(true, '正在连接成蹊 AI 助手...');
+
+    var payload = {
+      message: prompt || '请帮我分析这张截图中的网络或配置问题',
+      stream: true,
+      read_only: !state.canWrite
+    };
+    if (images.length > 0) payload.images = images;
+    if (videoFrames.length > 0) payload.video_frames = videoFrames;
+
+    var filter = createPlaceholderStreamFilter();
+    var attachReceipt = function (obj) {
+      if (!obj || typeof obj !== 'object') return;
+      if (Array.isArray(obj)) {
+        for (var j = 0; j < obj.length; j++) attachReceipt(obj[j]);
+        return;
+      }
+      assistantMsg.receipts.push(obj);
+    };
+
+    try {
+      var resp = await fetch('/api/ai/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      var ct = String(resp.headers.get('content-type') || '').toLowerCase();
+      if (!resp.ok) {
+        var errData = {};
+        try { errData = await resp.json(); } catch (_) {}
+        var errMsg = (errData && errData.error) || (resp.status === 403 ? '当前为普通成员（只读）模式，无权执行该操作' : ('请求失败 HTTP ' + resp.status));
+        assistantMsg.content = '诊断请求失败：' + errMsg;
+        setHint($('aiDrawerHint'), errMsg, 'err');
+      } else if (ct.indexOf('text/event-stream') >= 0 && resp.body && resp.body.getReader) {
+        setAIStage(true, '正在分析...');
+        var reader = resp.body.getReader();
+        var decoder = new TextDecoder('utf-8');
+        var sseBuf = '';
+        var curEvent = '';
+
+        var handleSSEData = function (evName, dataStr) {
+          if (!dataStr || dataStr === '[DONE]') return;
+          var parsed = null;
+          try { parsed = JSON.parse(dataStr); } catch (_) {}
+          if (!parsed) {
+            assistantMsg.content += filter.push(dataStr);
+            renderAIMessages();
+            return;
+          }
+          var ev = String(evName || parsed.type || parsed.event || '').toLowerCase();
+          if (ev === 'stage' || ev === 'status' || ev === 'thinking') {
+            setAIStage(true, parsed.message || parsed.stage || parsed.text || '正在分析...');
+            return;
+          }
+          if (ev === 'plan' || ev === 'action_plan' || ev === 'receipt' || ev === 'whitebox_receipt') {
+            attachReceipt(parsed.receipt || parsed.plan || parsed);
+            renderAIMessages();
+            return;
+          }
+          if (parsed.receipt) attachReceipt(parsed.receipt);
+          if (parsed.receipts) attachReceipt(parsed.receipts);
+          if (parsed.plan) attachReceipt(parsed.plan);
+          var delta = parsed.delta || parsed.chunk || parsed.token || parsed.content || parsed.text || '';
+          if (delta) {
+            setAIStage(true, '生成回复...');
+            assistantMsg.content += filter.push(delta);
+            renderAIMessages();
+          }
+        };
+
+        while (true) {
+          var rd = await reader.read();
+          if (rd.done) break;
+          sseBuf += decoder.decode(rd.value, { stream: true });
+          var lines = sseBuf.split('\n');
+          sseBuf = lines.pop() || '';
+          for (var li = 0; li < lines.length; li++) {
+            var line = lines[li].replace(/\r$/, '');
+            if (line === '') {
+              curEvent = '';
+            } else if (line.indexOf('event:') === 0) {
+              curEvent = line.slice(6).trim();
+            } else if (line.indexOf('data:') === 0) {
+              handleSSEData(curEvent, line.slice(5).trim());
+            }
+          }
+        }
+        sseBuf += decoder.decode();
+        if (sseBuf) {
+          var remLines = sseBuf.split('\n');
+          for (var ri = 0; ri < remLines.length; ri++) {
+            var rLine = remLines[ri].replace(/\r$/, '');
+            if (rLine === '') {
+              curEvent = '';
+            } else if (rLine.indexOf('event:') === 0) {
+              curEvent = rLine.slice(6).trim();
+            } else if (rLine.indexOf('data:') === 0) {
+              handleSSEData(curEvent, rLine.slice(5).trim());
+            }
+          }
+        }
+        var tail = filter.flush();
+        if (tail) assistantMsg.content += tail;
+        if (!assistantMsg.content && assistantMsg.receipts.length === 0) {
+          assistantMsg.content = 'AI 助手已返回空内容，请重试。';
+        }
+      } else {
+        var jsonData = {};
+        try { jsonData = await resp.json(); } catch (_) {}
+        var replyText = jsonData.reply || jsonData.content || jsonData.answer || jsonData.message || '';
+        assistantMsg.content = filter.push(replyText) + filter.flush();
+        if (jsonData.receipt) attachReceipt(jsonData.receipt);
+        if (jsonData.receipts) attachReceipt(jsonData.receipts);
+        if (jsonData.plan) attachReceipt(jsonData.plan);
+      }
+      renderAIMessages();
+    } catch (e) {
+      assistantMsg.content = '请求异常：' + e.message;
+      renderAIMessages();
+      setHint($('aiDrawerHint'), 'AI 诊断连接中断：' + e.message, 'err');
+    } finally {
+      state.aiSending = false;
+      setAIStage(false, '');
+      if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.textContent = '发送';
+      }
+    }
+  }
+
+  function renderFullDiagResult(d) {
+    var box = $('doctorResultBox');
+    if (!box) return;
+    state.lastFullDiagReport = d;
+    if (d && d.router_latency_ms > 0) {
+      state.lastDoctorLatencyMs = d.router_latency_ms;
+      updateHeaderConnTooltip();
+    } else if (d && d.router_network && d.router_network.router_latency_ms > 0) {
+      state.lastDoctorLatencyMs = d.router_network.router_latency_ms;
+      updateHeaderConnTooltip();
+    }
+    var issues = Array.isArray(d && d.issues) ? d.issues : [];
+    var overall = String((d && d.overall_status) || (issues.length === 0 ? 'ok' : 'warn')).toLowerCase();
+    var okStatus = overall === 'ok' || overall === 'healthy';
+    var latency = (d && d.router_latency_ms) || (d && d.router_network && d.router_network.router_latency_ms) || 0;
+    var latencyTxt = latency > 0 ? (' · 路由延迟 ' + latency + 'ms') : '';
+    var diagCode = (d && d.router_diag_code) ? String(d.router_diag_code) : '';
+    var summary = (d && d.summary) ? String(d.summary) : (okStatus ? '路由连通、本机 DNS、系统代理、环境变量与 VPN 网卡均正常。' : ('检出 ' + issues.length + ' 项待关注问题。'));
+
+    var issueItemsHTML = '';
+    if (issues.length > 0) {
+      issueItemsHTML = '<ul class="doctor-issue-list">' + issues.map(function (it) {
+        if (typeof it === 'string') return '<li>' + escHTML(it) + '</li>';
+        return '<li><strong>' + escHTML(it.title || '') + '</strong>：' + escHTML(it.detail || '') + '</li>';
+      }).join('') + '</ul>';
+    }
+
+    box.className = 'doctor-result-box';
+    box.innerHTML = '<div class="doctor-result-head">'
+      + '<span class="pill ' + (okStatus ? 'ok' : (overall === 'err' ? 'err' : 'warn')) + '">' + (okStatus ? '全链路体检通过' : ('发现 ' + issues.length + ' 项异常')) + '</span>'
+      + (diagCode ? '<span class="diag-code-badge" title="路由器脱敏诊断码">' + escHTML(diagCode) + '</span>' : '')
+      + '<span class="rl-meta">刚刚检测' + escHTML(latencyTxt) + '</span>'
+      + '</div>'
+      + '<div class="router-sub" style="margin-top:4px">' + escHTML(summary) + '</div>'
+      + issueItemsHTML
+      + '<div class="doctor-actions-row">'
+      + '<button type="button" class="btn btn-xs" id="btnCopyDiagReport">复制脱敏报告</button>'
+      + '<button type="button" class="btn btn-xs btn-primary" id="btnSendDiagToAI">发给 AI 诊断</button>'
+      + '</div>';
+  }
+
+  var runDoctorBtn = $('btnRunDoctor');
+  if (runDoctorBtn) {
+    runDoctorBtn.addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      btn.textContent = '体检中...';
+      setHint($('localStatusHint'), '正在执行 3 秒全链路体检（本机冲突 + 内网指纹 + 路由器摘要）...', '');
+      try {
+        var res = await apiJSON('/api/diag/full-report');
+        var d = res.data || {};
+        if (!res.ok || !d.overall_status) {
+          var fallback = await apiJSON('/api/doctor');
+          d = fallback.data || {};
+        }
+        renderFullDiagResult(d);
+        var issues = Array.isArray(d.issues) ? d.issues : [];
+        var okStatus = issues.length === 0 && (!d.overall_status || d.overall_status === 'ok' || d.overall_status === 'healthy');
+        setHint($('localStatusHint'), okStatus ? '全链路体检通过' : ('体检发现 ' + issues.length + ' 项需关注问题'), okStatus ? 'ok' : '');
+        await refreshSecurityAndRepair();
+      } catch (e) {
+        setHint($('localStatusHint'), '体检失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '一键本机体检';
+      }
+    });
+  }
+
+  var doctorBox = $('doctorResultBox');
+  if (doctorBox) {
+    doctorBox.addEventListener('click', async function (ev) {
+      if (ev.target.closest('#btnCopyDiagReport')) {
+        var txt = (state.lastFullDiagReport && state.lastFullDiagReport.report_text) || '';
+        if (!txt && state.lastFullDiagReport) {
+          txt = JSON.stringify(state.lastFullDiagReport, null, 2);
+        }
+        if (!txt) return;
+        try {
+          await navigator.clipboard.writeText(txt);
+          setHint($('localStatusHint'), '已复制脱敏诊断报告到剪贴板', 'ok');
+        } catch (_) {
+          setHint($('localStatusHint'), '剪贴板写入受限，请手动复制', 'err');
+        }
+        return;
+      }
+      if (ev.target.closest('#btnSendDiagToAI')) {
+        var rep = (state.lastFullDiagReport && state.lastFullDiagReport.report_text) || '';
+        var code = (state.lastFullDiagReport && state.lastFullDiagReport.router_diag_code) || '';
+        var promptText = '请帮我分析这份全链路脱敏体检报告' + (code ? ('（诊断码 ' + code + '）') : '') + '并给出排查建议：\n' + rep.slice(0, 2200);
+        openAIDrawer(promptText);
+      }
+    });
+  }
+
+  var openAIBtn = $('btnOpenAIDrawer');
+  if (openAIBtn) {
+    openAIBtn.addEventListener('click', function () { openAIDrawer(''); });
+  }
+  var closeAIBtn = $('btnCloseAIDrawer');
+  if (closeAIBtn) {
+    closeAIBtn.addEventListener('click', closeAIDrawer);
+  }
+  var clearAIBtn = $('btnAIClearChat');
+  if (clearAIBtn) {
+    clearAIBtn.addEventListener('click', function () {
+      state.aiMessages = [];
+      state.aiAttachments = [];
+      renderAIAttachments();
+      renderAIMessages();
+      setHint($('aiDrawerHint'), '', '');
+    });
+  }
+  var sendAIBtn = $('btnAISend');
+  if (sendAIBtn) {
+    sendAIBtn.addEventListener('click', sendAIChatMessage);
+  }
+  var aiPromptInput = $('aiPromptInput');
+  if (aiPromptInput) {
+    aiPromptInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        sendAIChatMessage();
+      }
+    });
+    aiPromptInput.addEventListener('paste', function (ev) {
+      var items = ev.clipboardData && ev.clipboardData.items;
+      if (!items) return;
+      var files = [];
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].kind === 'file') {
+          var f = items[i].getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length > 0) {
+        ev.preventDefault();
+        handleIncomingMediaFiles(files);
+      }
+    });
+  }
+  var aiCapBtn = $('btnAICaptureScreen');
+  if (aiCapBtn) {
+    aiCapBtn.addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      btn.textContent = '截屏中...';
+      try {
+        var res = await apiJSON('/api/ai/capture-screen', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'screen' })
+        });
+        if (res.ok && res.data && res.data.data_url) {
+          addAIAttachment('image', res.data.data_url, '桌面截屏 (' + (res.data.width || '') + 'x' + (res.data.height || '') + ')');
+          setHint($('aiDrawerHint'), '已截取当前桌面画面（纯内存态，未落盘）', 'ok');
+        } else {
+          setHint($('aiDrawerHint'), (res.data && res.data.error) || '桌面截屏失败', 'err');
+        }
+      } catch (e) {
+        setHint($('aiDrawerHint'), '截屏失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '截屏';
+      }
+    });
+  }
+  var aiPickBtn = $('btnAIPickMedia');
+  var aiMediaInput = $('aiMediaInput');
+  if (aiPickBtn && aiMediaInput) {
+    aiPickBtn.addEventListener('click', function () { aiMediaInput.click(); });
+    aiMediaInput.addEventListener('change', function () {
+      if (this.files && this.files.length > 0) {
+        handleIncomingMediaFiles(this.files);
+        this.value = '';
+      }
+    });
+  }
+  var aiComposer = $('aiComposerBox');
+  if (aiComposer) {
+    aiComposer.addEventListener('dragover', function (ev) {
+      ev.preventDefault();
+      aiComposer.classList.add('dragover');
+    });
+    aiComposer.addEventListener('dragleave', function () {
+      aiComposer.classList.remove('dragover');
+    });
+    aiComposer.addEventListener('drop', function (ev) {
+      ev.preventDefault();
+      aiComposer.classList.remove('dragover');
+      if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length > 0) {
+        handleIncomingMediaFiles(ev.dataTransfer.files);
+      }
+    });
+  }
+  var aiAttachStrip = $('aiAttachStrip');
+  if (aiAttachStrip) {
+    aiAttachStrip.addEventListener('click', function (ev) {
+      var rm = ev.target.closest('[data-ai-rm-att]');
+      if (!rm) return;
+      var idx = parseInt(rm.getAttribute('data-ai-rm-att'), 10);
+      if (!isNaN(idx) && idx >= 0 && idx < state.aiAttachments.length) {
+        state.aiAttachments.splice(idx, 1);
+        renderAIAttachments();
+      }
+    });
+  }
+  var aiMessagesList = $('aiMessagesList');
+  if (aiMessagesList) {
+    aiMessagesList.addEventListener('click', async function (ev) {
+      var jumpBtn = ev.target.closest('[data-ai-jump]');
+      if (jumpBtn) {
+        handleSafeJump(jumpBtn.getAttribute('data-ai-jump'));
+        return;
+      }
+      var confirmBtn = ev.target.closest('[data-ai-confirm-plan]');
+      if (confirmBtn) {
+        var planID = confirmBtn.getAttribute('data-ai-confirm-plan');
+        confirmBtn.disabled = true;
+        try {
+          var res = await apiJSON('/api/ai/plan/confirm', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ plan_id: planID })
+          });
+          if (res.ok) {
+            setHint($('aiDrawerHint'), '白盒变更已确认执行', 'ok');
+            for (var i = 0; i < state.aiMessages.length; i++) {
+              var recs = state.aiMessages[i].receipts || [];
+              for (var j = 0; j < recs.length; j++) {
+                if ((recs[j].plan_id || recs[j].planId) === planID) {
+                  recs[j]._confirmed = true;
+                  if (res.data && res.data.snapshot_id) recs[j].snapshot_id = res.data.snapshot_id;
+                }
+              }
+            }
+            renderAIMessages();
+          } else {
+            setHint($('aiDrawerHint'), (res.data && res.data.error) || '确认执行失败', 'err');
+            confirmBtn.disabled = false;
+          }
+        } catch (e) {
+          setHint($('aiDrawerHint'), '确认执行失败：' + e.message, 'err');
+          confirmBtn.disabled = false;
+        }
+        return;
+      }
+      var rbBtn = ev.target.closest('[data-ai-rollback]');
+      if (rbBtn) {
+        var snapID = rbBtn.getAttribute('data-ai-rollback');
+        rbBtn.disabled = true;
+        try {
+          var rbRes = await apiJSON('/api/ai/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ snapshot_id: snapID })
+          });
+          if (rbRes.ok) {
+            setHint($('aiDrawerHint'), '已撤回本次修改并恢复快照', 'ok');
+            for (var m = 0; m < state.aiMessages.length; m++) {
+              var rList = state.aiMessages[m].receipts || [];
+              for (var n = 0; n < rList.length; n++) {
+                if ((rList[n].snapshot_id || rList[n].snapshotId) === snapID) {
+                  rList[n]._rolledBack = true;
+                }
+              }
+            }
+            renderAIMessages();
+          } else {
+            setHint($('aiDrawerHint'), (rbRes.data && rbRes.data.error) || '撤回失败', 'err');
+            rbBtn.disabled = false;
+          }
+        } catch (e) {
+          setHint($('aiDrawerHint'), '撤回失败：' + e.message, 'err');
+          rbBtn.disabled = false;
+        }
+      }
+    });
+  }
+
+  var quickFlushBtn = $('btnQuickFlushDns');
+  if (quickFlushBtn) {
+    quickFlushBtn.addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      btn.textContent = '刷新中...';
+      try {
+        var res = await apiJSON('/api/flush-dns', { method: 'POST' });
+        if (res.ok) {
+          setHint($('localStatusHint'), '已刷新本机 DNS 缓存', 'ok');
+          setTimeout(function () { setHint($('localStatusHint'), '', ''); }, 3000);
+        } else {
+          setHint($('localStatusHint'), (res.data && res.data.error) || '刷新 DNS 失败', 'err');
+        }
+      } catch (e) {
+        setHint($('localStatusHint'), '刷新 DNS 失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '刷新 DNS 缓存';
+      }
+    });
+  }
+
+  var settingsRestoreBtn = $('btnSettingsRestoreBackup');
+  if (settingsRestoreBtn) {
+    settingsRestoreBtn.addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      try {
+        var res = await apiJSON('/api/repair/restore', { method: 'POST' });
+        if (res.ok) {
+          setHint($('settingsHint'), (res.data && res.data.message) || '已还原代理备份', 'ok');
+          await refreshSecurityAndRepair();
+        } else {
+          setHint($('settingsHint'), (res.data && res.data.error) || '还原失败', 'err');
+        }
+      } catch (e) {
+        setHint($('settingsHint'), '还原失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
       }
     });
   }

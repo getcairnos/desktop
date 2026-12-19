@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -27,19 +28,28 @@ type DeviceEnvVPNAdapter struct {
 // DeviceEnvSnapshot is the ADR-012 OS/desktop environment snapshot reported by CairnHelper
 // to POST /api/ai-butler/device-env on the router state hub.
 type DeviceEnvSnapshot struct {
-	DeviceIP        string                `json:"device_ip,omitempty"`
-	Hostname        string                `json:"hostname,omitempty"`
-	OSTimezone      string                `json:"os_timezone,omitempty"`
-	OSIANATimezone  string                `json:"os_iana_timezone,omitempty"`
-	OSLocale        string                `json:"os_locale,omitempty"`
-	SystemProxyOn   bool                  `json:"system_proxy_on"`
-	SystemProxyAddr string                `json:"system_proxy_addr,omitempty"`
-	EnvProxyOn      bool                  `json:"env_proxy_on"`
-	VPNTunConflict  bool                  `json:"vpn_tun_conflict"`
-	VPNTunAdapters  []DeviceEnvVPNAdapter `json:"vpn_tun_adapters,omitempty"`
-	ActiveRiskApps  []string              `json:"active_risk_apps,omitempty"`
-	HelperVersion   string                `json:"helper_version,omitempty"`
-	ReportedAt      string                `json:"reported_at,omitempty"`
+	DeviceIP             string                `json:"device_ip,omitempty"`
+	Hostname             string                `json:"hostname,omitempty"`
+	OSPlatform           string                `json:"os_platform,omitempty"`
+	OSVersion            string                `json:"os_version,omitempty"`
+	OSTimezone           string                `json:"os_timezone,omitempty"`
+	OSIANATimezone       string                `json:"os_iana_timezone,omitempty"`
+	OSLocale             string                `json:"os_locale,omitempty"`
+	DNSServers           []string              `json:"dns_servers,omitempty"`
+	DNSBypass            bool                  `json:"dns_bypass"`
+	SystemProxyOn        bool                  `json:"system_proxy_on"`
+	SystemProxyAddr      string                `json:"system_proxy_addr,omitempty"`
+	WinHTTPProxyOn       bool                  `json:"winhttp_proxy_on"`
+	EnvProxyOn           bool                  `json:"env_proxy_on"`
+	HostsAIOverride      bool                  `json:"hosts_ai_override"`
+	HostsOverrideDomains []string              `json:"hosts_override_domains,omitempty"`
+	IPv6DirectLeak       bool                  `json:"ipv6_direct_leak"`
+	RoamingActive        bool                  `json:"roaming_active"`
+	VPNTunConflict       bool                  `json:"vpn_tun_conflict"`
+	VPNTunAdapters       []DeviceEnvVPNAdapter `json:"vpn_tun_adapters,omitempty"`
+	ActiveRiskApps       []string              `json:"active_risk_apps,omitempty"`
+	HelperVersion        string                `json:"helper_version,omitempty"`
+	ReportedAt           string                `json:"reported_at,omitempty"`
 }
 
 // DeviceEnvAlertNotice represents a device-scoped anti-risk alert returned by the router state hub.
@@ -174,7 +184,15 @@ func NewDeviceEnvReporter(
 		nowFn:              time.Now,
 	}
 	r.collectFn = func() DeviceEnvSnapshot {
-		return collectLocalDeviceEnvSnapshot(getRunningApps, isOwnRoamingActive)
+		routerIP := ""
+		connected := false
+		if getConn != nil {
+			if creds, ok := getConn(); ok && strings.TrimSpace(creds.McpToken) != "" {
+				connected = true
+				routerIP = strings.TrimSpace(creds.RouterIP)
+			}
+		}
+		return collectLocalDeviceEnvSnapshot(routerIP, connected, getRunningApps, isOwnRoamingActive)
 	}
 	return r
 }
@@ -187,13 +205,10 @@ func (r *DeviceEnvReporter) SetActiveEntryResolver(fn func() string) {
 	r.mu.Unlock()
 }
 
-func collectLocalDeviceEnvSnapshot(getRunningApps func() []string, isOwnRoamingActive func() bool) DeviceEnvSnapshot {
+func collectLocalDeviceEnvSnapshot(routerIP string, connected bool, getRunningApps func() []string, isOwnRoamingActive func() bool) DeviceEnvSnapshot {
 	hostname, _ := os.Hostname()
-	sysProxy := CheckWindowsSystemProxy()
-	envProxy := CheckEnvProxy()
-	netSnap := collectWindowsNetworkSnapshot()
 	ownRoam := isOwnRoamingActive != nil && isOwnRoamingActive()
-	conflicts := FilterConflictingVPNAdapters(netSnap.Adapters, ownRoam)
+	local := CollectLocalOSConflicts(routerIP, connected, ownRoam)
 
 	var winTZ, locale string
 	if tz, ok, err := regReadString(hkeyLocalMachine, `SYSTEM\CurrentControlSet\Control\TimeZoneInformation`, "TimeZoneKeyName"); err == nil && ok {
@@ -208,18 +223,27 @@ func collectLocalDeviceEnvSnapshot(getRunningApps func() []string, isOwnRoamingA
 	}
 
 	return DeviceEnvSnapshot{
-		Hostname:        strings.TrimSpace(hostname),
-		OSTimezone:      winTZ,
-		OSIANATimezone:  mapWindowsTZToIANA(winTZ),
-		OSLocale:        locale,
-		SystemProxyOn:   sysProxy.HasConflict,
-		SystemProxyAddr: firstNonEmptyStr(sysProxy.ProxyServer, sysProxy.AutoConfigURL),
-		EnvProxyOn:      envProxy.HasConflict,
-		VPNTunConflict:  len(conflicts) > 0,
-		VPNTunAdapters:  conflicts,
-		ActiveRiskApps:  riskApps,
-		HelperVersion:   AppVersion,
-		ReportedAt:      time.Now().UTC().Format(time.RFC3339),
+		Hostname:             strings.TrimSpace(hostname),
+		OSPlatform:           runtime.GOOS,
+		OSVersion:            ReadWindowsOSVersion(),
+		OSTimezone:           winTZ,
+		OSIANATimezone:       mapWindowsTZToIANA(winTZ),
+		OSLocale:             locale,
+		DNSServers:           local.DNSServers,
+		DNSBypass:            local.DNSBypass,
+		SystemProxyOn:        local.SystemProxy.HasConflict,
+		SystemProxyAddr:      firstNonEmptyStr(local.SystemProxy.ProxyServer, local.SystemProxy.AutoConfigURL),
+		WinHTTPProxyOn:       local.WinHTTPProxy.Enabled,
+		EnvProxyOn:           local.EnvProxy.HasConflict,
+		HostsAIOverride:      local.HostsFile.HasAIOverride,
+		HostsOverrideDomains: local.HostsOverrideDomains,
+		IPv6DirectLeak:       local.IPv6DirectLeak,
+		RoamingActive:        ownRoam,
+		VPNTunConflict:       len(local.ConflictingAdapters) > 0,
+		VPNTunAdapters:       local.ConflictingAdapters,
+		ActiveRiskApps:       riskApps,
+		HelperVersion:        AppVersion,
+		ReportedAt:           time.Now().UTC().Format(time.RFC3339),
 	}
 }
 
@@ -287,6 +311,12 @@ func (r *DeviceEnvReporter) Snapshot() DeviceEnvSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cp := r.lastSnap
+	if len(r.lastSnap.DNSServers) > 0 {
+		cp.DNSServers = append([]string(nil), r.lastSnap.DNSServers...)
+	}
+	if len(r.lastSnap.HostsOverrideDomains) > 0 {
+		cp.HostsOverrideDomains = append([]string(nil), r.lastSnap.HostsOverrideDomains...)
+	}
 	if len(r.lastSnap.VPNTunAdapters) > 0 {
 		cp.VPNTunAdapters = append([]DeviceEnvVPNAdapter(nil), r.lastSnap.VPNTunAdapters...)
 	}

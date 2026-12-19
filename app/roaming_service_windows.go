@@ -34,9 +34,11 @@ const (
 	winServiceRunning           = 0x00000004
 	winServiceAcceptStop        = 0x00000001
 	winServiceAcceptShutdown    = 0x00000004
+	winServiceAcceptPowerEvent  = 0x00000040
 	winServiceControlStop       = 0x00000001
 	winServiceControlInterrogat = 0x00000004
 	winServiceControlShutdown   = 0x00000005
+	winServiceControlPowerEvent = 0x0000000D
 	winErrorCallNotImplemented  = 120
 
 	winSCManagerConnect   = 0x0001
@@ -79,6 +81,8 @@ var (
 	roamingSvcStopOnce sync.Once
 	roamingSvcStopCh   chan struct{}
 	roamingSvcHandle   uintptr
+	roamingSvcSrvMu    sync.RWMutex
+	roamingSvcActive   *RoamingServiceServer
 )
 
 func setRoamingSvcState(state, accepted, win32ExitCode, waitHint uint32) {
@@ -107,6 +111,14 @@ func roamingSvcCtrlHandler(control, eventType, eventData, ctx uintptr) uintptr {
 		return 0
 	case winServiceControlInterrogat:
 		return 0
+	case winServiceControlPowerEvent:
+		roamingSvcSrvMu.RLock()
+		srv := roamingSvcActive
+		roamingSvcSrvMu.RUnlock()
+		if srv != nil {
+			go srv.OnPowerEvent(uint32(eventType))
+		}
+		return 0
 	default:
 		return winErrorCallNotImplemented
 	}
@@ -134,11 +146,24 @@ func roamingSvcMain(argc uint32, argv uintptr) uintptr {
 
 	srv := NewRoamingServiceServer(RoamingServiceListenAddr, GetRoamingServiceTokenPath())
 	if err := srv.Start(); err != nil {
+		_ = CleanupOrphanedWFPRules()
 		setRoamingSvcState(winServiceStopped, 0, 1, 0)
 		return 0
 	}
 
-	setRoamingSvcState(winServiceRunning, winServiceAcceptStop|winServiceAcceptShutdown, 0, 0)
+	roamingSvcSrvMu.Lock()
+	roamingSvcActive = srv
+	roamingSvcSrvMu.Unlock()
+
+	defer func() {
+		roamingSvcSrvMu.Lock()
+		roamingSvcActive = nil
+		roamingSvcSrvMu.Unlock()
+		srv.Stop()
+		_ = CleanupOrphanedWFPRules()
+	}()
+
+	setRoamingSvcState(winServiceRunning, winServiceAcceptStop|winServiceAcceptShutdown|winServiceAcceptPowerEvent, 0, 0)
 
 	<-roamingSvcStopCh
 
@@ -376,12 +401,14 @@ func InstallRoamingServiceDirect() error {
 	return nil
 }
 
-// UninstallRoamingServiceDirect stops and deletes CairnRoamingSvc via sc.exe and removes its token file.
+// UninstallRoamingServiceDirect stops and deletes CairnRoamingSvc via sc.exe,
+// guarantees zero leftover WFP rules, and removes its token file.
 // Must be invoked in an elevated context.
 func UninstallRoamingServiceDirect() error {
-	// Best-effort graceful stop of TUN before stopping service
+	// Best-effort graceful disarm of WFP rules & stop of TUN before stopping service
 	client := NewRoamingServiceClient("", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _ = client.DisarmGuard(ctx)
 	_, _ = client.StopTun(ctx)
 	cancel()
 
@@ -390,21 +417,42 @@ func UninstallRoamingServiceDirect() error {
 
 	if _, qErr := runHiddenSC("query", RoamingServiceName); qErr == nil {
 		if out, dErr := runHiddenSC("delete", RoamingServiceName); dErr != nil {
+			_ = CleanupOrphanedWFPRules()
 			return fmt.Errorf("删除系统服务失败: %v (%s)", dErr, out)
 		}
 	}
+	// Final elevated safeguard: remove any orphaned Cairn WFP sublayer/rules.
+	_ = CleanupOrphanedWFPRules()
 	_ = os.Remove(GetRoamingServiceTokenPath())
 	return nil
 }
 
 func runSelfElevatedFlag(flagArg string) error {
-	selfExe, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("无法定位当前程序路径：%w", err)
+	if !isAllowedRoamingServiceElevateFlag(flagArg) {
+		return fmt.Errorf("拒绝执行未授权的服务提权参数")
 	}
-	verbPtr, _ := syscall.UTF16PtrFromString("runas")
-	filePtr, _ := syscall.UTF16PtrFromString(selfExe)
-	paramPtr, _ := syscall.UTF16PtrFromString(flagArg)
+	selfExe, err := os.Executable()
+	if err != nil || strings.TrimSpace(selfExe) == "" {
+		return fmt.Errorf("无法定位当前程序路径：%v", err)
+	}
+	if absExe, absErr := filepath.Abs(selfExe); absErr == nil && strings.TrimSpace(absExe) != "" {
+		selfExe = absExe
+	}
+	if st, statErr := os.Stat(selfExe); statErr != nil || st.IsDir() {
+		return fmt.Errorf("当前程序文件不可用，请重新打开助手后重试")
+	}
+	verbPtr, err := syscall.UTF16PtrFromString("runas")
+	if err != nil {
+		return fmt.Errorf("准备系统授权请求失败：%w", err)
+	}
+	filePtr, err := syscall.UTF16PtrFromString(selfExe)
+	if err != nil {
+		return fmt.Errorf("准备程序路径失败：%w", err)
+	}
+	paramPtr, err := syscall.UTF16PtrFromString(flagArg)
+	if err != nil {
+		return fmt.Errorf("准备服务参数失败：%w", err)
+	}
 
 	sei := shellExecuteInfoW{
 		CbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
@@ -418,16 +466,25 @@ func runSelfElevatedFlag(flagArg string) error {
 	r0, _, lastErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
 	if r0 == 0 {
 		if lastErr == errCancelled {
-			return fmt.Errorf("用户取消了管理员权限授权（UAC）")
+			return ErrRoamingServiceElevationCancelled
 		}
-		return fmt.Errorf("拉起管理员权限子进程失败：%v", lastErr)
+		return fmt.Errorf("拉起系统管理员授权失败：%v", lastErr)
 	}
 	if sei.HProcess != 0 {
 		defer syscall.CloseHandle(syscall.Handle(sei.HProcess))
-		_, _ = syscall.WaitForSingleObject(syscall.Handle(sei.HProcess), 25000)
+		waitEvent, waitErr := syscall.WaitForSingleObject(syscall.Handle(sei.HProcess), 25000)
+		if waitEvent == syscall.WAIT_TIMEOUT {
+			return fmt.Errorf("等待护航服务配置完成超时，请稍后刷新查看状态")
+		}
+		if waitErr != nil || waitEvent == syscall.WAIT_FAILED {
+			return fmt.Errorf("等待护航服务子进程状态失败：%v", waitErr)
+		}
 		var exitCode uint32
-		if err := syscall.GetExitCodeProcess(syscall.Handle(sei.HProcess), &exitCode); err == nil && exitCode != 0 {
-			return fmt.Errorf("提权操作未能成功完成（退出码 %d）", exitCode)
+		if err := syscall.GetExitCodeProcess(syscall.Handle(sei.HProcess), &exitCode); err != nil {
+			return fmt.Errorf("无法确认护航服务操作结果：%w", err)
+		}
+		if exitCode != 0 {
+			return fmt.Errorf("护航服务操作未能成功完成（退出码 %d），请重试或检查安全软件拦截", exitCode)
 		}
 	}
 	return nil
@@ -440,7 +497,7 @@ func InstallRoamingServiceElevated() error {
 			return err
 		}
 	} else {
-		if err := runSelfElevatedFlag("--install-roaming-service"); err != nil {
+		if err := runSelfElevatedFlag(RoamingServiceInstallFlag); err != nil {
 			return err
 		}
 	}
@@ -459,9 +516,9 @@ func InstallRoamingServiceElevated() error {
 		time.Sleep(250 * time.Millisecond)
 	}
 	if lastErr != nil {
-		return fmt.Errorf("系统服务 CairnRoamingSvc 已注册但 IPC 尚未就绪: %v", lastErr)
+		return fmt.Errorf("护航服务已注册但尚未就绪: %v", lastErr)
 	}
-	return fmt.Errorf("系统服务 CairnRoamingSvc 启动超时，请重试或检查 Windows 服务列表")
+	return fmt.Errorf("护航服务启动超时，请稍后重试")
 }
 
 // UninstallRoamingServiceElevated stops and removes CairnRoamingSvc with a one-shot UAC prompt if needed.
@@ -469,5 +526,5 @@ func UninstallRoamingServiceElevated() error {
 	if IsProcessElevated() {
 		return UninstallRoamingServiceDirect()
 	}
-	return runSelfElevatedFlag("--uninstall-roaming-service")
+	return runSelfElevatedFlag(RoamingServiceUninstallFlag)
 }

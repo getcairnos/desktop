@@ -796,6 +796,9 @@ func TestRoamingTunnelWaitsForServiceReadyInsteadOfDegrading(t *testing.T) {
 	tm.findBinaryFn = func() string { return `C:\fake\easytier-core.exe` }
 	tm.hasWintunFn = func(string) bool { return true }
 	tm.svcInstalledFn = func() bool { return true }
+	tm.svcSCMStatusFn = func() RoamingServiceSCMStatus {
+		return RoamingServiceSCMStatus{Installed: true, State: "running", BinaryMatches: true}
+	}
 	tm.pickForwardPortFn = func() (int, error) { return 19501, nil }
 	tm.probePortFn = func(ctx context.Context, port int) (bool, int64) { return true, 10 }
 	tm.svcStatusFn = func(ctx context.Context) (RoamingSvcStatusResp, error) {

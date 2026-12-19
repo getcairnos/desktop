@@ -57,6 +57,7 @@ type PreflightGuardStatus struct {
 	Supported    bool                   `json:"supported"`
 	WatchedApps  []string               `json:"watched_apps"`
 	RunningApps  []string               `json:"running_apps"`
+	MatchedApps  []MatchedAIProcess     `json:"matched_apps,omitempty"`
 	ActiveAlert  *PreflightCheckResult  `json:"active_alert,omitempty"`
 	RecentChecks []PreflightCheckResult `json:"recent_checks"`
 }
@@ -294,7 +295,8 @@ type PreflightGuardManager struct {
 	mu             sync.Mutex
 	scanInterval   time.Duration
 	tracker        *PreflightEdgeTracker
-	snapshotFn       func() ([]RunningProcessInfo, error)
+	catalog        *ProcessCatalogManager
+	snapshotFn     func() ([]RunningProcessInfo, error)
 	localTZFn        func() string
 	envFallbackFn    func(ctx context.Context) EnvSyncStatus
 	roamingExposedFn func() (bool, *RoamingHomeProfile)
@@ -307,6 +309,7 @@ type PreflightGuardManager struct {
 	done           chan struct{}
 	supported      bool
 	runningApps    []string
+	matchedApps    []MatchedAIProcess
 	activeAlert    *PreflightCheckResult
 	recentChecks   []PreflightCheckResult
 }
@@ -318,9 +321,15 @@ func NewPreflightGuardManager(
 	envFallbackFn func(ctx context.Context) EnvSyncStatus,
 	onBalloon func(title, body string),
 ) *PreflightGuardManager {
+	cat := NewProcessCatalogManager("")
+	watched := cat.Catalog().WatchedExeNames()
+	if len(watched) == 0 {
+		watched = DefaultWatchedAIApps
+	}
 	return &PreflightGuardManager{
 		scanInterval: DefaultPreflightScanInterval,
-		tracker:      NewPreflightEdgeTracker(DefaultWatchedAIApps, DefaultPreflightAppCooldown),
+		tracker:      NewPreflightEdgeTracker(watched, DefaultPreflightAppCooldown),
+		catalog:      cat,
 		snapshotFn:   snapshotRunningProcesses,
 		localTZFn: func() string {
 			return readLocalEnvSnapshot().Timezone
@@ -380,8 +389,15 @@ func (m *PreflightGuardManager) Status() PreflightGuardStatus {
 
 	watched := make([]string, len(DefaultWatchedAIApps))
 	copy(watched, DefaultWatchedAIApps)
+	if m.catalog != nil {
+		if catWatched := m.catalog.Catalog().WatchedExeNames(); len(catWatched) > 0 {
+			watched = catWatched
+		}
+	}
 	running := make([]string, len(m.runningApps))
 	copy(running, m.runningApps)
+	matched := make([]MatchedAIProcess, len(m.matchedApps))
+	copy(matched, m.matchedApps)
 	checks := make([]PreflightCheckResult, len(m.recentChecks))
 	copy(checks, m.recentChecks)
 
@@ -396,9 +412,21 @@ func (m *PreflightGuardManager) Status() PreflightGuardStatus {
 		Supported:    m.supported,
 		WatchedApps:  watched,
 		RunningApps:  running,
+		MatchedApps:  matched,
 		ActiveAlert:  alertCopy,
 		RecentChecks: checks,
 	}
+}
+
+func (m *PreflightGuardManager) SetCatalogManager(cat *ProcessCatalogManager) {
+	m.mu.Lock()
+	m.catalog = cat
+	if cat != nil {
+		if watched := cat.Catalog().WatchedExeNames(); len(watched) > 0 {
+			m.tracker = NewPreflightEdgeTracker(watched, DefaultPreflightAppCooldown)
+		}
+	}
+	m.mu.Unlock()
 }
 
 func (m *PreflightGuardManager) DismissActiveAlert() {
@@ -435,10 +463,27 @@ func (m *PreflightGuardManager) scanProcessesOnce(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	launched, running := m.tracker.Update(procs, time.Now())
+	m.mu.Lock()
+	tracker := m.tracker
+	cat := m.catalog
+	m.mu.Unlock()
+
+	var launched, running []string
+	if tracker != nil {
+		launched, running = tracker.Update(procs, time.Now())
+	}
+
+	var matched []MatchedAIProcess
+	if cat != nil {
+		matched = cat.MatchProcesses(procs)
+		if labels := CanonicalRiskAppLabels(matched); len(labels) > 0 {
+			running = labels
+		}
+	}
 
 	m.mu.Lock()
 	m.runningApps = running
+	m.matchedApps = matched
 	m.mu.Unlock()
 
 	enabled := true

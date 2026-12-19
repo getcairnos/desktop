@@ -37,10 +37,15 @@ const (
 	wmNull          = 0x0000
 	wmDestroy       = 0x0002
 	wmCommand       = 0x0111
-	wmLButtonDblClk = 0x0203
-	wmRButtonUp     = 0x0205
-	wmContextMenu   = 0x007B
-	wmApp           = 0x8000
+	wmLButtonDblClk  = 0x0203
+	wmRButtonUp      = 0x0205
+	wmPowerBroadcast = 0x0218
+	wmContextMenu    = 0x007B
+	wmApp            = 0x8000
+
+	pbtAPMSuspend         = 0x0004
+	pbtAPMResumeSuspend   = 0x0007
+	pbtAPMResumeAutomatic = 0x0012
 
 	wmTrayCallback = wmApp + 1
 	wmCairnWake    = wmApp + 2
@@ -148,6 +153,7 @@ type TrayCallbacks struct {
 	OnToggleMute   func()
 	OnToggleAuto   func()
 	OnOpenRouter   func()
+	OnPowerResume  func()
 	OnExit         func()
 }
 
@@ -482,6 +488,14 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case wmCairnUpdate:
 			t.applyVisualUpdate()
 			return 0
+		case wmPowerBroadcast:
+			switch uint32(wParam) {
+			case pbtAPMSuspend, pbtAPMResumeSuspend, pbtAPMResumeAutomatic:
+				if t.cb.OnPowerResume != nil {
+					go t.cb.OnPowerResume()
+				}
+			}
+			return 1
 		case wmCairnQuit:
 			_, _, _ = procDestroyWindow.Call(hwnd)
 			return 0

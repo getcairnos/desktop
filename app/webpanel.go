@@ -8,16 +8,18 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 const DefaultWebPanelPort = 18618
 
 type WebPanelServer struct {
-	app      *AppController
-	listener net.Listener
-	server   *http.Server
-	url      string
+	app              *AppController
+	listener         net.Listener
+	server           *http.Server
+	url              string
+	lastActivityUnix atomic.Int64
 }
 
 func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
@@ -76,27 +78,19 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/purity/run", wp.handlePurityRun)
 	mux.HandleFunc("/api/quartet/l7-signal", wp.handleQuartetL7Signal)
 	mux.HandleFunc("/api/roaming/status", wp.handleRoamingStatus)
+	mux.HandleFunc("/api/roaming/guard/status", wp.handleRoamingGuardStatus)
+	mux.HandleFunc("/api/roaming/guard/config", wp.handleRoamingGuardConfig)
 	mux.HandleFunc("/api/roaming/invite/apply", wp.handleRoamingInviteApply)
 	mux.HandleFunc("/api/roaming/tunnel/status", wp.handleRoamingTunnelStatus)
 	mux.HandleFunc("/api/roaming/tunnel/config", wp.handleRoamingTunnelConfig)
 	mux.HandleFunc("/api/roaming/tunnel/download-engine", wp.handleRoamingTunnelDownloadEngine)
-	mux.HandleFunc("/api/roaming/service/install", wp.handleRoamingServiceInstall)
-	mux.HandleFunc("/api/roaming/service/uninstall", wp.handleRoamingServiceUninstall)
 	mux.HandleFunc("/api/roaming-service/status", wp.handleRoamingTunnelStatus)
 	mux.HandleFunc("/api/roaming-service/install", wp.handleRoamingServiceInstall)
 	mux.HandleFunc("/api/roaming-service/toggle", wp.handleRoamingServiceToggle)
 	mux.HandleFunc("/api/roaming-service/retry", wp.handleRoamingServiceRetry)
 	mux.HandleFunc("/api/roaming-service/uninstall", wp.handleRoamingServiceUninstall)
 	mux.HandleFunc("/api/roaming-service/diagnose-rdp", wp.handleRoamingServiceDiagnoseRDP)
-	mux.HandleFunc("/api/remote-assist/status", wp.handleRemoteAssistStatus)
-	mux.HandleFunc("/api/remote-assist/connect", wp.handleRemoteAssistConnect)
-	mux.HandleFunc("/api/remote-assist/disconnect", wp.handleRemoteAssistDisconnect)
 	mux.HandleFunc("/api/universal-code/apply", wp.handleUniversalCodeApply)
-	mux.HandleFunc("/api/exit-share/status", wp.handleExitShareStatus)
-	mux.HandleFunc("/api/exit-share/start", wp.handleExitShareStart)
-	mux.HandleFunc("/api/exit-share/stop", wp.handleExitShareStop)
-	mux.HandleFunc("/api/exit-share/connect", wp.handleExitShareConnect)
-	mux.HandleFunc("/api/exit-share/disconnect", wp.handleExitShareDisconnect)
 	mux.HandleFunc("/api/env/status", wp.handleEnvStatus)
 	mux.HandleFunc("/api/env/region", wp.handleEnvRegion)
 	mux.HandleFunc("/api/env/sync", wp.handleEnvSync)
@@ -122,9 +116,37 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/remote-lan/traffic-mode", wp.handleRemoteLanTrafficMode)
 	mux.HandleFunc("/api/remote-lan/auto-connect", wp.handleRemoteLanAutoConnect)
 	mux.HandleFunc("/api/remote-lan/quick-service/launch", wp.handleRemoteLanQuickServiceLaunch)
+	mux.HandleFunc("/api/repair/status", wp.handleRepairStatus)
+	mux.HandleFunc("/api/repair/proxy", wp.handleRepairProxy)
+	mux.HandleFunc("/api/repair/env-proxy", wp.handleRepairEnvProxy)
+	mux.HandleFunc("/api/repair/restore", wp.handleRepairRestore)
+	mux.HandleFunc("/api/repair/open-net-panel", wp.handleRepairOpenNetPanel)
+	mux.HandleFunc("/api/anti-risk/alerts", wp.handleAntiRiskAlerts)
+	mux.HandleFunc("/api/anti-risk/snooze", wp.handleAntiRiskSnooze)
+	mux.HandleFunc("/api/anti-risk/dismiss", wp.handleAntiRiskDismiss)
+	mux.HandleFunc("/api/ai/chat", wp.handleAIChat)
+	mux.HandleFunc("/api/ai/capture-screen", wp.handleAICaptureScreen)
+	mux.HandleFunc("/api/ai/plan/confirm", wp.handleAIPlanConfirm)
+	mux.HandleFunc("/api/ai/rollback", wp.handleAIRollback)
+	mux.HandleFunc("/api/diag/full-report", wp.handleDiagFullReport)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Global write-request guard: enforce loopback RemoteAddr, loopback Host (anti-DNS-rebinding),
+		// and exact same-origin check when Origin header is present.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if !wp.requireLocalControlOrigin(w, r) {
+				return
+			}
+		}
+		// Track local Web panel foreground/recent activity for X-Cairn-Foreground dedup header.
+		if r.URL.Path != "/favicon.svg" && r.URL.Path != "/favicon.ico" {
+			wp.lastActivityUnix.Store(time.Now().Unix())
+		}
+		mux.ServeHTTP(w, r)
+	})
 
 	wp.server = &http.Server{
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -137,6 +159,21 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 
 func (wp *WebPanelServer) URL() string {
 	return wp.url
+}
+
+// IsRecentlyActive reports whether the local Web panel received user/UI traffic within window.
+func (wp *WebPanelServer) IsRecentlyActive(window time.Duration) bool {
+	if wp == nil {
+		return false
+	}
+	ts := wp.lastActivityUnix.Load()
+	if ts <= 0 {
+		return false
+	}
+	if window <= 0 {
+		window = 45 * time.Second
+	}
+	return time.Since(time.Unix(ts, 0)) <= window
 }
 
 func (wp *WebPanelServer) Close() {
@@ -794,6 +831,123 @@ func (wp *WebPanelServer) handleQuartetL7Signal(w http.ResponseWriter, r *http.R
 		"ok":     true,
 		"record": rec,
 		"status": wp.app.GetSlotPurityStatus(),
+	})
+}
+
+func (wp *WebPanelServer) handleRepairStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, wp.app.GetRepairStatus())
+}
+
+func (wp *WebPanelServer) handleRepairProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	res, err := wp.app.RepairSystemProxy()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error(), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (wp *WebPanelServer) handleRepairEnvProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	res, err := wp.app.RepairEnvProxy()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error(), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (wp *WebPanelServer) handleRepairRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	res, err := wp.app.RestoreRepairBackup()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (wp *WebPanelServer) handleRepairOpenNetPanel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if err := wp.app.OpenNetworkConnectionsPanel(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "已打开 Windows 网络连接面板（ncpa.cpl）"})
+}
+
+func (wp *WebPanelServer) handleAntiRiskAlerts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, wp.app.GetAntiRiskAlerts())
+}
+
+func (wp *WebPanelServer) handleAntiRiskSnooze(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ID      string `json:"id"`
+		Minutes int    `json:"minutes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	if strings.TrimSpace(req.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "id is required"})
+		return
+	}
+	until := wp.app.SnoozeAntiRiskAlert(req.ID, req.Minutes)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"id":            strings.TrimSpace(req.ID),
+		"snoozed_until": until.Format(time.RFC3339),
+		"alerts":        wp.app.GetAntiRiskAlerts(),
+	})
+}
+
+func (wp *WebPanelServer) handleAntiRiskDismiss(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	if strings.TrimSpace(req.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "id is required"})
+		return
+	}
+	wp.app.DismissAntiRiskAlert(req.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"id":     strings.TrimSpace(req.ID),
+		"alerts": wp.app.GetAntiRiskAlerts(),
 	})
 }
 

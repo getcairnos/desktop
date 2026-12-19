@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,9 +58,11 @@ type RemoteLanRouterProfile struct {
 	Endpoints       []string                `json:"endpoints,omitempty"`
 	RelayEndpoint   string                  `json:"relay_endpoint,omitempty"`
 	AllowedLanCIDRs []string                `json:"allowed_lan_cidrs,omitempty"`
-	DNSServers      []string                `json:"dns_servers,omitempty"`
-	AllowExitNode   bool                    `json:"allow_exit_node"`
-	QuickServices   []RemoteLanQuickService `json:"quick_services,omitempty"`
+	DNSServers         []string                `json:"dns_servers,omitempty"`
+	AllowExitNode      bool                    `json:"allow_exit_node"`
+	RoamingForwardAddr string                  `json:"roaming_forward_addr,omitempty"`
+	RoamingForwardPort int                     `json:"roaming_forward_port,omitempty"`
+	QuickServices      []RemoteLanQuickService `json:"quick_services,omitempty"`
 	ConfigVersion   int                     `json:"config_version"`
 	Status          string                  `json:"status"`
 	StatusMessage   string                  `json:"status_message,omitempty"`
@@ -79,9 +82,11 @@ type RemoteLanRouterView struct {
 	WebUIURL        string                  `json:"webui_url"`
 	DeviceID        string                  `json:"device_id"`
 	AssignedIP      string                  `json:"assigned_ip,omitempty"`
-	AllowedLanCIDRs []string                `json:"allowed_lan_cidrs,omitempty"`
-	AllowExitNode   bool                    `json:"allow_exit_node"`
-	QuickServices   []RemoteLanQuickService `json:"quick_services,omitempty"`
+	AllowedLanCIDRs    []string                `json:"allowed_lan_cidrs,omitempty"`
+	AllowExitNode      bool                    `json:"allow_exit_node"`
+	RoamingForwardAddr string                  `json:"roaming_forward_addr,omitempty"`
+	RoamingForwardPort int                     `json:"roaming_forward_port,omitempty"`
+	QuickServices      []RemoteLanQuickService `json:"quick_services,omitempty"`
 	ConfigVersion   int                     `json:"config_version"`
 	Status          string                  `json:"status"`
 	StatusMessage   string                  `json:"status_message,omitempty"`
@@ -161,15 +166,19 @@ type remoteLanBootstrapRespDTO struct {
 	OK     *bool                  `json:"ok,omitempty"`
 	Router remoteLanRouterInfoDTO `json:"router"`
 	Tunnel struct {
-		AssignedIP      string   `json:"assigned_ip"`
-		RouterPublicKey string   `json:"router_public_key"`
-		Endpoints       []string `json:"endpoints"`
-		RelayEndpoint   string   `json:"relay_endpoint"`
-		AllowedLanCIDRs []string `json:"allowed_lan_cidrs"`
-		AllowExitNode   bool     `json:"allow_exit_node"`
-		DNSServers      []string `json:"dns_servers"`
+		AssignedIP         string   `json:"assigned_ip"`
+		RouterPublicKey    string   `json:"router_public_key"`
+		Endpoints          []string `json:"endpoints"`
+		RelayEndpoint      string   `json:"relay_endpoint"`
+		AllowedLanCIDRs    []string `json:"allowed_lan_cidrs"`
+		AllowExitNode      bool     `json:"allow_exit_node"`
+		DNSServers         []string `json:"dns_servers"`
+		RoamingForwardAddr string   `json:"roaming_forward_addr,omitempty"`
+		RoamingForwardPort int      `json:"roaming_forward_port,omitempty"`
 	} `json:"tunnel"`
-	QuickServices []RemoteLanQuickService `json:"quick_services"`
+	RoamingForwardAddr string                  `json:"roaming_forward_addr,omitempty"`
+	RoamingForwardPort int                     `json:"roaming_forward_port,omitempty"`
+	QuickServices      []RemoteLanQuickService `json:"quick_services"`
 	ConfigVersion int                     `json:"config_version"`
 	Code          string                  `json:"code,omitempty"`
 	Error         string                  `json:"error,omitempty"`
@@ -460,9 +469,11 @@ func toRemoteLanRouterView(r RemoteLanRouterProfile, active bool) RemoteLanRoute
 		WebUIURL:        r.WebUIURL,
 		DeviceID:        r.DeviceID,
 		AssignedIP:      r.AssignedIP,
-		AllowedLanCIDRs: cidrs,
-		AllowExitNode:   r.AllowExitNode,
-		QuickServices:   svcs,
+		AllowedLanCIDRs:    cidrs,
+		AllowExitNode:      r.AllowExitNode,
+		RoamingForwardAddr: r.RoamingForwardAddr,
+		RoamingForwardPort: r.RoamingForwardPort,
+		QuickServices:      svcs,
 		ConfigVersion:   r.ConfigVersion,
 		Status:          r.Status,
 		StatusMessage:   r.StatusMessage,
@@ -763,6 +774,27 @@ func (m *RemoteLanManager) Bootstrap(ctx context.Context, routerID string) error
 	r.AllowedLanCIDRs = append([]string(nil), parsed.Tunnel.AllowedLanCIDRs...)
 	r.DNSServers = append([]string(nil), parsed.Tunnel.DNSServers...)
 	r.AllowExitNode = parsed.Tunnel.AllowExitNode
+	rawFwdAddr := strings.TrimSpace(parsed.Tunnel.RoamingForwardAddr)
+	if rawFwdAddr == "" {
+		rawFwdAddr = strings.TrimSpace(parsed.RoamingForwardAddr)
+	}
+	fwdAddr, embeddedPort := sanitizeRoamingForwardAddr(rawFwdAddr)
+	fwdPort := parsed.Tunnel.RoamingForwardPort
+	if fwdPort <= 0 {
+		fwdPort = parsed.RoamingForwardPort
+	}
+	if fwdPort < 1 || fwdPort > 65535 {
+		fwdPort = embeddedPort
+	}
+	if fwdPort < 1 || fwdPort > 65535 {
+		fwdPort = 0
+	}
+	// If router sent a non-empty address that failed strict private/CGNAT IP validation, reject both addr & port.
+	if rawFwdAddr != "" && fwdAddr == "" {
+		fwdPort = 0
+	}
+	r.RoamingForwardAddr = fwdAddr
+	r.RoamingForwardPort = fwdPort
 	r.QuickServices = append([]RemoteLanQuickService(nil), parsed.QuickServices...)
 	r.ConfigVersion = parsed.ConfigVersion
 	r.LatencyMs = rttMs
@@ -780,6 +812,88 @@ func (m *RemoteLanManager) Bootstrap(ctx context.Context, routerID string) error
 	}
 	_ = m.persistLocked()
 	return nil
+}
+
+// sanitizeRoamingForwardAddr validates and normalizes router-advertised roaming_forward_addr.
+// Supports both bare IP ("100.64.0.1") and host:port ("100.64.0.1:10868") formats.
+// Strictly allows only valid private/CGNAT/loopback IPs (rejecting public IPs, domains,
+// unspecified 0.0.0.0/::, multicast, whitespace, and control characters).
+func sanitizeRoamingForwardAddr(raw string) (ipStr string, port int) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", 0
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return "", 0
+		}
+	}
+	host := s
+	if h, pStr, err := net.SplitHostPort(s); err == nil {
+		p, pErr := strconv.Atoi(pStr)
+		if pErr != nil || p < 1 || p > 65535 {
+			return "", 0
+		}
+		host = h
+		port = p
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || !isLocalOrPrivateIP(ip) {
+		return "", 0
+	}
+	return ip.String(), port
+}
+
+// ActiveRoamingForwardEndpoint returns the router-advertised roaming_forward_addr / roaming_forward_port
+// from /api/remote-lan/client/bootstrap when available (prefers active router, then last synced router).
+// Returns ("", 0) when not provided or invalid so callers gracefully fall back to default tunnel target resolution.
+func (m *RemoteLanManager) ActiveRoamingForwardEndpoint() (string, int) {
+	if m == nil {
+		return "", 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	checkIdx := func(idx int) (string, int, bool) {
+		if idx < 0 || idx >= len(m.state.Routers) {
+			return "", 0, false
+		}
+		r := m.state.Routers[idx]
+		rawAddr := strings.TrimSpace(r.RoamingForwardAddr)
+		addr, embeddedPort := sanitizeRoamingForwardAddr(rawAddr)
+		if rawAddr != "" && addr == "" {
+			return "", 0, false
+		}
+		port := r.RoamingForwardPort
+		if port < 1 || port > 65535 {
+			port = embeddedPort
+		}
+		if port < 1 || port > 65535 {
+			port = 0
+		}
+		if addr == "" && port == 0 {
+			return "", 0, false
+		}
+		return addr, port, true
+	}
+
+	if m.state.ActiveRouterID != "" {
+		if addr, port, ok := checkIdx(m.findRouterIndexLocked(m.state.ActiveRouterID)); ok {
+			return addr, port
+		}
+	}
+	if m.state.LastRouterID != "" {
+		if addr, port, ok := checkIdx(m.findRouterIndexLocked(m.state.LastRouterID)); ok {
+			return addr, port
+		}
+	}
+	for i := range m.state.Routers {
+		if addr, port, ok := checkIdx(i); ok {
+			return addr, port
+		}
+	}
+	return "", 0
 }
 
 // SendHeartbeat posts client heartbeat and reacts to config_version / allow_exit_node changes or revocations.

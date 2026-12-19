@@ -45,6 +45,8 @@ func TestPairingModeAWebApproval(t *testing.T) {
 				"mcp_token": "tok_modeA_secret999",
 				"mcp_url":   "http://192.168.101.1/mcp",
 				"bus_url":   "http://192.168.101.1/api/ai-butler/bus",
+				"role":      "admin",
+				"can_write": true,
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -64,6 +66,9 @@ func TestPairingModeAWebApproval(t *testing.T) {
 	}
 	if creds.McpURL != "http://192.168.101.1/mcp" || creds.BusURL != "http://192.168.101.1/api/ai-butler/bus" {
 		t.Fatalf("unexpected urls: mcp=%s bus=%s", creds.McpURL, creds.BusURL)
+	}
+	if creds.Role != "admin" || !creds.EffectiveCanWrite() {
+		t.Fatalf("expected role=admin can_write=true, got role=%q can_write=%v", creds.Role, creds.EffectiveCanWrite())
 	}
 }
 
@@ -85,6 +90,8 @@ func TestPairingModeBClaimCode(t *testing.T) {
 				"mcp_token": "tok_code_abc123",
 				"mcp_url":   "http://192.168.101.1/mcp",
 				"bus_url":   "http://192.168.101.1/api/ai-butler/bus",
+				"role":      "member",
+				"can_write": false,
 			},
 		})
 	}))
@@ -99,6 +106,26 @@ func TestPairingModeBClaimCode(t *testing.T) {
 	}
 	if creds.McpToken != "tok_code_abc123" {
 		t.Fatalf("unexpected token: %s", creds.McpToken)
+	}
+	if creds.Role != "member" || creds.EffectiveCanWrite() {
+		t.Fatalf("expected role=member can_write=false, got role=%q can_write=%v", creds.Role, creds.EffectiveCanWrite())
+	}
+
+	// Verify persistence round-trip of role & can_write and legacy compatibility when omitted.
+	cachePath := filepath.Join(t.TempDir(), "pairing.json")
+	if err := SavePairingCacheAt(cachePath, creds); err != nil {
+		t.Fatalf("SavePairingCacheAt failed: %v", err)
+	}
+	loaded, err := ReadPairingCacheAt(cachePath)
+	if err != nil {
+		t.Fatalf("ReadPairingCacheAt failed: %v", err)
+	}
+	if loaded.Role != "member" || loaded.CanWrite == nil || *loaded.CanWrite {
+		t.Fatalf("round-trip mismatch: %+v", loaded)
+	}
+	legacy := ExtractPairingCredentials(map[string]any{"mcp_token": "tok_legacy"}, "192.168.101.1", 80, DefaultMcpPath)
+	if !legacy.EffectiveCanWrite() || legacy.Role != "" {
+		t.Fatalf("legacy compatibility broken: %+v", legacy)
 	}
 }
 

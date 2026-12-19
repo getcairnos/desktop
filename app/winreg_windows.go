@@ -27,6 +27,7 @@ const (
 
 	regSZ       uint32 = 1
 	regExpandSZ uint32 = 2
+	regBinary   uint32 = 3
 	regDword    uint32 = 4
 	regMultiSZ  uint32 = 7
 
@@ -110,6 +111,62 @@ func regReadString(root uintptr, subkey, valueName string) (string, bool, error)
 		return "", false, fmt.Errorf("unexpected registry value type %d", valType)
 	}
 	return syscall.UTF16ToString(buf), true, nil
+}
+
+func regReadBinary(root uintptr, subkey, valueName string) ([]byte, bool, error) {
+	h, err := regOpenKey(root, subkey, keyRead)
+	if err != nil {
+		if err == errFileNotFound {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer regCloseKey(h)
+
+	namePtr, err := syscall.UTF16PtrFromString(valueName)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var valType uint32
+	var bufSize uint32
+	r0, _, _ := procRegQueryValueExW.Call(
+		h,
+		uintptr(unsafe.Pointer(namePtr)),
+		0,
+		uintptr(unsafe.Pointer(&valType)),
+		0,
+		uintptr(unsafe.Pointer(&bufSize)),
+	)
+	if r0 != 0 {
+		if syscall.Errno(r0) == errFileNotFound {
+			return nil, false, nil
+		}
+		return nil, false, syscall.Errno(r0)
+	}
+	if bufSize == 0 {
+		return []byte{}, true, nil
+	}
+	if bufSize > 1024*1024 {
+		return nil, false, fmt.Errorf("registry binary value too large: %d", bufSize)
+	}
+
+	buf := make([]byte, bufSize)
+	r0, _, _ = procRegQueryValueExW.Call(
+		h,
+		uintptr(unsafe.Pointer(namePtr)),
+		0,
+		uintptr(unsafe.Pointer(&valType)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&bufSize)),
+	)
+	if r0 != 0 {
+		return nil, false, syscall.Errno(r0)
+	}
+	if valType != regBinary {
+		return nil, false, fmt.Errorf("unexpected registry value type %d", valType)
+	}
+	return buf[:bufSize], true, nil
 }
 
 func regReadDword(root uintptr, subkey, valueName string) (uint32, bool, error) {

@@ -201,21 +201,7 @@
       <li>在面板粘贴那 1 行远程接入码，点击 <strong>「一键远程接入」</strong>，自动建立零驱动隧道并完成首次配对。</li>
     </ol>
 
-    <h3>场景 4：远程协助他人（帮配路由器）</h3>
-    <ol>
-      <li>让对方在自己的成蹊路由器后台开启临时远程协助，并将生成的 <code>cairn-assist://...</code> 远程协助码发给你；</li>
-      <li>在你的 <code>CairnHelper.exe</code> 控制面板顶部的 <strong>「🎯 万能接入码」</strong> 输入框（或 <strong>「🛠️ 远程协助他人」</strong> 卡片）粘贴协助码，点击 <strong>「识别并一键执行」</strong>；</li>
-      <li>通道就绪后将自动免密打开对方路由器管理后台；全程采用 <code>--no-tun</code> 单端口物理隔离，<strong>不会影响你自己的路由器连接，也无法访问对方内网其他设备</strong>，帮配完成后点 <strong>「结束协助并断开」</strong>（或到期自动断开）即刻销毁临时通道。</li>
-    </ol>
-
-    <h3>场景 5：共享本机宽带出口 &amp; 借用异地宽带（v1.2.3 新增）</h3>
-    <ol>
-      <li><strong>共享方（如西安办公电脑 / 海外亲友电脑）</strong>：在面板找到 <strong>「🌐 共享本机宽带出口 &amp; 借用异地宽带」</strong>，填写节点备注并选择限速模式（推荐 <strong>智能自适应</strong>：宿主优先礼让 + 防运营商 PCDN 保护，每日上行安全配额默认 20 GB、连续高载 15 分钟自动退避 50%、并发上限 256；或 <strong>手动模式</strong> 独立设置「限制对方下载」与「限制对方上传」），点击 <strong>「开启宽带共享并生成共享码」</strong>，即可得到 <code>cairn-exit://v1...</code> 共享码与离线二维码；</li>
-      <li><strong>安全硬隔离</strong>：共享出口 100% 阻断所有私网、内网、环回与链路本地 IP（<code>10/8</code>、<code>172.16/12</code>、<code>192.168/16</code>、<code>127/8</code>、<code>169.254/16</code>、<code>100.64/10</code>、<code>fc00::/7</code>、<code>fe80::/10</code>、<code>::1</code>），可随时一键吊销并立即断开全部活跃连接；</li>
-      <li><strong>借用方（万能识别框一框通办）</strong>：将 <code>cairn-roam://</code>、<code>cairn-assist://</code> 或 <code>cairn-exit://</code> 任意一种接入码粘贴到面板顶部 <strong>「🎯 万能接入码」</strong> 输入框并点击 <strong>「识别并一键执行」</strong>；识别到 <code>cairn-exit://</code> 后会自动拉起隔离的 <code>--no-tun</code> 零驱动临时通道，在本机开放 <code>socks5://用户名:口令@127.0.0.1:端口</code> 供浏览器或应用直接使用对方宽带 IP。</li>
-    </ol>
-
-    <h3>场景 6：原 IP 透明直连（远程桌面 &amp; 共享文件夹直连，v1.2.7 升级）</h3>
+    <h3>场景 4：原 IP 透明直连（远程桌面 &amp; 共享文件夹直连）</h3>
     <ol>
       <li>在控制面板前排找到 <strong>「🖥️ 原 IP 透明直连（远程桌面 &amp; 共享文件夹直连）」</strong> 独立卡片，点击 <strong>「一键安装并开启原 IP 透明直连（需 1 次管理员确认）」</strong>，通过 Windows UAC 注册并启动轻量后台服务 <code>CairnRoamingSvc</code>；</li>
       <li>装好一次后，离家连手机热点或家里 Wi-Fi 时，系统会自动拉起 TUN 虚拟网卡接管公司内网路由（如 <code>192.168.101.0/24</code>），桌面直接双击原来的 Windows 远程桌面图标（<code>192.168.101.xxx</code>）或局域网共享文件夹即可秒连；同时 <code>127.0.0.1:18080</code> 统一代理入口依然畅通（离家也可通过统一入口一键自更新）；</li>

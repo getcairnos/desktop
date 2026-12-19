@@ -95,10 +95,12 @@ type RoamingStatus struct {
 	LatencyMs        int64               `json:"latency_ms,omitempty"`
 	LinkMode         string              `json:"link_mode,omitempty"` // "p2p" | "relay" | "direct_lan" | ""
 	LinkLatencyMs    int64               `json:"link_latency_ms,omitempty"`
-	LocalGateways    []string            `json:"local_gateways"`
-	LocalPhysicalIPs []string            `json:"local_physical_ips,omitempty"`
-	TunnelAdapters   []string            `json:"tunnel_adapters"`
-	Summary          string              `json:"summary"`
+	LocalGateways     []string            `json:"local_gateways"`
+	LocalPhysicalIPs  []string            `json:"local_physical_ips,omitempty"`
+	TunnelAdapters    []string            `json:"tunnel_adapters"`
+	LANVerified       bool                `json:"lan_verified"`
+	LANMismatchReason string              `json:"lan_mismatch_reason,omitempty"`
+	Summary           string              `json:"summary"`
 	HomeProfile      *RoamingHomeProfile `json:"home_profile,omitempty"`
 	JumpURL          string              `json:"jump_url"`
 }
@@ -594,6 +596,8 @@ type RoamingGuardManager struct {
 	onStateEvaluated     func(st RoamingStatus, profWithSecret *RoamingHomeProfile)
 	preProbeStopTunnelFn func() bool
 	onHomeLANEntered     func(st RoamingStatus)
+	onNetChange          func()
+	arpLookupFn          func(ip string) string
 	localTunnelCheckFn   func() (connected bool, endpoint string, latencyMs int64)
 	networkSnapFn      func() (gateways []string, tunnelAdapters []string)
 	localIPsFn         func() []string
@@ -713,6 +717,12 @@ func (m *RoamingGuardManager) Start() {
 
 	debouncer := NewDebouncedTrigger(debounce, func() {
 		m.ProbeNow()
+		m.mu.Lock()
+		cb := m.onNetChange
+		m.mu.Unlock()
+		if cb != nil {
+			cb()
+		}
 	})
 
 	nativeEventDriven := false
@@ -848,6 +858,22 @@ func (m *RoamingGuardManager) IsRoamingExposed() (bool, *RoamingHomeProfile) {
 	return true, cloneRoamingHomeProfile(m.homeProfile, true)
 }
 
+// OnPowerResume enforces ADR-014 0ms pessimistic lock on system sleep/wake:
+// immediately drops any stale LAN_GUARD or ROAMING_CONNECTED cached state to
+// RoamingStateRoamingExposed (Fail-Closed) when paired, then triggers an immediate live probe.
+func (m *RoamingGuardManager) OnPowerResume() {
+	m.mu.Lock()
+	if m.lastStatus.State != RoamingStateUnpaired || m.homeProfile != nil {
+		m.lastStatus.CheckedAt = time.Now().Format("15:04:05")
+		m.lastStatus.State = RoamingStateRoamingExposed
+		m.lastStatus.StateLabel = "系统唤醒防抢跑 · 正在核验成蹊网络"
+		m.lastStatus.RouterReachable = false
+		m.lastStatus.Summary = "系统刚从休眠唤醒，已立即进入 Fail-Closed 熔断保护并重新核验成蹊路由器身份，防止 AI 客户端直连泄露。"
+	}
+	m.mu.Unlock()
+	m.ProbeNow()
+}
+
 func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 	routerIP, routerPort := DefaultRouterIP, DefaultRouterPort
 	var creds *PairingCache
@@ -876,6 +902,7 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 	onStateEvaluated := m.onStateEvaluated
 	preProbeStopTunnelFn := m.preProbeStopTunnelFn
 	onHomeLANEntered := m.onHomeLANEntered
+	arpLookupFn := m.arpLookupFn
 	m.mu.Unlock()
 
 	if lanProbeTimeout <= 0 {
@@ -908,6 +935,15 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 	activeEndpoint := ""
 	var latencyMs int64
 	supported := true
+	observedGatewayID := ""
+	observedARPMAC := ""
+	if homeIP != "" {
+		if arpLookupFn != nil {
+			observedARPMAC = NormalizeMAC(arpLookupFn(homeIP))
+		} else if rcOverride == nil {
+			observedARPMAC = NormalizeMAC(LookupARPMACForIP(homeIP))
+		}
+	}
 
 	token := ""
 	if creds != nil {
@@ -962,17 +998,30 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 		}
 
 		if probe.Reachable {
+			observedGatewayID = strings.TrimSpace(probe.GatewayID)
 			lanReach = true
 			activeEndpoint = homeIP
 			latencyMs = probe.LatencyMs
 			if prevProf == nil {
 				updatedProf, sup := m.syncProfileFromClient(ctx, lanRC, token, homeIP, homePort, prevProf)
 				supported = sup
+				if updatedProf.GatewayMAC == "" && observedARPMAC != "" {
+					updatedProf.GatewayMAC = observedARPMAC
+				}
+				if updatedProf.GatewayID == "" && observedGatewayID != "" {
+					updatedProf.GatewayID = observedGatewayID
+				}
 				prevProf = &updatedProf
 				if cachePath != "" {
 					_ = SaveRoamingProfileAt(cachePath, updatedProf)
 				}
 			} else {
+				if prevProf.GatewayMAC == "" && observedARPMAC != "" {
+					prevProf.GatewayMAC = observedARPMAC
+					if cachePath != "" {
+						_ = SaveRoamingProfileAt(cachePath, *prevProf)
+					}
+				}
 				needAsyncProfileSync = true
 				asyncProfileRC = lanRC
 			}
@@ -1001,17 +1050,27 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 		}
 	}
 
-	state := ClassifyRoamingLocation(hasPaired, homeIP, gateways, lanReach, meshReach)
+	lanFP := VerifyThreeFactorLANFingerprint(prevProf, homeIP, gateways, observedARPMAC, observedGatewayID, lanReach)
+	effectiveLANReach := lanReach
+	if !lanFP.Verified && lanFP.MismatchReason != "" {
+		// Prevent same-subnet hotel/cafe Wi-Fi collision (e.g. 192.168.101.1) from being misclassified as home LAN.
+		effectiveLANReach = false
+		needAsyncProfileSync = false
+	}
+
+	state := ClassifyRoamingLocation(hasPaired, homeIP, gateways, effectiveLANReach, meshReach)
 	st := RoamingStatus{
-		CheckedAt:        time.Now().Format("15:04:05"),
-		State:            state,
-		SupportedProfile: supported,
-		RouterReachable:  lanReach || meshReach,
-		ActiveEndpoint:   activeEndpoint,
-		LatencyMs:        latencyMs,
-		LocalGateways:    gateways,
-		LocalPhysicalIPs: localPhysicalIPs,
-		TunnelAdapters:   tunnels,
+		CheckedAt:         time.Now().Format("15:04:05"),
+		State:             state,
+		SupportedProfile:  supported,
+		RouterReachable:   effectiveLANReach || meshReach,
+		ActiveEndpoint:    activeEndpoint,
+		LatencyMs:         latencyMs,
+		LocalGateways:     gateways,
+		LocalPhysicalIPs:  localPhysicalIPs,
+		TunnelAdapters:    tunnels,
+		LANVerified:       lanFP.Verified,
+		LANMismatchReason: lanFP.MismatchReason,
 		JumpURL: BuildRouterJumpURL(baseURL, DesktopJumpTarget{
 			Tab:      "plugins",
 			Selector: "#openPluginsSection",

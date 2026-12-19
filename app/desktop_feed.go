@@ -824,6 +824,7 @@ type DesktopFeedManager struct {
 	lastSnap            DesktopFeedSnapshot
 	clientOverride      *RouterClient
 	activeEntryResolver func() string
+	isForeground        func() bool
 	getMute             func() bool
 	onBalloon           func(title, body string)
 }
@@ -851,6 +852,15 @@ func NewDesktopFeedManager(getMute func() bool, onBalloon func(title, body strin
 func (m *DesktopFeedManager) SetActiveEntryResolver(fn func() string) {
 	m.mu.Lock()
 	m.activeEntryResolver = fn
+	m.mu.Unlock()
+}
+
+// SetForegroundProvider injects a callback reporting whether the local Cairn Desktop Web panel
+// is currently in the foreground / recently active, sent via X-Cairn-Foreground to the router
+// unified notification deduplication hub.
+func (m *DesktopFeedManager) SetForegroundProvider(fn func() bool) {
+	m.mu.Lock()
+	m.isForeground = fn
 	m.mu.Unlock()
 }
 
@@ -987,8 +997,20 @@ func (m *DesktopFeedManager) FetchOnce(ctx context.Context, creds PairingCache, 
 		return snap, nil
 	}
 
+	m.mu.Lock()
+	fgFn := m.isForeground
+	m.mu.Unlock()
+	fgHeader := "false"
+	if fgFn != nil && fgFn() {
+		fgHeader = "true"
+	}
+
 	feedURL := baseURL + "/api/ai-butler/desktop-feed"
-	parsed, _, _, err := rc.doJSON(ctx, http.MethodGet, feedURL, creds.McpToken, nil, 6*time.Second)
+	headers := map[string]string{
+		"X-Cairn-Client":     "desktop",
+		"X-Cairn-Foreground": fgHeader,
+	}
+	parsed, _, _, err := rc.doJSONWithHeaders(ctx, http.MethodGet, feedURL, creds.McpToken, nil, headers, 6*time.Second)
 	if err != nil {
 		// Graceful degradation on 404 when router runs older firmware without desktop-feed
 		if IsHTTPStatus(err, http.StatusNotFound) {

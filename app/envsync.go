@@ -899,22 +899,40 @@ type aiEdgeTraceResult struct {
 
 // DetectExitGeo resolves the device's effective AI exit region:
 // 1) Try the Cairn router /api/ai-butler/env-geo endpoint first (returns true AI split exit when available),
-// 2) Fall back to dual-insurance concurrent detection: AI edge trace (chatgpt.com / claude.ai) + general GeoIP,
-//    automatically resolving the AI exit IP's geolocation when domain-level split routing separates AI traffic from general traffic.
+// 2) Under ADR-012, when on the Cairn LAN (router reachable), NEVER fall back to external public IP probing.
+// 3) Only when offline from the Cairn LAN, fall back to external AI edge trace + GeoIP detection.
 func DetectExitGeo(ctx context.Context, routerIP string, routerPort int, creds *PairingCache) ExitGeoInfo {
-	if g, ok := detectGeoFromRouter(ctx, routerIP, routerPort, creds); ok {
+	return DetectExitGeoWithLANState(ctx, routerIP, routerPort, creds, false)
+}
+
+// DetectExitGeoWithLANState resolves the effective AI exit region while strictly honoring ADR-012:
+// when onCairnLAN is true (or when the Cairn router responded over LAN), external public IP probing is suppressed.
+func DetectExitGeoWithLANState(ctx context.Context, routerIP string, routerPort int, creds *PairingCache, onCairnLAN bool) ExitGeoInfo {
+	g, detected, routerReachable := detectGeoFromRouterWithReach(ctx, routerIP, routerPort, creds)
+	if detected {
 		return g
+	}
+	if onCairnLAN || routerReachable {
+		return ExitGeoInfo{
+			Source:   "router_lan",
+			Detected: false,
+		}
 	}
 	return detectGeoFromPublicWithAITrace(ctx, nil)
 }
 
 func detectGeoFromRouter(ctx context.Context, routerIP string, routerPort int, creds *PairingCache) (ExitGeoInfo, bool) {
+	g, ok, _ := detectGeoFromRouterWithReach(ctx, routerIP, routerPort, creds)
+	return g, ok
+}
+
+func detectGeoFromRouterWithReach(ctx context.Context, routerIP string, routerPort int, creds *PairingCache) (ExitGeoInfo, bool, bool) {
 	ip := strings.TrimSpace(routerIP)
 	if ip == "" && creds != nil {
 		ip = strings.TrimSpace(creds.RouterIP)
 	}
 	if ip == "" {
-		return ExitGeoInfo{}, false
+		return ExitGeoInfo{}, false, false
 	}
 	port := routerPort
 	if port <= 0 && creds != nil {
@@ -927,16 +945,21 @@ func detectGeoFromRouter(ctx context.Context, routerIP string, routerPort int, c
 
 	rc := NewRouterClient(ip, port)
 	probeURL := rc.baseURL() + "/api/ai-butler/env-geo"
-	parsed, _, _, err := rc.doJSON(ctx, http.MethodGet, probeURL, token, nil, 2500*time.Millisecond)
-	if err != nil || parsed == nil {
-		return ExitGeoInfo{}, false
+	parsed, _, status, err := rc.doJSON(ctx, http.MethodGet, probeURL, token, nil, 2500*time.Millisecond)
+	if err != nil {
+		// If the router actually replied with an HTTP status (e.g. 200/401/403/404), it is reachable on LAN.
+		reachable := status > 0 && status < 500
+		return ExitGeoInfo{}, false, reachable
+	}
+	if parsed == nil {
+		return ExitGeoInfo{}, false, true
 	}
 	inner := nestedPayload(parsed)
 	g := parseGeoMap(inner, "router")
 	if g.Detected {
-		return g, true
+		return g, true, true
 	}
-	return ExitGeoInfo{}, false
+	return ExitGeoInfo{}, false, true
 }
 
 func parseAIEdgeTraceBody(body, source string) aiEdgeTraceResult {
@@ -1254,8 +1277,12 @@ func GetEnvSyncStatus(ctx context.Context, routerIP string, routerPort int, cred
 }
 
 func GetEnvSyncStatusWithRegion(ctx context.Context, routerIP string, routerPort int, creds *PairingCache, targetRegion string) EnvSyncStatus {
+	return GetEnvSyncStatusWithOptions(ctx, routerIP, routerPort, creds, targetRegion, false)
+}
+
+func GetEnvSyncStatusWithOptions(ctx context.Context, routerIP string, routerPort int, creds *PairingCache, targetRegion string, onCairnLAN bool) EnvSyncStatus {
 	local := readLocalEnvSnapshot()
-	geo := DetectExitGeo(ctx, routerIP, routerPort, creds)
+	geo := DetectExitGeoWithLANState(ctx, routerIP, routerPort, creds, onCairnLAN)
 	recTZ, recCulture, recGeoID, recLabel, normRegion := ResolveEffectiveTarget(geo, targetRegion)
 	uiRes := ResolveTargetUILanguage(EnvModeOverseasDeep, recCulture, local.InstalledUILanguages, local.WindowsEditionID)
 
@@ -1326,6 +1353,10 @@ func ApplyEnvSyncMode(ctx context.Context, mode EnvSyncMode, routerIP string, ro
 // 2) System-level settings (Timezone / tzautoupdate / Location / IPv6) run directly if elevated,
 //    or via on-demand UAC self-elevation (--apply-env-system) if non-elevated.
 func ApplyEnvSyncModeWithRegion(ctx context.Context, mode EnvSyncMode, targetRegion string, routerIP string, routerPort int, creds *PairingCache) EnvSyncApplyResult {
+	return ApplyEnvSyncModeWithOptions(ctx, mode, targetRegion, routerIP, routerPort, creds, false)
+}
+
+func ApplyEnvSyncModeWithOptions(ctx context.Context, mode EnvSyncMode, targetRegion string, routerIP string, routerPort int, creds *PairingCache, onCairnLAN bool) EnvSyncApplyResult {
 	normRegion, err := NormalizeTargetRegion(targetRegion)
 	if err != nil {
 		normRegion = DefaultTargetRegion
@@ -1334,7 +1365,7 @@ func ApplyEnvSyncModeWithRegion(ctx context.Context, mode EnvSyncMode, targetReg
 	localBefore := readLocalEnvSnapshot()
 	var geo ExitGeoInfo
 	if mode != EnvModeDomestic && normRegion == DefaultTargetRegion {
-		geo = DetectExitGeo(ctx, routerIP, routerPort, creds)
+		geo = DetectExitGeoWithLANState(ctx, routerIP, routerPort, creds, onCairnLAN)
 	}
 	plan := BuildEnvSyncPlanWithOptions(mode, geo, normRegion, localBefore.InstalledUILanguages, localBefore.WindowsEditionID)
 
@@ -1384,7 +1415,7 @@ func ApplyEnvSyncModeWithRegion(ctx context.Context, mode EnvSyncMode, targetReg
 		}
 	}
 
-	after := GetEnvSyncStatusWithRegion(ctx, routerIP, routerPort, creds, normRegion)
+	after := GetEnvSyncStatusWithOptions(ctx, routerIP, routerPort, creds, normRegion, onCairnLAN)
 	res.StatusAfter = &after
 	res.SignOutRequired = after.SignOutRequired
 	return res
