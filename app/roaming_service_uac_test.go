@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -250,13 +251,12 @@ func TestWebPanelZeroCLIRoamingServiceUIElements(t *testing.T) {
 		`id="brandLogoImg"`,
 		`/favicon.png?v=cairn2`,
 		`id="roamingServiceActionRow"`,
-		`class="roaming-svc-row"`,
 		`id="roamingSvcStatusDot"`,
 		`id="roamingSvcStatusBadge"`,
 		`id="btnInstallRoamingSvc"`,
 		`id="btnUninstallRoamingSvc"`,
-		`防抢跑护航`,
-		`停用清理`,
+		`防抢跑护航服务`,
+		`停用并卸载`,
 		`/api/roaming-service/install`,
 		`/api/roaming-service/uninstall`,
 		`你取消了系统管理员授权，未做任何改动`,
@@ -284,110 +284,29 @@ func TestWebPanelZeroCLIRoamingServiceUIElements(t *testing.T) {
 	}
 }
 
-func TestMaybePromptStartupRoamingInstallAllPaths(t *testing.T) {
-	origPrompt := promptStartupRoamingInstallFn
-	origQuery := queryRoamingServiceSCMStatusFn
-	origInstall := installRoamingServiceElevatedFn
-	defer func() {
-		promptStartupRoamingInstallFn = origPrompt
-		queryRoamingServiceSCMStatusFn = origQuery
-		installRoamingServiceElevatedFn = origInstall
-	}()
-
-	// 1. Silent mode (--silent) must NEVER prompt or install.
-	promptCalled := 0
-	installCalled := 0
-	queryRoamingServiceSCMStatusFn = func() RoamingServiceSCMStatus {
-		return RoamingServiceSCMStatus{Installed: false, State: "not_installed"}
+func TestStartupZeroDisturbanceAndConsistentPanelWindow(t *testing.T) {
+	mainSrc, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go failed: %v", err)
 	}
-	promptStartupRoamingInstallFn = func(title, body string) bool {
-		promptCalled++
-		return true
+	src := string(mainSrc)
+	if strings.Contains(src, "MaybePromptStartupRoamingInstall") {
+		t.Fatalf("main.go must not invoke MaybePromptStartupRoamingInstall on startup (v1.3.4 zero-disturbance)")
 	}
-	installRoamingServiceElevatedFn = func() error {
-		installCalled++
-		return nil
-	}
-	appSilent := NewAppController("192.168.101.1", 80)
-	if got := appSilent.MaybePromptStartupRoamingInstall(true); got != StartupPromptSkippedSilent {
-		t.Fatalf("expected %q on silent launch, got %q", StartupPromptSkippedSilent, got)
-	}
-	if promptCalled != 0 || installCalled != 0 {
-		t.Fatalf("silent launch must not prompt or install, got prompt=%d install=%d", promptCalled, installCalled)
+	if strings.Contains(src, "已驻留系统托盘，点击") {
+		t.Fatalf("main.go must not emit extra tray balloon on manual double-click launch")
 	}
 
-	// 2. Already running service must NEVER prompt.
-	queryRoamingServiceSCMStatusFn = func() RoamingServiceSCMStatus {
-		return RoamingServiceSCMStatus{Installed: true, State: "running", BinaryMatches: true}
+	args := buildPanelBrowserArgs("http://127.0.0.1:18618/", `C:\Temp\panel-profile`)
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--app=http://127.0.0.1:18618/") {
+		t.Fatalf("expected --app flag in panel browser args, got %v", args)
 	}
-	appRunning := NewAppController("192.168.101.1", 80)
-	if got := appRunning.MaybePromptStartupRoamingInstall(false); got != StartupPromptSkippedRunning {
-		t.Fatalf("expected %q when service is already running, got %q", StartupPromptSkippedRunning, got)
+	if !strings.Contains(joined, "--window-size=460,680") {
+		t.Fatalf("expected consistent --window-size=460,680 in panel browser args, got %v", args)
 	}
-	if promptCalled != 0 || installCalled != 0 {
-		t.Fatalf("running service must not prompt or install, got prompt=%d install=%d", promptCalled, installCalled)
-	}
-
-	// 3. User clicks "No" -> declined, and second call in same run does NOT re-prompt.
-	queryRoamingServiceSCMStatusFn = func() RoamingServiceSCMStatus {
-		return RoamingServiceSCMStatus{Installed: false, State: "not_installed"}
-	}
-	var gotTitle, gotBody string
-	promptStartupRoamingInstallFn = func(title, body string) bool {
-		promptCalled++
-		gotTitle = title
-		gotBody = body
-		return false
-	}
-	appDecline := NewAppController("192.168.101.1", 80)
-	if got := appDecline.MaybePromptStartupRoamingInstall(false); got != StartupPromptDeclined {
-		t.Fatalf("expected %q when user declines, got %q", StartupPromptDeclined, got)
-	}
-	if gotTitle != StartupRoamingPromptTitle || !strings.Contains(gotBody, "出差防抢跑护航服务") {
-		t.Fatalf("unexpected prompt title/body: title=%q body=%q", gotTitle, gotBody)
-	}
-	if got := appDecline.MaybePromptStartupRoamingInstall(false); got != StartupPromptSkippedAlready {
-		t.Fatalf("expected %q on second prompt attempt, got %q", StartupPromptSkippedAlready, got)
-	}
-	if promptCalled != 1 || installCalled != 0 {
-		t.Fatalf("expected promptCalled=1 installCalled=0, got prompt=%d install=%d", promptCalled, installCalled)
-	}
-
-	// 4. User clicks "Yes" and UAC succeeds.
-	promptCalled = 0
-	installCalled = 0
-	promptStartupRoamingInstallFn = func(title, body string) bool {
-		promptCalled++
-		return true
-	}
-	installRoamingServiceElevatedFn = func() error {
-		installCalled++
-		return nil
-	}
-	appOK := NewAppController("192.168.101.1", 80)
-	if got := appOK.MaybePromptStartupRoamingInstall(false); got != StartupPromptInstallSucceeded {
-		t.Fatalf("expected %q on install success, got %q", StartupPromptInstallSucceeded, got)
-	}
-	if promptCalled != 1 || installCalled != 1 {
-		t.Fatalf("expected promptCalled=1 installCalled=1, got prompt=%d install=%d", promptCalled, installCalled)
-	}
-
-	// 5. User clicks "Yes" then cancels UAC -> quiet cancel outcome.
-	installRoamingServiceElevatedFn = func() error {
-		return ErrRoamingServiceElevationCancelled
-	}
-	appCancel := NewAppController("192.168.101.1", 80)
-	if got := appCancel.MaybePromptStartupRoamingInstall(false); got != StartupPromptInstallCancelled {
-		t.Fatalf("expected %q on UAC cancel, got %q", StartupPromptInstallCancelled, got)
-	}
-
-	// 6. User clicks "Yes" and install returns unexpected error -> failed outcome.
-	installRoamingServiceElevatedFn = func() error {
-		return errors.New("mock sc.exe denied")
-	}
-	appFail := NewAppController("192.168.101.1", 80)
-	if got := appFail.MaybePromptStartupRoamingInstall(false); got != StartupPromptInstallFailed {
-		t.Fatalf("expected %q on install error, got %q", StartupPromptInstallFailed, got)
+	if !isPanelWindowTitle(AppNameCN) || !isPanelWindowTitle(AppNameCN+" - Microsoft Edge") || isPanelWindowTitle("Other Window") {
+		t.Fatalf("unexpected isPanelWindowTitle matching behavior")
 	}
 }
 

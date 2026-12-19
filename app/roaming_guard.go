@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -99,6 +102,7 @@ type RoamingStatus struct {
 	LocalPhysicalIPs  []string            `json:"local_physical_ips,omitempty"`
 	TunnelAdapters    []string            `json:"tunnel_adapters"`
 	LANVerified       bool                `json:"lan_verified"`
+	LANChallengeOK    bool                `json:"lan_challenge_verified"`
 	LANMismatchReason string              `json:"lan_mismatch_reason,omitempty"`
 	Summary           string              `json:"summary"`
 	HomeProfile      *RoamingHomeProfile `json:"home_profile,omitempty"`
@@ -1050,10 +1054,38 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 		}
 	}
 
-	lanFP := VerifyThreeFactorLANFingerprint(prevProf, homeIP, gateways, observedARPMAC, observedGatewayID, lanReach)
+	challengeAttempted := false
+	challengeOK := false
+	challengeReason := ""
+	if lanReach && token != "" {
+		expectedID := ""
+		if prevProf != nil {
+			expectedID = strings.TrimSpace(prevProf.GatewayID)
+		}
+		att, ok, cid, reason := probeRouterIdentityChallenge(ctx, lanRC, token, expectedID, lanProbeTimeout)
+		challengeAttempted = att
+		challengeOK = ok
+		challengeReason = reason
+		if cid != "" {
+			observedGatewayID = cid
+		}
+	}
+
+	lanFP := VerifyThreeFactorLANFingerprintWithChallenge(
+		prevProf,
+		homeIP,
+		gateways,
+		observedARPMAC,
+		observedGatewayID,
+		lanReach,
+		challengeAttempted,
+		challengeOK,
+		challengeReason,
+	)
 	effectiveLANReach := lanReach
 	if !lanFP.Verified && lanFP.MismatchReason != "" {
-		// Prevent same-subnet hotel/cafe Wi-Fi collision (e.g. 192.168.101.1) from being misclassified as home LAN.
+		// Prevent same-subnet hotel/cafe Wi-Fi collision (e.g. 192.168.101.1) or spoofed gateway
+		// from ever being misclassified as home LAN (LAN_GUARD).
 		effectiveLANReach = false
 		needAsyncProfileSync = false
 	}
@@ -1070,6 +1102,7 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 		LocalPhysicalIPs:  localPhysicalIPs,
 		TunnelAdapters:    tunnels,
 		LANVerified:       lanFP.Verified,
+		LANChallengeOK:    lanFP.ChallengeVerified,
 		LANMismatchReason: lanFP.MismatchReason,
 		JumpURL: BuildRouterJumpURL(baseURL, DesktopJumpTarget{
 			Tab:      "plugins",
@@ -1221,4 +1254,64 @@ func (m *RoamingGuardManager) syncProfileFromClient(
 		return ParseRouterRoamingProfile(geoParsed, homeIP, homePort, prev), supported
 	}
 	return ParseRouterRoamingProfile(nil, homeIP, homePort, prev), supported
+}
+
+// probeRouterIdentityChallenge requests GET /api/pairing/router-identity?nonce=<16-byte-hex>
+// with Authorization: Bearer <token> and verifies the router's HMAC-SHA256 challenge signature.
+// Legacy firmware returning HTTP 404 smoothly falls back to existing gateway_id verification;
+// HTTP 200 with invalid HMAC or mismatched router_id is strictly rejected.
+func probeRouterIdentityChallenge(
+	ctx context.Context,
+	rc *RouterClient,
+	token string,
+	expectedRouterID string,
+	timeout time.Duration,
+) (attempted bool, ok bool, observedRouterID string, reason string) {
+	if rc == nil || strings.TrimSpace(token) == "" {
+		return false, false, "", ""
+	}
+	var nonceBytes [16]byte
+	if _, err := rand.Read(nonceBytes[:]); err != nil {
+		return false, false, "", ""
+	}
+	nonce := hex.EncodeToString(nonceBytes[:])
+	if timeout <= 0 {
+		timeout = DefaultRoamingLANProbeTimeout
+	}
+
+	fullURL := rc.baseURL() + "/api/pairing/router-identity?nonce=" + url.QueryEscape(nonce)
+	parsed, _, _, err := rc.doJSON(ctx, http.MethodGet, fullURL, token, nil, timeout)
+	if err != nil {
+		if IsHTTPStatus(err, http.StatusNotFound) {
+			// Legacy firmware without /api/pairing/router-identity: smooth fallback.
+			return false, false, "", ""
+		}
+		if IsHTTPStatus(err, http.StatusUnauthorized) || IsHTTPStatus(err, http.StatusForbidden) {
+			return true, false, "", "hmac_challenge_unauthorized: 路由器拒绝身份挑战令牌，疑似非已配对路由器"
+		}
+		return false, false, "", ""
+	}
+	if parsed == nil {
+		return true, false, "", "hmac_challenge_empty_response: 路由器身份挑战响应为空"
+	}
+
+	inner := nestedPayload(parsed)
+	obsID := firstString(inner, "router_id", "gateway_id")
+	if obsID == "" {
+		obsID = firstString(parsed, "router_id", "gateway_id")
+	}
+	obsHMAC := firstString(inner, "hmac", "signature", "challenge_hmac")
+	if obsHMAC == "" {
+		obsHMAC = firstString(parsed, "hmac", "signature", "challenge_hmac")
+	}
+	obsNonce := firstString(inner, "nonce")
+	if obsNonce == "" {
+		obsNonce = firstString(parsed, "nonce")
+	}
+	if obsNonce != "" && !strings.EqualFold(obsNonce, nonce) {
+		return true, false, obsID, "hmac_challenge_nonce_mismatch: 路由器返回了不匹配的挑战随机数"
+	}
+
+	verified, mismatch := VerifyRouterIdentityChallenge(token, expectedRouterID, obsID, nonce, obsHMAC)
+	return true, verified, obsID, mismatch
 }

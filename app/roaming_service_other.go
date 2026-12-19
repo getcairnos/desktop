@@ -35,7 +35,3 @@ func InstallRoamingServiceElevated() error {
 func UninstallRoamingServiceElevated() error {
 	return errors.New("Windows 系统服务仅支持在 Windows 平台卸载")
 }
-
-func PromptStartupRoamingInstallNative(title, body string) bool {
-	return false
-}

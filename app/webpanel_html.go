@@ -44,7 +44,20 @@ const panelBodyHTML = `<body>
         <button type="button" class="btn btn-xs anti-risk-banner-btn" id="btnOpenRiskDrawer">查看处理</button>
       </div>
 
-      <!-- 1. 当前连接（路由器状态 + 算力共享 + 防抢跑护航） -->
+      <!-- 0.5 离网 + 海外 AI 情境感知按需引导卡（温和蓝/琥珀样式，绝不用报错红，默认 hidden） -->
+      <section class="away-ai-card hidden" id="awayAIPromptCard" role="region" aria-live="polite">
+        <div class="away-ai-head">
+          <span class="brand-dot warn" aria-hidden="true"></span>
+          <div class="away-ai-title" id="awayAIPromptTitle">检测到你已离开成蹊网络，正在使用 AI 工具</div>
+        </div>
+        <div class="away-ai-desc" id="awayAIPromptDesc">为避免出口 IP 变化触发账号风控，是否开启「安全回连」经成蹊路由器安全访问？</div>
+        <div class="away-ai-actions">
+          <button type="button" class="btn btn-xs btn-primary" id="btnAwayAIEnable">一键开启安全回连</button>
+          <button type="button" class="btn btn-xs" id="btnAwayAIDismiss">暂不需要</button>
+        </div>
+      </section>
+
+      <!-- 1. 当前连接（极简安心状态 + 一键连接） -->
       <section class="section-card" id="popoverRouterCard">
         <div class="section-head">
           <div class="section-head-title">
@@ -60,18 +73,8 @@ const panelBodyHTML = `<body>
           </div>
         </div>
 
-        <div class="roaming-svc-row" id="roamingServiceActionRow" title="算力共享状态与 Windows 后台防抢跑护航服务（CairnRoamingSvc）：离家出差或电脑休眠唤醒时自动保护 AI 账号不直连泄露">
-          <div class="roaming-svc-left">
-            <span class="rl-meta" id="rlComputeBadge" title="本机算力共享状态">算力：检测中</span>
-            <span class="status-sep">·</span>
-            <span class="row-dot" id="roamingSvcStatusDot"></span>
-            <span class="roaming-svc-label">防抢跑护航</span>
-            <span class="pill" id="roamingSvcStatusBadge">未开启</span>
-          </div>
-          <div class="roaming-svc-right">
-            <button type="button" class="btn btn-xs btn-primary" id="btnInstallRoamingSvc" title="点击后在系统管理员授权弹窗中点「是」即可开启">开启</button>
-            <button type="button" class="btn btn-xs btn-ghost-danger hidden" id="btnUninstallRoamingSvc" title="停用并彻底清理 CairnRoamingSvc 系统服务与防火墙规则">停用清理</button>
-          </div>
+        <div class="connect-cta-row hidden" id="routerConnectCtaRow">
+          <button type="button" class="btn btn-primary connect-cta-btn" id="btnQuickConnectRouter">一键连接成蹊路由器</button>
         </div>
 
         <div class="compact-list hidden" id="savedRoutersList"></div>
@@ -90,8 +93,13 @@ const panelBodyHTML = `<body>
         </div>
       </section>
 
-      <!-- 2. 出差漫游与异地回连（统一收口异地组网与漫游接入码） -->
-      <section class="section-card" id="popoverRoamingCard">
+      <!-- 1.5 在成蹊网络内默认折叠出差漫游大卡片时的轻量底部入口 -->
+      <button type="button" class="roaming-collapse-link hidden" id="roamingCollapseToggle" aria-expanded="false" aria-controls="popoverRoamingCard">
+        <span id="roamingCollapseToggleText">需要出差 / 离家连回本网络？ ▸</span>
+      </button>
+
+      <!-- 2. 出差漫游与异地回连（统一收口异地组网与漫游接入码；在成蹊局域网且未开启漫游时默认折叠） -->
+      <section class="section-card hidden" id="popoverRoamingCard">
         <div class="section-head">
           <div class="section-head-title">
             <span class="section-title">出差漫游护航</span>
@@ -290,6 +298,20 @@ const panelBodyHTML = `<body>
             <span class="slider"></span>
           </label>
         </div>
+        <div class="toggle-row" id="roamingServiceActionRow" title="Windows 后台防抢跑护航服务（CairnRoamingSvc）：离家出差或电脑休眠唤醒时自动保护 AI 账号不直连泄露">
+          <div style="min-width:0;flex:1">
+            <div class="toggle-label roaming-svc-title">
+              <span class="row-dot" id="roamingSvcStatusDot"></span>
+              <span>防抢跑护航服务</span>
+              <span class="pill" id="roamingSvcStatusBadge">未开启</span>
+            </div>
+            <div class="toggle-desc" id="roamingSvcSettingsDesc">离家出差或休眠唤醒时自动保护 AI 账号不直连泄露</div>
+          </div>
+          <div class="roaming-svc-right">
+            <button type="button" class="btn btn-xs btn-primary" id="btnInstallRoamingSvc" title="点击后在系统管理员授权弹窗中点「是」即可开启">开启</button>
+            <button type="button" class="btn btn-xs btn-ghost-danger hidden" id="btnUninstallRoamingSvc" title="停用并彻底清理 CairnRoamingSvc 系统服务与防火墙规则">停用并卸载</button>
+          </div>
+        </div>
         <div class="toggle-row" id="repairBackupRow">
           <div style="min-width:0">
             <div class="toggle-label" id="settingsRoleText">当前权限：待配对</div>
@@ -305,7 +327,7 @@ const panelBodyHTML = `<body>
         <div class="footer-right">
           <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
           <span class="status-sep" id="adminLinkSep">·</span>
-          <span class="brand-ver" id="helperVersionPill">v1.3.0</span>
+          <span class="brand-ver" id="helperVersionPill">v1.3.4</span>
           <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
         </div>
       </div>

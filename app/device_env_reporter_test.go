@@ -505,3 +505,182 @@ func TestAntiRiskGuard_ADR011AndSnoozeExpiry(t *testing.T) {
 		t.Fatalf("expected snooze expired -> 7 visible, got snoozed=%d visible=%d", resp3.SnoozedCount, len(resp3.Alerts))
 	}
 }
+
+func TestRouterIdentityHMACChallenge_VerifyAndRejectSpoofedGateway(t *testing.T) {
+	token := "host-secret-token-001"
+	routerID := "gw-home-001"
+	nonce := "0123456789abcdef0123456789abcdef"
+	validHMAC := ComputeRouterIdentityHMAC(token, routerID, nonce)
+
+	// 1. Direct HMAC challenge verification
+	if ok, reason := VerifyRouterIdentityChallenge(token, routerID, routerID, nonce, validHMAC); !ok || reason != "" {
+		t.Fatalf("expected valid HMAC challenge to pass, got ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := VerifyRouterIdentityChallenge(token, routerID, routerID, nonce, "deadbeef"); ok || !strings.Contains(reason, "hmac_challenge_failed") {
+		t.Fatalf("expected tampered HMAC to fail, got ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := VerifyRouterIdentityChallenge(token, routerID, "gw-evil-999", nonce, ComputeRouterIdentityHMAC(token, "gw-evil-999", nonce)); ok || !strings.Contains(reason, "gateway_id_mismatch") {
+		t.Fatalf("expected mismatched router_id to fail, got ok=%v reason=%q", ok, reason)
+	}
+
+	home := &RoamingHomeProfile{
+		HomeLANIP:  "192.168.101.1",
+		GatewayMAC: "aa:bb:cc:dd:ee:ff",
+		GatewayID:  routerID,
+	}
+
+	// 2. Three-factor + HMAC challenge integration
+	passRes := VerifyThreeFactorLANFingerprintWithChallenge(home, "192.168.101.1", []string{"192.168.101.1"}, "aa:bb:cc:dd:ee:ff", routerID, true, true, true, "")
+	if !passRes.Verified || !passRes.ChallengeVerified || passRes.MismatchReason != "" {
+		t.Fatalf("expected verified + challenge_verified, got %+v", passRes)
+	}
+	failRes := VerifyThreeFactorLANFingerprintWithChallenge(home, "192.168.101.1", []string{"192.168.101.1"}, "aa:bb:cc:dd:ee:ff", routerID, true, true, false, "hmac_challenge_failed: spoofed")
+	if failRes.Verified || failRes.ChallengeVerified || !strings.Contains(failRes.MismatchReason, "hmac_challenge_failed") {
+		t.Fatalf("expected spoofed HMAC to fail verification, got %+v", failRes)
+	}
+
+	// 3. End-to-end RoamingGuardManager.CheckOnce with mock router-identity endpoint
+	mode := "valid"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/session":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "gateway_id": routerID})
+		case "/api/pairing/router-identity":
+			if mode == "legacy404" {
+				http.NotFound(w, r)
+				return
+			}
+			n := r.URL.Query().Get("nonce")
+			sig := ComputeRouterIdentityHMAC(token, routerID, n)
+			if mode == "spoofed" {
+				sig = ComputeRouterIdentityHMAC("wrong-token", routerID, n)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":        true,
+				"router_id": routerID,
+				"nonce":     n,
+				"hmac":      sig,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	newGuard := func() *RoamingGuardManager {
+		mgr := NewRoamingGuardManager(
+			t.TempDir()+"/roaming_profile.json",
+			func() (string, int, *PairingCache) {
+				return "192.168.101.1", 80, &PairingCache{RouterIP: "192.168.101.1", RouterPort: 80, McpToken: token}
+			},
+			func() bool { return true },
+			nil,
+		)
+		mgr.homeProfile = cloneRoamingHomeProfile(home, false)
+		mgr.clientOverride = &RouterClient{BaseURL: srv.URL, HTTP: srv.Client()}
+		mgr.networkSnapFn = func() ([]string, []string) { return []string{"192.168.101.1"}, nil }
+		mgr.localIPsFn = func() []string { return []string{"192.168.101.88"} }
+		mgr.arpLookupFn = func(ip string) string { return "aa:bb:cc:dd:ee:ff" }
+		return mgr
+	}
+
+	// 3a. Valid HMAC -> enters LAN_GUARD (at_home_lan) with ChallengeVerified=true
+	mode = "valid"
+	stValid := newGuard().CheckOnce(context.Background())
+	if stValid.State != RoamingStateAtHomeLAN || !stValid.LANVerified || !stValid.LANChallengeOK {
+		t.Fatalf("expected at_home_lan with LANChallengeOK=true, got %+v", stValid)
+	}
+
+	// 3b. Spoofed gateway on same IP returning 200 with bad HMAC -> strictly rejected (never enters LAN_GUARD)
+	mode = "spoofed"
+	stSpoof := newGuard().CheckOnce(context.Background())
+	if stSpoof.State == RoamingStateAtHomeLAN || stSpoof.LANVerified || stSpoof.LANChallengeOK || !strings.Contains(stSpoof.LANMismatchReason, "hmac_challenge_failed") {
+		t.Fatalf("spoofed gateway MUST NOT enter at_home_lan, got %+v", stSpoof)
+	}
+
+	// 3c. Legacy firmware returning 404 on /api/pairing/router-identity -> smooth fallback to gateway_id
+	mode = "legacy404"
+	stLegacy := newGuard().CheckOnce(context.Background())
+	if stLegacy.State != RoamingStateAtHomeLAN || !stLegacy.LANVerified || stLegacy.LANChallengeOK {
+		t.Fatalf("expected legacy 404 fallback to enter at_home_lan with LANChallengeOK=false, got %+v", stLegacy)
+	}
+}
+
+func TestWindowsDoHBypassEvaluation(t *testing.T) {
+	if EvaluateWindowsDoHBypass(false, "192.168.101.1", 2, []string{"8.8.8.8"}) {
+		t.Fatalf("disconnected host must not report DoH bypass")
+	}
+	if !EvaluateWindowsDoHBypass(true, "192.168.101.1", 2, nil) {
+		t.Fatalf("EnableAutoDoh=2 while connected must report DoH bypass")
+	}
+	if EvaluateWindowsDoHBypass(true, "192.168.101.1", 0, []string{"192.168.101.1"}) {
+		t.Fatalf("router IP DoH only should not report bypass")
+	}
+	if !EvaluateWindowsDoHBypass(true, "192.168.101.1", 0, []string{"1.1.1.1"}) {
+		t.Fatalf("external static DoH server 1.1.1.1 must report DoH bypass")
+	}
+}
+
+func TestDeviceEnvReporter_Phase1HostEnvSnapshotAnd60sInterval(t *testing.T) {
+	if DefaultDeviceEnvReportInterval != 60*time.Second {
+		t.Fatalf("expected DefaultDeviceEnvReportInterval=60s per arch §3.4, got %v", DefaultDeviceEnvReportInterval)
+	}
+
+	var hitPath string
+	var gotPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPath = r.URL.Path
+		if r.URL.Path != "/api/host/env-snapshot" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&gotPayload)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"alerts":[]}`))
+	}))
+	defer srv.Close()
+
+	rep := NewDeviceEnvReporter(
+		func() (PairingCache, bool) { return PairingCache{RouterIP: "192.168.101.1", McpToken: "tok-p1"}, true },
+		func() bool { return true },
+		nil,
+		func() []string { return []string{"Cursor.exe", "claude-code"} },
+		func() bool { return false },
+	)
+	rep.client = &RouterClient{BaseURL: srv.URL, HTTP: srv.Client()}
+	rep.SetPhase1Providers(
+		func() string { return "host_dev_01" },
+		func() (string, *DeviceEnvRoamingInfo) {
+			return GuardStateLANGuard, &DeviceEnvRoamingInfo{TunnelActive: false, LinkMode: "direct_lan", LinkLatencyMs: 1}
+		},
+		func() []MatchedAIProcess {
+			return []MatchedAIProcess{
+				{AppID: "cursor_ide", DisplayName: "Cursor", ExeName: "Cursor.exe", Tier: "L1", EcosystemID: "cursor"},
+				{AppID: "claude-code", DisplayName: "Claude Code CLI", ExeName: "node.exe", Tier: "L2", EcosystemID: "anthropic"},
+			}
+		},
+	)
+
+	snap, _, err := rep.ReportOnce(context.Background())
+	if err != nil {
+		t.Fatalf("ReportOnce to /api/host/env-snapshot failed: %v", err)
+	}
+	if hitPath != "/api/host/env-snapshot" {
+		t.Fatalf("expected primary POST /api/host/env-snapshot, got %q", hitPath)
+	}
+	if snap.SchemaVersion != 1 || snap.ClientID != "host_dev_01" || snap.GuardState != GuardStateLANGuard {
+		t.Fatalf("unexpected Phase 1 snapshot header: %+v", snap)
+	}
+	if snap.OSEnv == nil || snap.Roaming == nil || snap.Roaming.TunnelActive {
+		t.Fatalf("expected LAN_GUARD os_env & zero-TUN roaming block, got os_env=%+v roaming=%+v", snap.OSEnv, snap.Roaming)
+	}
+	if len(snap.ActiveAIApps) != 2 {
+		t.Fatalf("expected 2 structured active_ai_apps, got %+v", snap.ActiveAIApps)
+	}
+	for _, key := range []string{"schema_version", "client_id", "os", "guard_state", "os_env", "active_ai_apps", "roaming"} {
+		if _, ok := gotPayload[key]; !ok {
+			t.Fatalf("expected JSON key %q in POST /api/host/env-snapshot payload, got %v", key, gotPayload)
+		}
+	}
+}

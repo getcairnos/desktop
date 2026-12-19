@@ -89,6 +89,22 @@ func (wp *WebPanelServer) handleRoamingGuardConfig(w http.ResponseWriter, r *htt
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "guard": st})
 }
 
+func (wp *WebPanelServer) handleRoamingAwayPromptDismiss(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
+	}
+	promptSt, _ := wp.app.DismissAwayAIPrompt()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"away_ai_prompt": promptSt,
+		"status":         wp.app.StatusSnapshot(),
+	})
+}
+
 func (wp *WebPanelServer) handleRoamingInviteApply(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})

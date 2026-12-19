@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	AppVersion        = "1.3.3"
+	AppVersion        = "1.3.4"
 	AppNameCN         = "成蹊电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"
@@ -313,6 +313,7 @@ type HelperSettings struct {
 	RoamingLocalProxyPort      int                  `json:"roaming_local_proxy_port"`
 	RoamingSplitMode           string               `json:"roaming_split_mode,omitempty"`
 	RoamingFailClosedEnabled   bool                 `json:"roaming_fail_closed_enabled"`
+	AwayAIPromptDismissedUntil string               `json:"away_ai_prompt_dismissed_until,omitempty"`
 	Workspaces                 []WorkspaceProfile   `json:"workspaces"`
 	SavedRouters               []SavedRouterProfile `json:"saved_routers,omitempty"`
 	UpdatedAt                  string               `json:"updated_at,omitempty"`
@@ -371,6 +372,7 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		RoamingLocalProxyPort      int                   `json:"roaming_local_proxy_port"`
 		RoamingSplitMode           string                `json:"roaming_split_mode"`
 		RoamingFailClosedEnabled   *bool                 `json:"roaming_fail_closed_enabled"`
+		AwayAIPromptDismissedUntil string                `json:"away_ai_prompt_dismissed_until"`
 		Workspaces                 *[]WorkspaceProfile   `json:"workspaces"`
 		SavedRouters               *[]SavedRouterProfile `json:"saved_routers"`
 		UpdatedAt                  string                `json:"updated_at"`
@@ -428,6 +430,7 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 	if parsed.RoamingFailClosedEnabled != nil {
 		out.RoamingFailClosedEnabled = *parsed.RoamingFailClosedEnabled
 	}
+	out.AwayAIPromptDismissedUntil = strings.TrimSpace(parsed.AwayAIPromptDismissedUntil)
 	if parsed.Workspaces != nil {
 		cleanWS := make([]WorkspaceProfile, 0, len(*parsed.Workspaces))
 		for _, ws := range *parsed.Workspaces {
@@ -459,6 +462,7 @@ func SaveHelperSettingsAt(path string, s HelperSettings) error {
 	s.ComputeGatewayToken = strings.TrimSpace(s.ComputeGatewayToken)
 	s.RoamingLocalProxyPort = NormalizeRoamingLocalProxyPort(s.RoamingLocalProxyPort)
 	s.RoamingSplitMode = NormalizeRoamingSplitMode(s.RoamingSplitMode)
+	s.AwayAIPromptDismissedUntil = strings.TrimSpace(s.AwayAIPromptDismissedUntil)
 	if s.Workspaces == nil {
 		s.Workspaces = []WorkspaceProfile{}
 	} else {

@@ -304,6 +304,7 @@ type PreflightGuardManager struct {
 	getMute        func() bool
 	getRouterConn  func() (routerIP string, routerPort int, creds *PairingCache)
 	onBalloon      func(title, body string)
+	onMatchedApps  func(matched []MatchedAIProcess)
 	clientOverride *RouterClient
 	cancel         context.CancelFunc
 	done           chan struct{}
@@ -429,6 +430,15 @@ func (m *PreflightGuardManager) SetCatalogManager(cat *ProcessCatalogManager) {
 	m.mu.Unlock()
 }
 
+func (m *PreflightGuardManager) SetOnMatchedApps(fn func(matched []MatchedAIProcess)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onMatchedApps = fn
+	m.mu.Unlock()
+}
+
 func (m *PreflightGuardManager) DismissActiveAlert() {
 	m.mu.Lock()
 	m.activeAlert = nil
@@ -484,7 +494,12 @@ func (m *PreflightGuardManager) scanProcessesOnce(ctx context.Context) {
 	m.mu.Lock()
 	m.runningApps = running
 	m.matchedApps = matched
+	onMatched := m.onMatchedApps
 	m.mu.Unlock()
+
+	if onMatched != nil {
+		onMatched(matched)
+	}
 
 	enabled := true
 	if m.getEnabled != nil {

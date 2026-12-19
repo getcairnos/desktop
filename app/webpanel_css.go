@@ -1544,6 +1544,76 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
   padding: 0 12px;
   flex-shrink: 0;
 }
+/* v1.3.4 Context-Aware Away AI Prompt Card (Gentle Blue/Amber, Zero Error Red) */
+.away-ai-card {
+  background: var(--primary-soft);
+  border: 1px solid rgba(37, 99, 235, 0.32);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.away-ai-card.hidden { display: none; }
+.away-ai-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.away-ai-title {
+  font-size: var(--text-action);
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+}
+.away-ai-desc {
+  font-size: var(--text-body);
+  color: var(--text-2);
+  line-height: 1.45;
+}
+.away-ai-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.connect-cta-row {
+  margin-top: 10px;
+}
+.connect-cta-row.hidden { display: none; }
+.connect-cta-btn {
+  width: 100%;
+  height: var(--h-btn);
+  font-weight: 600;
+}
+.roaming-collapse-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+.roaming-collapse-link:hover {
+  color: var(--primary);
+  border-color: var(--border-strong);
+  background: var(--card-alt);
+}
+.roaming-collapse-link.hidden { display: none; }
+.roaming-svc-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
 </style>
 </head>
 `

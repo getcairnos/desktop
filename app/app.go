@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -68,11 +67,15 @@ type AppController struct {
 	roaming       *RoamingGuardManager
 	roamingTunnel *RoamingTunnelManager
 	aiGuard                *RoamingAIGuardEngine
-	wfpPushMu              sync.Mutex
-	roamingSvcOpBusy       atomic.Bool
-	hostsCleanOpBusy       atomic.Bool
-	startupRoamingPrompted atomic.Bool
-	remoteLan     *RemoteLanManager
+	wfpPushMu                  sync.Mutex
+	roamingSvcOpBusy           atomic.Bool
+	hostsCleanOpBusy           atomic.Bool
+	awayAIPromptDismissedUntil time.Time
+	awayAIPromptWasActive      bool
+	awayAIPromptLastNotifiedAt time.Time
+	awayAIDetectedAppOvr       string
+	awayAINowFn                func() time.Time
+	remoteLan                  *RemoteLanManager
 	selfUpdate    *SelfUpdateManager
 	clientSync    *ClientConfigSyncManager
 	tray          *TrayManager
@@ -131,6 +134,11 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		busState:              BusStateDisconnected,
 		busDetail:             "未连接成蹊路由器",
 	}
+	if ts := strings.TrimSpace(savedSettings.AwayAIPromptDismissedUntil); ts != "" {
+		if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
+			a.awayAIPromptDismissedUntil = parsed
+		}
+	}
 	if tokenGenerated && strings.TrimSpace(sPath) != "" {
 		_ = SaveHelperSettingsAt(sPath, a.currentSettingsLocked())
 	}
@@ -177,6 +185,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	a.roaming.onStateEvaluated = func(st RoamingStatus, profWithSecret *RoamingHomeProfile) {
 		a.roamingTunnel.OnRoamingStateChanged(st, profWithSecret)
 		a.syncAIGuardFromRoamingState(st)
+		a.EvaluateAwayAIPrompt(nil)
 	}
 	a.roaming.onHomeLANEntered = func(st RoamingStatus) {
 		a.requestTrayRefresh()
@@ -248,6 +257,9 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.onFeedBalloon,
 	)
 	a.preflight.SetCatalogManager(a.procCatalog)
+	a.preflight.SetOnMatchedApps(func(matched []MatchedAIProcess) {
+		a.EvaluateAwayAIPrompt(matched)
+	})
 	a.preflight.roamingExposedFn = a.roaming.IsRoamingExposed
 	a.deviceEnv = NewDeviceEnvReporter(
 		func() (PairingCache, bool) {
@@ -270,6 +282,46 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.isOwnRoamingActive,
 	)
 	a.deviceEnv.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
+	a.deviceEnv.SetPhase1Providers(
+		func() string { return a.clientName },
+		func() (string, *DeviceEnvRoamingInfo) {
+			ownRoam := a.isOwnRoamingActive()
+			if a.roaming == nil {
+				gs := GuardStateLANGuard
+				mode := "direct_lan"
+				if ownRoam {
+					gs = GuardStateRoamingConnected
+					mode = "p2p"
+				}
+				return gs, &DeviceEnvRoamingInfo{TunnelActive: ownRoam, LinkMode: mode}
+			}
+			rst := a.roaming.Status()
+			gs := MapRoamingStateToGuardState(rst.State, ownRoam)
+			mode := rst.LinkMode
+			if mode == "" {
+				if gs == GuardStateLANGuard {
+					mode = "direct_lan"
+				} else if ownRoam {
+					mode = "p2p"
+				}
+			}
+			lat := rst.LinkLatencyMs
+			if lat <= 0 {
+				lat = rst.LatencyMs
+			}
+			return gs, &DeviceEnvRoamingInfo{
+				TunnelActive:  ownRoam,
+				LinkMode:      mode,
+				LinkLatencyMs: lat,
+			}
+		},
+		func() []MatchedAIProcess {
+			if a.procCatalog == nil {
+				return nil
+			}
+			return a.procCatalog.LastMatched()
+		},
+	)
 	a.roamingTunnel.SetRoamingForwardResolver(func() (string, int) {
 		if a.remoteLan == nil {
 			return "", 0
@@ -357,6 +409,12 @@ func (a *AppController) currentSettingsLocked() HelperSettings {
 		RoamingLocalProxyPort:      NormalizeRoamingLocalProxyPort(a.roamingProxyPort),
 		RoamingSplitMode:           NormalizeRoamingSplitMode(a.roamingSplitMode),
 		RoamingFailClosedEnabled:   a.roamingFailClosed,
+		AwayAIPromptDismissedUntil: func() string {
+			if a.awayAIPromptDismissedUntil.IsZero() {
+				return ""
+			}
+			return a.awayAIPromptDismissedUntil.UTC().Format(time.RFC3339)
+		}(),
 		Workspaces:                 wsCopy,
 		SavedRouters:               srCopy,
 	}
@@ -709,6 +767,9 @@ type StatusSnapshot struct {
 	ApprovalCount     int                   `json:"approval_count"`
 	LANVerified       bool                  `json:"lan_verified"`
 	LANMismatchReason string                `json:"lan_mismatch_reason,omitempty"`
+	OnCairnLAN        bool                  `json:"on_cairn_lan"`
+	RoamingAuto       bool                  `json:"roaming_auto"`
+	AwayAIPrompt      AwayAIPromptStatus    `json:"away_ai_prompt"`
 	LastToolCall      string                `json:"last_tool_call"`
 	LastSync          []McpClientSyncResult `json:"last_sync"`
 }
@@ -768,6 +829,9 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 		snap.PairedAt = creds.PairedAt
 	}
 	snap.SavedRouters = a.ListSavedRouters()
+	snap.OnCairnLAN = a.isOnCairnLAN()
+	snap.RoamingAuto = a.isRoamingAutoEnabled()
+	snap.AwayAIPrompt = a.computeAwayAIPromptSnapshot(nil)
 	return snap
 }
 
@@ -908,7 +972,7 @@ func (a *AppController) OpenPanel() {
 	u := strings.TrimSpace(a.panelURL)
 	a.mu.RUnlock()
 	if u != "" {
-		OpenURLInBrowser(strings.TrimRight(u, "/") + "/")
+		OpenPanelWindow(strings.TrimRight(u, "/") + "/")
 	}
 }
 
@@ -917,7 +981,7 @@ func (a *AppController) OpenAIDrawer() {
 	u := strings.TrimSpace(a.panelURL)
 	a.mu.RUnlock()
 	if u != "" {
-		OpenURLInBrowser(strings.TrimRight(u, "/") + "/?open=ai")
+		OpenPanelWindow(strings.TrimRight(u, "/") + "/?open=ai")
 	}
 }
 
@@ -1810,47 +1874,140 @@ func (a *AppController) probeRoamingLiveAndReevaluate() {
 	}
 }
 
-func (a *AppController) isRoamingServiceReadyForStartup() bool {
+func (a *AppController) nowTime() time.Time {
+	a.mu.RLock()
+	fn := a.awayAINowFn
+	a.mu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (a *AppController) isOnCairnLAN() bool {
+	a.mu.RLock()
+	bst := a.busState
+	a.mu.RUnlock()
+
+	if a.roaming != nil {
+		rst := a.roaming.Status()
+		switch rst.State {
+		case RoamingStateAtHomeLAN:
+			return true
+		case RoamingStateRoamingExposed, RoamingStateRoamingTunnelHome:
+			return false
+		}
+	}
+	if a.roamingTunnel != nil {
+		q := a.roamingTunnel.QuickState()
+		if q.TunnelConnected || q.TunActive {
+			return false
+		}
+	}
+	return bst == BusStateConnected
+}
+
+func (a *AppController) isRoamingAutoEnabled() bool {
+	a.mu.RLock()
+	autoOn := a.roamingAutoTunnel
+	tunOn := a.roamingTunMode
+	a.mu.RUnlock()
+
+	svcInstalled := false
 	if queryRoamingServiceSCMStatusFn != nil {
-		scm := queryRoamingServiceSCMStatusFn()
-		if scm.Installed && (scm.State == "running" || scm.State == "start_pending") && scm.BinaryMatches {
+		svcInstalled = queryRoamingServiceSCMStatusFn().Installed
+	}
+	return svcInstalled && autoOn && tunOn
+}
+
+func (a *AppController) isRoamingConnected() bool {
+	if a.roamingTunnel != nil {
+		q := a.roamingTunnel.QuickState()
+		if q.TunnelConnected || q.TunActive {
+			return true
+		}
+	}
+	if a.remoteLan != nil {
+		if st := a.remoteLan.StatusSnapshot(); st.ActiveRouter != nil {
 			return true
 		}
 	}
 	return false
 }
 
-// MaybePromptStartupRoamingInstall displays a one-shot native Windows confirmation dialog
-// on manual double-click launch when CairnRoamingSvc is not installed or not running.
-// Silent launches (--silent), already-running services, and repeated invocations never prompt.
-func (a *AppController) MaybePromptStartupRoamingInstall(silent bool) StartupRoamingPromptOutcome {
-	if silent {
-		return StartupPromptSkippedSilent
-	}
-	if a.isRoamingServiceReadyForStartup() {
-		return StartupPromptSkippedRunning
-	}
-	if !a.startupRoamingPrompted.CompareAndSwap(false, true) {
-		return StartupPromptSkippedAlready
-	}
-	promptFn := promptStartupRoamingInstallFn
-	if promptFn == nil || !promptFn(StartupRoamingPromptTitle, StartupRoamingPromptBody) {
-		return StartupPromptDeclined
-	}
-	_, err := a.InstallRoamingService()
-	if err == nil {
-		a.mu.RLock()
-		tray := a.tray
-		a.mu.RUnlock()
-		if tray != nil {
-			tray.RequestUpdate(AppNameCN, "已开启出差防抢跑护航服务，离家或休眠唤醒将自动保护 AI 账号。")
+func (a *AppController) computeAwayAIPromptSnapshot(matchedOverride []MatchedAIProcess) AwayAIPromptStatus {
+	a.mu.RLock()
+	hasPaired := (a.creds != nil && strings.TrimSpace(a.creds.McpToken) != "") || len(a.savedRouters) > 0
+	routerIP := a.routerIP
+	dismissedUntil := a.awayAIPromptDismissedUntil
+	appOvr := a.awayAIDetectedAppOvr
+	a.mu.RUnlock()
+
+	appName := strings.TrimSpace(appOvr)
+	if appName == "" {
+		matched := matchedOverride
+		if matched == nil && a.preflight != nil {
+			matched = a.preflight.Status().MatchedApps
 		}
-		return StartupPromptInstallSucceeded
+		appName = PickOverseasAIAppName(matched)
 	}
-	if errors.Is(err, ErrRoamingServiceElevationCancelled) {
-		return StartupPromptInstallCancelled
+
+	return ComputeAwayAIPrompt(AwayAIPromptInput{
+		Now:                a.nowTime(),
+		HasPairedRouter:    hasPaired,
+		RouterIP:           routerIP,
+		OnCairnLAN:         a.isOnCairnLAN(),
+		RoamingConnected:   a.isRoamingConnected(),
+		RoamingAutoEnabled: a.isRoamingAutoEnabled(),
+		DetectedAIAppName:  appName,
+		DismissedUntil:     dismissedUntil,
+	})
+}
+
+// EvaluateAwayAIPrompt evaluates the away-from-LAN AI prompt state and emits a one-shot
+// tray notification (with 24h anti-spam cooldown) on false -> true transitions.
+func (a *AppController) EvaluateAwayAIPrompt(matched []MatchedAIProcess) AwayAIPromptStatus {
+	st := a.computeAwayAIPromptSnapshot(matched)
+	now := a.nowTime()
+
+	shouldNotify := false
+	a.mu.Lock()
+	prevActive := a.awayAIPromptWasActive
+	a.awayAIPromptWasActive = st.Active
+	if st.Active && !prevActive {
+		if a.awayAIPromptLastNotifiedAt.IsZero() || now.Sub(a.awayAIPromptLastNotifiedAt) >= AwayAIPromptDismissCooldown {
+			a.awayAIPromptLastNotifiedAt = now
+			shouldNotify = true
+		}
 	}
-	return StartupPromptInstallFailed
+	muted := a.muteNotif
+	tray := a.tray
+	a.mu.Unlock()
+
+	if shouldNotify && !muted && tray != nil {
+		tray.RequestUpdate(
+			fmt.Sprintf("检测到正在使用 %s", st.AppName),
+			"已离开成蹊网络，建议打开助手开启「安全回连」保护账号固定出口 IP。",
+		)
+	}
+	return st
+}
+
+// DismissAwayAIPrompt suppresses the away-from-LAN AI prompt for 24 hours (memory + disk).
+func (a *AppController) DismissAwayAIPrompt() (AwayAIPromptStatus, error) {
+	until := a.nowTime().Add(AwayAIPromptDismissCooldown).UTC()
+	a.mu.Lock()
+	a.awayAIPromptDismissedUntil = until
+	a.awayAIPromptWasActive = false
+	sPath := a.settingsPath
+	settings := a.currentSettingsLocked()
+	a.mu.Unlock()
+
+	var saveErr error
+	if strings.TrimSpace(sPath) != "" {
+		saveErr = SaveHelperSettingsAt(sPath, settings)
+	}
+	return a.computeAwayAIPromptSnapshot(nil), saveErr
 }
 
 func (a *AppController) InstallRoamingService() (RoamingTunnelStatus, error) {
@@ -2019,16 +2176,6 @@ func (a *AppController) GetEnvStatusWithRegion(ctx context.Context, regionOverri
 	return GetEnvSyncStatusWithOptions(ctx, ip, port, creds, useRegion, a.isOnCairnLAN())
 }
 
-func (a *AppController) isOnCairnLAN() bool {
-	if a.roaming != nil && a.roaming.Status().State == RoamingStateAtHomeLAN {
-		return true
-	}
-	a.mu.RLock()
-	bst := a.busState
-	a.mu.RUnlock()
-	return bst == BusStateConnected
-}
-
 func (a *AppController) IsPanelForeground() bool {
 	a.mu.RLock()
 	p := a.panel
@@ -2083,6 +2230,13 @@ func (a *AppController) RepairEnvProxy() (RepairActionResult, error) {
 		return RepairActionResult{OK: false, Action: "repair_env_proxy"}, fmt.Errorf("修复模块未初始化")
 	}
 	return a.repair.RepairEnvProxy()
+}
+
+func (a *AppController) RepairDNSAuto() (RepairActionResult, error) {
+	if a.repair == nil {
+		return RepairActionResult{OK: false, Action: "repair_dns"}, fmt.Errorf("修复模块未初始化")
+	}
+	return a.repair.RepairDNSAuto()
 }
 
 func (a *AppController) RestoreRepairBackup() (RepairActionResult, error) {

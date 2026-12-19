@@ -272,9 +272,14 @@ func LookupARPMACForIP(ipStr string) string {
 	return ""
 }
 
-// isGlobalPublicIPv6 returns true if ip is a non-loopback, non-link-local, non-ULA global unicast IPv6 address.
+// isGlobalPublicIPv6 returns true if ip is a public global unicast IPv6 address in 2000::/3
+// (non-loopback, non-link-local, non-ULA).
 func isGlobalPublicIPv6(ip net.IP) bool {
 	if ip == nil || ip.To4() != nil {
+		return false
+	}
+	ip16 := ip.To16()
+	if len(ip16) != net.IPv6len {
 		return false
 	}
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
@@ -284,7 +289,8 @@ func isGlobalPublicIPv6(ip net.IP) bool {
 	if ip.IsPrivate() {
 		return false
 	}
-	return ip.IsGlobalUnicast()
+	// Strictly match global unicast 2000::/3 (top 3 bits == 001).
+	return ip16[0]&0xe0 == 0x20 && ip.IsGlobalUnicast()
 }
 
 // DetectIPv6DirectLeak checks local active non-tunnel network interfaces for global unicast IPv6 addresses.

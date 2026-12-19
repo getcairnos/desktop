@@ -39,7 +39,12 @@ const panelScriptHTML = `<script>
     aiMessages: [],
     roamingSvcBusy: false,
     roamingSvcInstalled: false,
-    roamingSvcRunning: false
+    roamingSvcRunning: false,
+    onCairnLan: false,
+    roamingAuto: false,
+    roamingConnected: false,
+    roamingCardManualExpanded: false,
+    awayAIPrompt: null
   };
 
   var THEME_ICONS = {
@@ -126,6 +131,10 @@ const panelScriptHTML = `<script>
       if (state.riskDrawerOpen) closeRiskDrawer();
       if (state.aiOpen) closeAIDrawer();
       setActiveTab('connect', true);
+      if (url === '#popoverRoamingCard') {
+        state.roamingCardManualExpanded = true;
+        updateRoamingCardVisibility();
+      }
       var target = document.getElementById(url.slice(1));
       if (target && target.scrollIntoView) {
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -186,7 +195,7 @@ const panelScriptHTML = `<script>
       var actions = r.active
         ? '<span class="pill ok">当前</span>'
         : '<button type="button" class="btn btn-xs" data-router-switch="' + id + '">切换</button>'
-          + '<button type="button" class="btn btn-xs btn-ghost-danger" data-router-del="' + id + '">删除</button>';
+          + '<button type="button" class="btn btn-xs" data-router-del="' + id + '">移除</button>';
       return '<div class="compact-row' + (r.active ? ' active' : '') + '">'
         + '<span class="row-dot' + (r.active ? ' on' : '') + '"></span>'
         + '<span class="row-name" title="' + name + '">' + name + '</span>'
@@ -299,9 +308,15 @@ const panelScriptHTML = `<script>
     $('routerDisplayName').textContent = snap.router_ip ? ('成蹊路由器 (' + snap.router_ip + ')') : '成蹊路由器';
     var subText = '';
     if (busSt === 'connected') {
-      subText = snap.bus_detail || '已安全连接至成蹊路由器';
+      subText = '已就绪，正常使用即可（关闭窗口会在右下角安静运行）';
+    } else if (busSt === 'connecting' || snap.pairing) {
+      subText = snap.pair_message || '正在连接成蹊路由器，请稍候...';
+    } else if (busSt === 'auth_expired') {
+      subText = '连接凭证已失效，请重新连接成蹊路由器';
     } else {
-      subText = snap.pair_message || snap.bus_detail || (state.paired ? '已配对，等待链路就绪' : '输入管理员提供的 6 位配对码或接入码即可接入');
+      subText = state.paired
+        ? '暂未连上路由器，请确认已接入成蹊网络或点击下方重连'
+        : '尚未连接成蹊路由器，点击下方按钮一键连接';
     }
     $('routerStatusSub').textContent = subText;
     $('routerStatusSub').title = subText;
@@ -319,8 +334,9 @@ const panelScriptHTML = `<script>
 
     renderSavedRouters(snap.saved_routers || []);
 
+    var needConnectCta = (!state.paired || busSt === 'disconnected' || busSt === 'auth_expired') && !snap.pairing && busSt !== 'connecting';
     var pairBox = $('pairDrawerCard');
-    var showPair = (!state.paired && !snap.pairing && busSt !== 'connecting') || busSt === 'auth_expired' || state.pairExpandedManual;
+    var showPair = state.pairExpandedManual || busSt === 'auth_expired';
     if (pairBox) {
       var wasHidden = pairBox.classList.contains('hidden');
       pairBox.className = showPair ? 'pair-box' : 'pair-box hidden';
@@ -328,10 +344,23 @@ const panelScriptHTML = `<script>
         discoverLanRoutersInto($('pairDiscoverRow'), $('pairRouterIpInput'), false);
       }
     }
+    var ctaRow = $('routerConnectCtaRow');
+    if (ctaRow) {
+      ctaRow.className = (needConnectCta && !showPair) ? 'connect-cta-row' : 'connect-cta-row hidden';
+    }
     var toggleBtn = $('btnTogglePairBox');
     if (toggleBtn) {
       toggleBtn.textContent = showPair ? '收起' : '切换/接入';
     }
+
+    if (typeof snap.on_cairn_lan === 'boolean') {
+      state.onCairnLan = snap.on_cairn_lan;
+    }
+    if (typeof snap.roaming_auto === 'boolean') {
+      state.roamingAuto = snap.roaming_auto;
+    }
+    renderAwayAIPrompt(snap.away_ai_prompt || null);
+    updateRoamingCardVisibility();
 
     var chkAuto = $('chkAutoStart');
     if (chkAuto) chkAuto.checked = !!snap.auto_start;
@@ -664,6 +693,53 @@ const panelScriptHTML = `<script>
     btnsEl.innerHTML = btns.join('');
   }
 
+  function renderAwayAIPrompt(prompt) {
+    state.awayAIPrompt = prompt || null;
+    var card = $('awayAIPromptCard');
+    var titleEl = $('awayAIPromptTitle');
+    var descEl = $('awayAIPromptDesc');
+    if (!card) return;
+    if (!prompt || !prompt.active) {
+      card.className = 'away-ai-card hidden';
+      return;
+    }
+    var appName = String(prompt.app_name || '海外 AI 工具');
+    if (titleEl) {
+      titleEl.textContent = '检测到你已离开成蹊网络，正在使用 ' + appName;
+    }
+    if (descEl) {
+      descEl.textContent = prompt.message || '为避免出口 IP 变化触发账号风控，是否开启「安全回连」经成蹊路由器安全访问？';
+    }
+    card.className = 'away-ai-card';
+  }
+
+  function updateRoamingCardVisibility() {
+    var card = $('popoverRoamingCard');
+    var toggle = $('roamingCollapseToggle');
+    var toggleText = $('roamingCollapseToggleText');
+    if (!card) return;
+    var hasRlNodes = !!(state.rlSnap && Array.isArray(state.rlSnap.routers) && state.rlSnap.routers.length > 0);
+    var shouldCollapse = !!(state.onCairnLan && !state.roamingAuto && !hasRlNodes && !state.roamingConnected);
+    if (shouldCollapse) {
+      if (toggle) {
+        toggle.className = 'roaming-collapse-link';
+        toggle.setAttribute('aria-expanded', state.roamingCardManualExpanded ? 'true' : 'false');
+      }
+      if (toggleText) {
+        toggleText.textContent = state.roamingCardManualExpanded
+          ? '需要出差 / 离家连回本网络？ ▾'
+          : '需要出差 / 离家连回本网络？ ▸';
+      }
+      card.className = state.roamingCardManualExpanded ? 'section-card' : 'section-card hidden';
+    } else {
+      if (toggle) {
+        toggle.className = 'roaming-collapse-link hidden';
+        toggle.setAttribute('aria-expanded', 'true');
+      }
+      card.className = 'section-card';
+    }
+  }
+
   function renderRoaming(st) {
     if (!st) return;
     if (st.local_entry_url || st.unified_entry_url) {
@@ -671,8 +747,11 @@ const panelScriptHTML = `<script>
     } else {
       state.optimalAdminUrl = '';
     }
+    var roamingAutoActive = !!(st.service_installed && st.tun_mode_enabled && st.auto_tunnel_enabled);
     var chk = $('chkRoamingAuto');
-    if (chk) chk.checked = !!(st.tun_mode_enabled || st.auto_tunnel_enabled);
+    if (chk) chk.checked = roamingAutoActive;
+    state.roamingAuto = roamingAutoActive;
+    state.roamingConnected = !!(st.tunnel_connected || st.tun_active);
 
     var pill = $('roamingStatePill');
     var sub = $('roamingServiceSub');
@@ -680,6 +759,11 @@ const panelScriptHTML = `<script>
     var isDegradedNoTun = !isFullTun && !!(st.tun_degraded || st.mode === 'tunnel' || (st.tunnel_connected && !st.tun_active) || (st.tunnel_running && !st.tun_active && st.mode !== 'connecting'));
     var isConnecting = st.mode === 'connecting';
     var isHomeLan = !!(st.in_home_lan || st.mode === 'direct_lan' || st.roaming_state === 'at_home_lan');
+    if (isHomeLan) {
+      state.onCairnLan = true;
+    } else if (st.roaming_state === 'roaming_exposed' || st.roaming_state === 'roaming_tunnel_home') {
+      state.onCairnLan = false;
+    }
     var prevDegraded = state.tunDegraded;
     state.tunDegraded = isDegradedNoTun;
 
@@ -748,9 +832,11 @@ const panelScriptHTML = `<script>
       btnUninstallSvc.className = st.service_installed ? 'btn btn-xs btn-ghost-danger' : 'btn btn-xs btn-ghost-danger hidden';
       if (!state.roamingSvcBusy) {
         btnUninstallSvc.disabled = false;
-        btnUninstallSvc.textContent = '停用清理';
+        btnUninstallSvc.textContent = '停用并卸载';
       }
     }
+
+    updateRoamingCardVisibility();
 
     if (prevDegraded !== state.tunDegraded && (state.lanDevices.length > 0 || state.otherDevices.length > 0)) {
       renderLanDevices(state.lanDevices, state.otherDevices, '', state.lanDevicesHintText);
@@ -1048,20 +1134,7 @@ const panelScriptHTML = `<script>
       setHint($('rlHintText'), snap.notice, snap.noticeLevel || snap.notice_level || '');
     }
     updateHeaderConnTooltip();
-  }
-
-  function renderComputeBadge(st) {
-    var el = $('rlComputeBadge');
-    if (!el || !st) return;
-    if (st.authorized || st.running) {
-      el.textContent = '算力：已就绪';
-      el.title = '算力共享：已就绪';
-      el.className = 'rl-meta ok';
-    } else {
-      el.textContent = '算力：待开启';
-      el.title = '算力共享：待开启';
-      el.className = 'rl-meta';
-    }
+    updateRoamingCardVisibility();
   }
 
   async function refreshSecurityAndRepair() {
@@ -1094,10 +1167,6 @@ const panelScriptHTML = `<script>
     try {
       var rl = await apiJSON('/api/remote-lan/status');
       renderRemoteLan(rl.data);
-    } catch (_) {}
-    try {
-      var cg = await apiJSON('/api/compute/status');
-      renderComputeBadge(cg.data);
     } catch (_) {}
     try {
       var r = await apiJSON('/api/roaming-service/status');
@@ -1381,10 +1450,17 @@ const panelScriptHTML = `<script>
   $('btnTogglePairBox').addEventListener('click', function () {
     state.pairExpandedManual = !state.pairExpandedManual;
     var box = $('pairDrawerCard');
-    var hidden = box.classList.contains('hidden');
-    box.className = hidden ? 'pair-box' : 'pair-box hidden';
-    this.textContent = hidden ? '收起' : '切换/接入';
-    if (hidden) {
+    var willShow = box.classList.contains('hidden');
+    box.className = willShow ? 'pair-box' : 'pair-box hidden';
+    this.textContent = willShow ? '收起' : '切换/接入';
+    var ctaRow = $('routerConnectCtaRow');
+    if (ctaRow) {
+      var snap = state.statusSnap || {};
+      var busSt = String(snap.bus_state || 'disconnected');
+      var needCta = (!state.paired || busSt === 'disconnected' || busSt === 'auth_expired') && !snap.pairing && busSt !== 'connecting';
+      ctaRow.className = (needCta && !willShow) ? 'connect-cta-row' : 'connect-cta-row hidden';
+    }
+    if (willShow) {
       discoverLanRoutersInto($('pairDiscoverRow'), $('pairRouterIpInput'), false);
     }
   });
@@ -1581,16 +1657,17 @@ const panelScriptHTML = `<script>
   async function runRoamingServiceAction(action, triggerBtn, busyLabel, restoreLabel) {
     if (state.roamingSvcBusy) return false;
     state.roamingSvcBusy = true;
-    var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('chkRoamingAuto')];
+    var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('chkRoamingAuto'), $('btnAwayAIEnable')];
     for (var i = 0; i < allBtns.length; i++) {
       if (allBtns[i]) allBtns[i].disabled = true;
     }
     if (triggerBtn && busyLabel) triggerBtn.textContent = busyLabel;
     var endpoint = action === 'uninstall' ? '/api/roaming-service/uninstall' : '/api/roaming-service/install';
     var waitHint = action === 'uninstall'
-      ? '请在系统管理员授权弹窗中点「是」，正在停用并清理护航服务...'
+      ? '请在系统管理员授权弹窗中点「是」，正在停用并卸载护航服务...'
       : '请在系统管理员授权弹窗中点「是」，正在自动开启护航服务...';
-    setHint($('ucHintText'), waitHint, '');
+    var hintEl = state.activeTab === 'settings' ? $('settingsHint') : $('ucHintText');
+    setHint(hintEl, waitHint, '');
     var scheduledRefresh = false;
     var succeeded = false;
     try {
@@ -1603,17 +1680,17 @@ const panelScriptHTML = `<script>
       }
       if (res.ok) {
         succeeded = true;
-        var okMsg = (res.data && res.data.message) || (action === 'uninstall' ? '已停用并清理护航服务。' : '护航服务已开启！');
-        setHint($('ucHintText'), okMsg, 'ok');
+        var okMsg = (res.data && res.data.message) || (action === 'uninstall' ? '已停用并卸载护航服务。' : '护航服务已开启！');
+        setHint(hintEl, okMsg, 'ok');
         scheduledRefresh = true;
         setTimeout(refreshAll, 800);
       } else if (res.data && res.data.cancelled) {
-        setHint($('ucHintText'), res.data.error || '你取消了系统管理员授权，未做任何改动', '');
+        setHint(hintEl, res.data.error || '你取消了系统管理员授权，未做任何改动', '');
       } else {
-        setHint($('ucHintText'), (res.data && res.data.error) || '操作未完成，请重试', 'err');
+        setHint(hintEl, (res.data && res.data.error) || '操作未完成，请重试', 'err');
       }
     } catch (e) {
-      setHint($('ucHintText'), '操作失败：' + e.message, 'err');
+      setHint(hintEl, '操作失败：' + e.message, 'err');
     } finally {
       state.roamingSvcBusy = false;
       for (var j = 0; j < allBtns.length; j++) {
@@ -1635,7 +1712,54 @@ const panelScriptHTML = `<script>
 
   if ($('btnUninstallRoamingSvc')) {
     $('btnUninstallRoamingSvc').addEventListener('click', function () {
-      runRoamingServiceAction('uninstall', this, '清理中...', '停用清理');
+      runRoamingServiceAction('uninstall', this, '卸载中...', '停用并卸载');
+    });
+  }
+
+  if ($('btnQuickConnectRouter')) {
+    $('btnQuickConnectRouter').addEventListener('click', function () {
+      state.pairExpandedManual = true;
+      var pairBox = $('pairDrawerCard');
+      if (pairBox) pairBox.className = 'pair-box';
+      var ctaRow = $('routerConnectCtaRow');
+      if (ctaRow) ctaRow.className = 'connect-cta-row hidden';
+      var toggleBtn = $('btnTogglePairBox');
+      if (toggleBtn) toggleBtn.textContent = '收起';
+      discoverLanRoutersInto($('pairDiscoverRow'), $('pairRouterIpInput'), false);
+      var ipInput = $('pairRouterIpInput');
+      if (ipInput) ipInput.focus();
+    });
+  }
+
+  if ($('roamingCollapseToggle')) {
+    $('roamingCollapseToggle').addEventListener('click', function () {
+      state.roamingCardManualExpanded = !state.roamingCardManualExpanded;
+      updateRoamingCardVisibility();
+    });
+  }
+
+  if ($('btnAwayAIEnable')) {
+    $('btnAwayAIEnable').addEventListener('click', function () {
+      runRoamingServiceAction('install', this, '开启中...', '一键开启安全回连');
+    });
+  }
+
+  if ($('btnAwayAIDismiss')) {
+    $('btnAwayAIDismiss').addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      try {
+        var res = await apiJSON('/api/roaming/away-prompt/dismiss', { method: 'POST' });
+        if (res.ok && res.data && res.data.status) {
+          renderStatus(res.data.status);
+        } else {
+          renderAwayAIPrompt({ active: false });
+        }
+      } catch (_) {
+        renderAwayAIPrompt({ active: false });
+      } finally {
+        btn.disabled = false;
+      }
     });
   }
 

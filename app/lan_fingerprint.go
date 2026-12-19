@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 )
@@ -8,9 +11,10 @@ import (
 // LANFingerprintResult captures the outcome of three-factor home LAN verification:
 // Factor 1: Gateway IP matches home router IP/subnet
 // Factor 2: Local ARP table MAC for gateway IP matches recorded home router MAC
-// Factor 3: Router /api/session or /api/ai-butler/roaming-profile gateway_id matches recorded home gateway_id
+// Factor 3: Router /api/session or /api/pairing/router-identity gateway_id + HMAC-SHA256 challenge
 type LANFingerprintResult struct {
 	Verified           bool   `json:"lan_verified"`
+	ChallengeVerified  bool   `json:"lan_challenge_verified"`
 	MismatchReason     string `json:"lan_mismatch_reason,omitempty"`
 	ExpectedGatewayIP  string `json:"expected_gateway_ip,omitempty"`
 	ObservedGatewayIP  string `json:"observed_gateway_ip,omitempty"`
@@ -18,6 +22,45 @@ type LANFingerprintResult struct {
 	ObservedGatewayMAC string `json:"observed_gateway_mac,omitempty"`
 	ExpectedGatewayID  string `json:"expected_gateway_id,omitempty"`
 	ObservedGatewayID  string `json:"observed_gateway_id,omitempty"`
+}
+
+// ComputeRouterIdentityHMAC computes hex(HMAC-SHA256(token, routerID + "|" + nonce)).
+func ComputeRouterIdentityHMAC(token, routerID, nonce string) string {
+	mac := hmac.New(sha256.New, []byte(strings.TrimSpace(token)))
+	mac.Write([]byte(strings.TrimSpace(routerID) + "|" + strings.TrimSpace(nonce)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyRouterIdentityChallenge verifies the router's HMAC-SHA256 challenge-response using
+// constant-time hmac.Equal comparison, preventing same-IP rogue/hotel gateways from spoofing
+// the paired home Cairn router.
+func VerifyRouterIdentityChallenge(token, expectedRouterID, observedRouterID, nonce, observedHMAC string) (bool, string) {
+	tok := strings.TrimSpace(token)
+	n := strings.TrimSpace(nonce)
+	expID := strings.TrimSpace(expectedRouterID)
+	obsID := strings.TrimSpace(observedRouterID)
+	obsHex := strings.ToLower(strings.TrimSpace(observedHMAC))
+
+	if tok == "" || n == "" {
+		return false, "hmac_challenge_invalid_input: 缺少配对令牌或随机挑战值"
+	}
+	if obsID == "" {
+		return false, "hmac_challenge_missing_router_id: 路由器身份响应缺少 router_id"
+	}
+	if expID != "" && !strings.EqualFold(expID, obsID) {
+		return false, fmt.Sprintf("gateway_id_mismatch: 网关身份 ID 不匹配（期望 %s，当前 %s），疑似接入其他路由器", expID, obsID)
+	}
+	if obsHex == "" {
+		return false, "hmac_challenge_missing_signature: 路由器身份响应缺少 HMAC 签名"
+	}
+
+	expectedHex := ComputeRouterIdentityHMAC(tok, obsID, n)
+	expBytes, err1 := hex.DecodeString(expectedHex)
+	obsBytes, err2 := hex.DecodeString(obsHex)
+	if err1 != nil || err2 != nil || len(obsBytes) == 0 || !hmac.Equal(expBytes, obsBytes) {
+		return false, "hmac_challenge_failed: 路由器 HMAC-SHA256 身份挑战校验失败，疑似同网段伪造网关"
+	}
+	return true, ""
 }
 
 // VerifyThreeFactorLANFingerprint checks whether the current network is genuinely the paired home
@@ -29,6 +72,32 @@ func VerifyThreeFactorLANFingerprint(
 	observedARPMAC string,
 	observedGatewayID string,
 	lanReachable bool,
+) LANFingerprintResult {
+	return VerifyThreeFactorLANFingerprintWithChallenge(
+		home,
+		homeLANIP,
+		localGateways,
+		observedARPMAC,
+		observedGatewayID,
+		lanReachable,
+		false,
+		false,
+		"",
+	)
+}
+
+// VerifyThreeFactorLANFingerprintWithChallenge performs the full three-factor check and enforces
+// the mandatory HMAC-SHA256 challenge result whenever the router identity endpoint was probed.
+func VerifyThreeFactorLANFingerprintWithChallenge(
+	home *RoamingHomeProfile,
+	homeLANIP string,
+	localGateways []string,
+	observedARPMAC string,
+	observedGatewayID string,
+	lanReachable bool,
+	challengeAttempted bool,
+	challengeOK bool,
+	challengeReason string,
 ) LANFingerprintResult {
 	expectedIP := strings.TrimSpace(homeLANIP)
 	var expectedMAC, expectedID string
@@ -89,6 +158,16 @@ func VerifyThreeFactorLANFingerprint(
 		res.Verified = false
 		res.MismatchReason = fmt.Sprintf("gateway_id_mismatch: 网关身份 ID 不匹配（期望 %s，当前 %s），疑似接入其他路由器", expectedID, obsID)
 		return res
+	}
+
+	// Factor 3b: Mandatory cryptographic HMAC-SHA256 challenge when router identity endpoint responded.
+	if challengeAttempted {
+		res.ChallengeVerified = challengeOK
+		if !challengeOK {
+			res.Verified = false
+			res.MismatchReason = firstNonEmptyStr(strings.TrimSpace(challengeReason), "hmac_challenge_failed: 路由器 HMAC-SHA256 身份挑战校验失败，疑似同网段伪造网关")
+			return res
+		}
 	}
 
 	res.Verified = true

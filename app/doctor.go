@@ -137,16 +137,32 @@ func readRegistryEnv(root uintptr, subkey, name string) string {
 	return ""
 }
 
+func lookupProcessEnvCaseInsensitive(name string) string {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv(strings.ToLower(name))); v != "" {
+		return v
+	}
+	for _, kv := range os.Environ() {
+		if idx := strings.IndexByte(kv, '='); idx > 0 {
+			if strings.EqualFold(kv[:idx], name) {
+				if val := strings.TrimSpace(kv[idx+1:]); val != "" {
+					return val
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func CheckEnvProxy() EnvProxyCheck {
 	names := []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
 	out := EnvProxyCheck{
 		Variables: []EnvProxyVar{},
 	}
 	for _, name := range names {
-		procVal := strings.TrimSpace(os.Getenv(name))
-		if procVal == "" {
-			procVal = strings.TrimSpace(os.Getenv(strings.ToLower(name)))
-		}
+		procVal := lookupProcessEnvCaseInsensitive(name)
 		userVal := readRegistryEnv(hkeyCurrentUser, `Environment`, name)
 		machVal := readRegistryEnv(hkeyLocalMachine, `SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, name)
 		if procVal != "" || userVal != "" || machVal != "" {
@@ -301,9 +317,78 @@ type LocalOSConflictSnapshot struct {
 	DefaultGateways      []string              `json:"default_gateways"`
 	DNSServers           []string              `json:"dns_servers"`
 	DNSBypass            bool                  `json:"dns_bypass"`
+	DoHBypass            bool                  `json:"doh_bypass"`
+	DoHServers           []string              `json:"doh_servers,omitempty"`
 	IPv6DirectLeak       bool                  `json:"ipv6_direct_leak"`
 	IPv6GlobalAddrs      []string              `json:"ipv6_global_addrs,omitempty"`
 	AnyConflict          bool                  `json:"any_conflict"`
+}
+
+// WindowsDoHCheck captures Windows DNS-over-HTTPS policy & per-interface DoH settings.
+type WindowsDoHCheck struct {
+	EnableAutoDoh       uint32   `json:"enable_auto_doh"`
+	InterfaceDoHServers []string `json:"interface_doh_servers,omitempty"`
+	HasBypass           bool     `json:"has_bypass"`
+}
+
+// EvaluateWindowsDoHBypass returns true when connected to a Cairn router and Windows DoH policy
+// (EnableAutoDoh >= 2) or per-interface DohFlags targeting non-router DNS servers could bypass
+// the router's smart DNS split-routing.
+func EvaluateWindowsDoHBypass(connected bool, routerIP string, enableAutoDoh uint32, interfaceDoHServers []string) bool {
+	if !connected {
+		return false
+	}
+	if enableAutoDoh >= 2 {
+		return true
+	}
+	rip := strings.TrimSpace(routerIP)
+	for _, srv := range interfaceDoHServers {
+		s := strings.TrimSpace(srv)
+		if s == "" {
+			continue
+		}
+		if rip == "" || !strings.EqualFold(s, rip) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckWindowsDoHBypass inspects HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\EnableAutoDoh
+// and per-interface DohInterfaceSettings\Doh\*\DohFlags (read-only, zero network calls).
+func CheckWindowsDoHBypass(connected bool, routerIP string) WindowsDoHCheck {
+	const dnscacheParams = `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters`
+	const ifaceParamsRoot = `SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters`
+
+	var res WindowsDoHCheck
+	if v, ok, err := regReadDword(hkeyLocalMachine, dnscacheParams, "EnableAutoDoh"); err == nil && ok {
+		res.EnableAutoDoh = v
+	}
+
+	seen := make(map[string]struct{})
+	if guids, err := regEnumSubkeys(hkeyLocalMachine, ifaceParamsRoot); err == nil {
+		for _, guid := range guids {
+			dohRoot := ifaceParamsRoot + `\` + guid + `\DohInterfaceSettings\Doh`
+			servers, err := regEnumSubkeys(hkeyLocalMachine, dohRoot)
+			if err != nil {
+				continue
+			}
+			for _, srv := range servers {
+				if flags, ok, err := regReadDword(hkeyLocalMachine, dohRoot+`\`+srv, "DohFlags"); err == nil && ok && flags > 0 {
+					s := strings.TrimSpace(srv)
+					if s != "" {
+						if _, exists := seen[s]; !exists {
+							seen[s] = struct{}{}
+							res.InterfaceDoHServers = append(res.InterfaceDoHServers, s)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	res.HasBypass = EvaluateWindowsDoHBypass(connected, routerIP, res.EnableAutoDoh, res.InterfaceDoHServers)
+	return res
 }
 
 // ParseWinHTTPSettingsBinary parses HKLM\...\Internet Settings\Connections\WinHttpSettings (REG_BINARY).
@@ -416,11 +501,12 @@ func CollectLocalOSConflicts(routerIP string, connected bool, ownRoamingActive b
 	conflictingVPN := FilterConflictingVPNAdapters(netSnap.Adapters, ownRoamingActive)
 	hostsCheck := CheckHostsFile("")
 	hostsDomains := extractUniqueHostsDomains(hostsCheck)
-	dnsBypass := EvaluateDNSBypass(connected, routerIP, netSnap.DNSServers)
+	dohCheck := CheckWindowsDoHBypass(connected, routerIP)
+	dnsBypass := EvaluateDNSBypass(connected, routerIP, netSnap.DNSServers) || dohCheck.HasBypass
 	ipv6Leak, ipv6Addrs := DetectIPv6DirectLeak(netSnap.Adapters)
 
 	anyConflict := sysProxy.HasConflict || winHTTP.Enabled || envProxy.HasConflict ||
-		len(conflictingVPN) > 0 || hostsCheck.HasAIOverride || dnsBypass || ipv6Leak
+		len(conflictingVPN) > 0 || hostsCheck.HasAIOverride || dnsBypass || dohCheck.HasBypass || ipv6Leak
 
 	return LocalOSConflictSnapshot{
 		SystemProxy:          sysProxy,
@@ -433,6 +519,8 @@ func CollectLocalOSConflicts(routerIP string, connected bool, ownRoamingActive b
 		DefaultGateways:      netSnap.DefaultGateways,
 		DNSServers:           netSnap.DNSServers,
 		DNSBypass:            dnsBypass,
+		DoHBypass:            dohCheck.HasBypass,
+		DoHServers:           dohCheck.InterfaceDoHServers,
 		IPv6DirectLeak:       ipv6Leak,
 		IPv6GlobalAddrs:      ipv6Addrs,
 		AnyConflict:          anyConflict,

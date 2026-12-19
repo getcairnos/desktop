@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	DefaultDeviceEnvReportInterval     = 30 * time.Second
+	DefaultDeviceEnvReportInterval     = 60 * time.Second
 	DefaultDeviceEnvAlertCooldown      = 30 * time.Minute
 	DefaultDeviceEnvMinTriggerInterval = 2 * time.Second
 )
@@ -25,9 +25,57 @@ type DeviceEnvVPNAdapter struct {
 	Status      string `json:"status,omitempty"`
 }
 
+// DeviceEnvOSInfo is the structured Phase 1 OS-layer environment block (ADR-012).
+type DeviceEnvOSInfo struct {
+	IANATimezone       string   `json:"iana_timezone,omitempty"`
+	SystemLocale       string   `json:"system_locale,omitempty"`
+	DNSServers         []string `json:"dns_servers,omitempty"`
+	DNSPointsToRouter  bool     `json:"dns_points_to_router"`
+	DoHBypass          bool     `json:"doh_bypass,omitempty"`
+	IPv6PublicDetected bool     `json:"ipv6_public_detected"`
+}
+
+// DeviceEnvConflictItem is a structured OS-level conflict reported to the router state hub.
+type DeviceEnvConflictItem struct {
+	Code        string `json:"code"`
+	Severity    string `json:"severity"` // "critical" | "high" | "medium"
+	Summary     string `json:"summary"`
+	AutoFixable bool   `json:"auto_fixable"`
+}
+
+// DeviceEnvActiveAIApp is a privacy-safe summary of a detected AI desktop/IDE/CLI app.
+// Strictly contains NO command-line arguments or secrets.
+type DeviceEnvActiveAIApp struct {
+	AppID            string   `json:"app_id"`
+	DisplayName      string   `json:"display_name"`
+	EcosystemIDs     []string `json:"ecosystem_ids,omitempty"`
+	ProcessCount     int      `json:"process_count"`
+	ConnCount        int      `json:"conn_count"`
+	PreflightVerdict string   `json:"preflight_verdict,omitempty"`
+}
+
+// DeviceEnvRoamingInfo captures the host's roaming tunnel & fail-closed status.
+type DeviceEnvRoamingInfo struct {
+	TunnelActive           bool   `json:"tunnel_active"`
+	LinkMode               string `json:"link_mode,omitempty"`
+	LinkLatencyMs          int64  `json:"link_latency_ms"`
+	FailClosedBlockedCount int    `json:"fail_closed_blocked_count"`
+}
+
 // DeviceEnvSnapshot is the ADR-012 OS/desktop environment snapshot reported by CairnHelper
-// to POST /api/ai-butler/device-env on the router state hub.
+// to POST /api/host/env-snapshot (with 404 fallback to POST /api/ai-butler/device-env).
 type DeviceEnvSnapshot struct {
+	// Phase 1 structured contract fields (arch §3.4)
+	SchemaVersion int                     `json:"schema_version"`
+	ClientID      string                  `json:"client_id,omitempty"`
+	OS            string                  `json:"os,omitempty"`
+	GuardState    string                  `json:"guard_state,omitempty"`
+	OSEnv         *DeviceEnvOSInfo        `json:"os_env,omitempty"`
+	Conflicts     []DeviceEnvConflictItem `json:"conflicts,omitempty"`
+	ActiveAIApps  []DeviceEnvActiveAIApp  `json:"active_ai_apps,omitempty"`
+	Roaming       *DeviceEnvRoamingInfo   `json:"roaming,omitempty"`
+
+	// Existing flat fields preserved for full compatibility
 	DeviceIP             string                `json:"device_ip,omitempty"`
 	Hostname             string                `json:"hostname,omitempty"`
 	OSPlatform           string                `json:"os_platform,omitempty"`
@@ -162,6 +210,9 @@ type DeviceEnvReporter struct {
 	collectFn           func() DeviceEnvSnapshot
 	nowFn               func() time.Time
 	activeEntryResolver func() string
+	guardStateProvider  func() (guardState string, roaming *DeviceEnvRoamingInfo)
+	matchedAppsProvider func() []MatchedAIProcess
+	clientIDProvider    func() string
 	client              *RouterClient
 }
 
@@ -192,7 +243,31 @@ func NewDeviceEnvReporter(
 				routerIP = strings.TrimSpace(creds.RouterIP)
 			}
 		}
-		return collectLocalDeviceEnvSnapshot(routerIP, connected, getRunningApps, isOwnRoamingActive)
+		r.mu.Lock()
+		gsProv := r.guardStateProvider
+		mpProv := r.matchedAppsProvider
+		cidProv := r.clientIDProvider
+		r.mu.Unlock()
+
+		snap := collectLocalDeviceEnvSnapshot(routerIP, connected, getRunningApps, isOwnRoamingActive)
+		if cidProv != nil {
+			snap.ClientID = strings.TrimSpace(cidProv())
+		}
+		if gsProv != nil {
+			gs, roamInfo := gsProv()
+			if strings.TrimSpace(gs) != "" {
+				snap.GuardState = strings.TrimSpace(gs)
+			}
+			if roamInfo != nil {
+				snap.Roaming = roamInfo
+			}
+		}
+		if mpProv != nil {
+			if matched := mpProv(); len(matched) > 0 {
+				snap.ActiveAIApps = buildActiveAIAppsFromMatched(matched)
+			}
+		}
+		return snap
 	}
 	return r
 }
@@ -203,6 +278,122 @@ func (r *DeviceEnvReporter) SetActiveEntryResolver(fn func() string) {
 	r.mu.Lock()
 	r.activeEntryResolver = fn
 	r.mu.Unlock()
+}
+
+// SetPhase1Providers configures optional structured providers for client_id, guard_state/roaming,
+// and privacy-safe matched AI processes.
+func (r *DeviceEnvReporter) SetPhase1Providers(
+	clientIDFn func() string,
+	guardStateFn func() (string, *DeviceEnvRoamingInfo),
+	matchedAppsFn func() []MatchedAIProcess,
+) {
+	r.mu.Lock()
+	r.clientIDProvider = clientIDFn
+	r.guardStateProvider = guardStateFn
+	r.matchedAppsProvider = matchedAppsFn
+	r.mu.Unlock()
+}
+
+// MapRoamingStateToGuardState maps internal RoamingGuardManager states to Phase 1 canonical GuardState values.
+func MapRoamingStateToGuardState(roamingState string, ownRoamingActive bool) string {
+	switch strings.TrimSpace(roamingState) {
+	case RoamingStateAtHomeLAN:
+		return GuardStateLANGuard
+	case RoamingStateRoamingTunnelHome:
+		return GuardStateRoamingConnected
+	case RoamingStateRoamingExposed:
+		return GuardStateRoamingFailClosed
+	default:
+		if ownRoamingActive {
+			return GuardStateRoamingConnected
+		}
+		return GuardStateLANGuard
+	}
+}
+
+func buildActiveAIAppsFromMatched(matched []MatchedAIProcess) []DeviceEnvActiveAIApp {
+	if len(matched) == 0 {
+		return nil
+	}
+	out := make([]DeviceEnvActiveAIApp, 0, len(matched))
+	for _, m := range matched {
+		var ecos []string
+		if eco := strings.TrimSpace(m.EcosystemID); eco != "" {
+			ecos = []string{eco}
+		}
+		out = append(out, DeviceEnvActiveAIApp{
+			AppID:            m.AppID,
+			DisplayName:      firstNonEmptyStr(m.DisplayName, m.AppID),
+			EcosystemIDs:     ecos,
+			ProcessCount:     1,
+			PreflightVerdict: "safe",
+		})
+	}
+	return out
+}
+
+func buildStructuredConflicts(local LocalOSConflictSnapshot) []DeviceEnvConflictItem {
+	var out []DeviceEnvConflictItem
+	if len(local.ConflictingAdapters) > 0 {
+		names := make([]string, 0, len(local.ConflictingAdapters))
+		for _, ad := range local.ConflictingAdapters {
+			if lbl := firstNonEmptyStr(ad.Name, ad.Description); lbl != "" {
+				names = append(names, lbl)
+			}
+		}
+		out = append(out, DeviceEnvConflictItem{
+			Code:        "THIRD_PARTY_VPN_ACTIVE",
+			Severity:    "critical",
+			Summary:     fmt.Sprintf("检测到第三方虚拟网卡：%s", firstNonEmptyStr(strings.Join(names, ", "), "VPN/TUN")),
+			AutoFixable: false,
+		})
+	}
+	if local.SystemProxy.HasConflict || local.WinHTTPProxy.Enabled {
+		detail := firstNonEmptyStr(local.SystemProxy.ProxyServer, local.SystemProxy.AutoConfigURL, local.WinHTTPProxy.ProxyServer, "已启用")
+		out = append(out, DeviceEnvConflictItem{
+			Code:        "SYSTEM_PROXY_ACTIVE",
+			Severity:    "high",
+			Summary:     fmt.Sprintf("系统代理指向 %s", detail),
+			AutoFixable: local.SystemProxy.HasConflict,
+		})
+	}
+	if local.EnvProxy.HasConflict {
+		var names []string
+		for _, v := range local.EnvProxy.Variables {
+			if v.Name != "NO_PROXY" {
+				names = append(names, v.Name)
+			}
+		}
+		out = append(out, DeviceEnvConflictItem{
+			Code:        "ENV_PROXY_ACTIVE",
+			Severity:    "high",
+			Summary:     fmt.Sprintf("存在环境变量代理：%s", firstNonEmptyStr(strings.Join(names, ", "), "HTTP_PROXY/HTTPS_PROXY")),
+			AutoFixable: true,
+		})
+	}
+	if local.DNSBypass || local.DoHBypass || local.HostsFile.HasAIOverride {
+		summary := "本机 DNS 未指向成蹊路由器"
+		if local.DoHBypass {
+			summary = "本机启用了 Windows DoH 策略，可能绕过路由器智能 DNS"
+		} else if local.HostsFile.HasAIOverride {
+			summary = fmt.Sprintf("本机 hosts 覆盖 AI 域名：%s", strings.Join(local.HostsOverrideDomains, ", "))
+		}
+		out = append(out, DeviceEnvConflictItem{
+			Code:        "DNS_OR_HOSTS_BYPASS",
+			Severity:    "high",
+			Summary:     summary,
+			AutoFixable: true,
+		})
+	}
+	if local.IPv6DirectLeak {
+		out = append(out, DeviceEnvConflictItem{
+			Code:        "IPV6_PUBLIC_LEAK",
+			Severity:    "medium",
+			Summary:     "本机物理网卡存在公网 IPv6 直连地址（2000::/3）",
+			AutoFixable: false,
+		})
+	}
+	return out
 }
 
 func collectLocalDeviceEnvSnapshot(routerIP string, connected bool, getRunningApps func() []string, isOwnRoamingActive func() bool) DeviceEnvSnapshot {
@@ -222,12 +413,37 @@ func collectLocalDeviceEnvSnapshot(routerIP string, connected bool, getRunningAp
 		riskApps = append(riskApps, getRunningApps()...)
 	}
 
+	ianaTZ := mapWindowsTZToIANA(winTZ)
+	dnsPointsToRouter := connected && routerIP != "" && containsString(local.DNSServers, routerIP) && !local.DoHBypass
+	guardState := GuardStateLANGuard
+	linkMode := "direct_lan"
+	if ownRoam {
+		guardState = GuardStateRoamingConnected
+		linkMode = "p2p"
+	}
+
 	return DeviceEnvSnapshot{
+		SchemaVersion: 1,
+		OS:            runtime.GOOS,
+		GuardState:    guardState,
+		OSEnv: &DeviceEnvOSInfo{
+			IANATimezone:       ianaTZ,
+			SystemLocale:       locale,
+			DNSServers:         append([]string(nil), local.DNSServers...),
+			DNSPointsToRouter:  dnsPointsToRouter,
+			DoHBypass:          local.DoHBypass,
+			IPv6PublicDetected: local.IPv6DirectLeak,
+		},
+		Conflicts: buildStructuredConflicts(local),
+		Roaming: &DeviceEnvRoamingInfo{
+			TunnelActive: ownRoam,
+			LinkMode:     linkMode,
+		},
 		Hostname:             strings.TrimSpace(hostname),
 		OSPlatform:           runtime.GOOS,
 		OSVersion:            ReadWindowsOSVersion(),
 		OSTimezone:           winTZ,
-		OSIANATimezone:       mapWindowsTZToIANA(winTZ),
+		OSIANATimezone:       ianaTZ,
 		OSLocale:             locale,
 		DNSServers:           local.DNSServers,
 		DNSBypass:            local.DNSBypass,
@@ -322,6 +538,29 @@ func (r *DeviceEnvReporter) Snapshot() DeviceEnvSnapshot {
 	}
 	if len(r.lastSnap.ActiveRiskApps) > 0 {
 		cp.ActiveRiskApps = append([]string(nil), r.lastSnap.ActiveRiskApps...)
+	}
+	if r.lastSnap.OSEnv != nil {
+		osCopy := *r.lastSnap.OSEnv
+		if len(r.lastSnap.OSEnv.DNSServers) > 0 {
+			osCopy.DNSServers = append([]string(nil), r.lastSnap.OSEnv.DNSServers...)
+		}
+		cp.OSEnv = &osCopy
+	}
+	if len(r.lastSnap.Conflicts) > 0 {
+		cp.Conflicts = append([]DeviceEnvConflictItem(nil), r.lastSnap.Conflicts...)
+	}
+	if len(r.lastSnap.ActiveAIApps) > 0 {
+		cp.ActiveAIApps = make([]DeviceEnvActiveAIApp, len(r.lastSnap.ActiveAIApps))
+		for i, a := range r.lastSnap.ActiveAIApps {
+			cp.ActiveAIApps[i] = a
+			if len(a.EcosystemIDs) > 0 {
+				cp.ActiveAIApps[i].EcosystemIDs = append([]string(nil), a.EcosystemIDs...)
+			}
+		}
+	}
+	if r.lastSnap.Roaming != nil {
+		rCopy := *r.lastSnap.Roaming
+		cp.Roaming = &rCopy
 	}
 	return cp
 }
@@ -421,8 +660,14 @@ func (r *DeviceEnvReporter) ReportOnce(ctx context.Context) (DeviceEnvSnapshot, 
 			}
 		}
 	}
-	urlStr := rc.baseURL() + "/api/ai-butler/device-env"
+	// Prefer Phase 1 standard endpoint POST /api/host/env-snapshot; smoothly fall back to
+	// legacy /api/ai-butler/device-env when talking to older router firmware returning 404.
+	urlStr := rc.baseURL() + "/api/host/env-snapshot"
 	parsed, _, _, err := rc.doJSON(ctx, http.MethodPost, urlStr, creds.McpToken, snap, 5*time.Second)
+	if IsHTTPStatus(err, http.StatusNotFound) {
+		legacyURL := rc.baseURL() + "/api/ai-butler/device-env"
+		parsed, _, _, err = rc.doJSON(ctx, http.MethodPost, legacyURL, creds.McpToken, snap, 5*time.Second)
+	}
 
 	var routerAlerts []DeviceEnvAlertNotice
 	if err == nil && parsed != nil {

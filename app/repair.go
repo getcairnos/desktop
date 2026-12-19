@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,9 +26,17 @@ var repairEnvProxyKeys = []string{
 	"HTTP_PROXY",
 	"HTTPS_PROXY",
 	"ALL_PROXY",
+	"NO_PROXY",
 	"http_proxy",
 	"https_proxy",
 	"all_proxy",
+	"no_proxy",
+}
+
+// DNSAdapterBackup stores a physical adapter's static IPv4 DNS servers before resetting to DHCP.
+type DNSAdapterBackup struct {
+	AdapterName string   `json:"adapter_name"`
+	StaticDNS   []string `json:"static_dns,omitempty"`
 }
 
 // SystemProxyBackup stores the exact HKCU Internet Settings proxy values before repair
@@ -47,6 +58,7 @@ type RepairBackup struct {
 	BackupAt    string             `json:"backup_at"`
 	SystemProxy *SystemProxyBackup `json:"system_proxy,omitempty"`
 	EnvProxy    map[string]string  `json:"env_proxy,omitempty"`
+	DNSBackup   []DNSAdapterBackup `json:"dns_backup,omitempty"`
 }
 
 // RepairStatusResponse is returned by GET /api/repair/status.
@@ -70,6 +82,7 @@ type RepairActionResult struct {
 }
 
 // RepairOps abstracts Windows registry/OS side effects for hermetic unit testing.
+// SECURITY BOUNDARY: RepairOps MUST NEVER access or modify any IME / Keyboard Layout registry paths.
 type RepairOps interface {
 	ReadSystemProxyRaw() SystemProxyBackup
 	DisableSystemProxy() error
@@ -77,6 +90,9 @@ type RepairOps interface {
 	ReadUserEnvProxy() map[string]string
 	ClearUserEnvProxy() ([]string, error)
 	RestoreUserEnvProxy(vals map[string]string) error
+	ReadStaticDNSConfig() []DNSAdapterBackup
+	ResetDNSToDHCPAndFlush(adapters []string) ([]string, error)
+	RestoreStaticDNSConfig(adapters []DNSAdapterBackup) error
 	OpenNetworkConnectionsPanel() error
 	OpenHostsDirectory() error
 }
@@ -180,6 +196,105 @@ func (windowsRepairOps) RestoreUserEnvProxy(vals map[string]string) error {
 	return nil
 }
 
+func parseNetshStaticDNSServers(out string) []string {
+	low := strings.ToLower(out)
+	if strings.Contains(low, "dhcp") {
+		return nil
+	}
+	var servers []string
+	seen := make(map[string]struct{})
+	scanner := bufio.NewScanner(strings.NewReader(out))
+	for scanner.Scan() {
+		for _, tok := range strings.Fields(scanner.Text()) {
+			clean := strings.Trim(tok, ",;()[]")
+			ip := net.ParseIP(clean)
+			if ip != nil && ip.To4() != nil {
+				s := ip.To4().String()
+				if _, ok := seen[s]; !ok {
+					seen[s] = struct{}{}
+					servers = append(servers, s)
+				}
+			}
+		}
+	}
+	return servers
+}
+
+func (windowsRepairOps) ReadStaticDNSConfig() []DNSAdapterBackup {
+	netSnap := collectWindowsNetworkSnapshot()
+	vpn := DetectVpnAdapters(netSnap.Adapters)
+	vpnSet := make(map[string]struct{}, len(vpn.VpnTunAdapters)+1)
+	for _, a := range vpn.VpnTunAdapters {
+		vpnSet[strings.ToLower(strings.TrimSpace(a.Name))] = struct{}{}
+	}
+	vpnSet[strings.ToLower(easyTierTunDevName)] = struct{}{}
+
+	var out []DNSAdapterBackup
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	for _, ad := range netSnap.Adapters {
+		name := strings.TrimSpace(ad.Name)
+		if name == "" {
+			continue
+		}
+		if _, isVPN := vpnSet[strings.ToLower(name)]; isVPN || strings.Contains(strings.ToLower(name), "cairn") {
+			continue
+		}
+		raw, err := runHiddenCmd(ctx, "netsh", "interface", "ipv4", "show", "dnsservers", "name="+name)
+		if err != nil {
+			continue
+		}
+		if staticDNS := parseNetshStaticDNSServers(raw); len(staticDNS) > 0 {
+			out = append(out, DNSAdapterBackup{
+				AdapterName: name,
+				StaticDNS:   staticDNS,
+			})
+		}
+	}
+	return out
+}
+
+func (windowsRepairOps) ResetDNSToDHCPAndFlush(adapters []string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var applied []string
+	for _, name := range adapters {
+		n := strings.TrimSpace(name)
+		if n == "" {
+			continue
+		}
+		if _, err := runHiddenCmd(ctx, "netsh", "interface", "ipv4", "set", "dnsservers", "name="+n, "source=dhcp"); err != nil {
+			return applied, fmt.Errorf("恢复网卡 %s DNS 为自动获取失败: %w", n, err)
+		}
+		applied = append(applied, n+":DHCP")
+	}
+	_ = FlushDNS(ctx)
+	applied = append(applied, "ipconfig /flushdns")
+	return applied, nil
+}
+
+func (windowsRepairOps) RestoreStaticDNSConfig(adapters []DNSAdapterBackup) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	for _, ad := range adapters {
+		n := strings.TrimSpace(ad.AdapterName)
+		if n == "" || len(ad.StaticDNS) == 0 {
+			continue
+		}
+		if _, err := runHiddenCmd(ctx, "netsh", "interface", "ipv4", "set", "dnsservers", "name="+n, "static", ad.StaticDNS[0], "primary"); err != nil {
+			return fmt.Errorf("还原网卡 %s 主 DNS 失败: %w", n, err)
+		}
+		for i := 1; i < len(ad.StaticDNS); i++ {
+			idxArg := fmt.Sprintf("index=%d", i+1)
+			if _, err := runHiddenCmd(ctx, "netsh", "interface", "ipv4", "add", "dnsservers", "name="+n, ad.StaticDNS[i], idxArg); err != nil {
+				return fmt.Errorf("还原网卡 %s 备用 DNS 失败: %w", n, err)
+			}
+		}
+	}
+	_ = FlushDNS(ctx)
+	return nil
+}
+
 func (windowsRepairOps) OpenNetworkConnectionsPanel() error {
 	cmd := exec.Command("control.exe", "ncpa.cpl")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -235,7 +350,7 @@ func ReadRepairBackupAt(path string) (*RepairBackup, error) {
 	if err := json.Unmarshal(stripUTF8BOM(data), &b); err != nil {
 		return nil, err
 	}
-	if b.SystemProxy == nil && len(b.EnvProxy) == 0 {
+	if b.SystemProxy == nil && len(b.EnvProxy) == 0 && len(b.DNSBackup) == 0 {
 		return nil, os.ErrNotExist
 	}
 	return &b, nil
@@ -288,6 +403,15 @@ func formatRepairBackupSummary(b *RepairBackup) string {
 		}
 		sort.Strings(keys)
 		parts = append(parts, "环境变量("+strings.Join(keys, ",")+")")
+	}
+	if len(b.DNSBackup) > 0 {
+		names := make([]string, 0, len(b.DNSBackup))
+		for _, ad := range b.DNSBackup {
+			if strings.TrimSpace(ad.AdapterName) != "" {
+				names = append(names, ad.AdapterName)
+			}
+		}
+		parts = append(parts, "网卡DNS("+strings.Join(names, ",")+")")
 	}
 	return strings.Join(parts, " + ")
 }
@@ -427,8 +551,8 @@ func (m *RepairManager) RepairEnvProxy() (RepairActionResult, error) {
 		onChanged()
 	}
 
-	hasBackup := nextBackup.SystemProxy != nil || len(nextBackup.EnvProxy) > 0
-	msg := "已备份并清理用户环境变量代理（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY），新终端窗口即刻生效。"
+	hasBackup := nextBackup.SystemProxy != nil || len(nextBackup.EnvProxy) > 0 || len(nextBackup.DNSBackup) > 0
+	msg := "已备份并清理用户环境变量代理（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY），新终端窗口即刻生效。"
 	if len(cleared) == 0 {
 		msg = "未发现 HKCU 用户级环境变量代理残留（已同步清理当前进程环境）。"
 	}
@@ -443,7 +567,68 @@ func (m *RepairManager) RepairEnvProxy() (RepairActionResult, error) {
 	}, nil
 }
 
-// RestoreBackup restores previously backed-up system proxy and user environment proxy settings.
+// RepairDNSAuto backs up static IPv4 DNS settings on active physical adapters atomically (0600),
+// resets them to automatic DHCP, flushes the Windows DNS cache, and triggers an env report.
+func (m *RepairManager) RepairDNSAuto() (RepairActionResult, error) {
+	m.mu.Lock()
+	bPath := m.backupPath
+	ops := m.ops
+	onChanged := m.onChanged
+
+	curDNS := ops.ReadStaticDNSConfig()
+	existing, _ := ReadRepairBackupAt(bPath)
+	nextBackup := RepairBackup{
+		Version:  1,
+		BackupAt: time.Now().Format(time.RFC3339),
+	}
+	if existing != nil {
+		nextBackup = *existing
+		nextBackup.BackupAt = time.Now().Format(time.RFC3339)
+	}
+	adapters := make([]string, 0, len(curDNS))
+	for _, ad := range curDNS {
+		if strings.TrimSpace(ad.AdapterName) != "" {
+			adapters = append(adapters, ad.AdapterName)
+		}
+	}
+	if len(curDNS) > 0 {
+		if len(nextBackup.DNSBackup) == 0 {
+			nextBackup.DNSBackup = append([]DNSAdapterBackup(nil), curDNS...)
+		}
+		if err := SaveRepairBackupAtomic(bPath, nextBackup); err != nil {
+			m.mu.Unlock()
+			return RepairActionResult{OK: false, Action: "repair_dns"}, fmt.Errorf("原子备份静态 DNS 配置失败: %w", err)
+		}
+	}
+
+	applied, err := ops.ResetDNSToDHCPAndFlush(adapters)
+	if err != nil {
+		m.mu.Unlock()
+		return RepairActionResult{OK: false, Action: "repair_dns"}, err
+	}
+	m.mu.Unlock()
+
+	if onChanged != nil {
+		onChanged()
+	}
+
+	hasBackup := nextBackup.SystemProxy != nil || len(nextBackup.EnvProxy) > 0 || len(nextBackup.DNSBackup) > 0
+	msg := "已原子备份原静态 DNS，将网卡 DNS 恢复为自动获取（DHCP）并刷新本机 DNS 缓存，可随时一键还原。"
+	if len(adapters) == 0 {
+		msg = "未发现手动静态 DNS 覆盖，已刷新本机 DNS 缓存。"
+	}
+	return RepairActionResult{
+		OK:            true,
+		Action:        "repair_dns",
+		Message:       msg,
+		AppliedItems:  applied,
+		HasBackup:     hasBackup,
+		BackupAt:      nextBackup.BackupAt,
+		BackupSummary: formatRepairBackupSummary(&nextBackup),
+	}, nil
+}
+
+// RestoreBackup restores previously backed-up system proxy, user environment proxy, and static DNS settings.
 func (m *RepairManager) RestoreBackup() (RepairActionResult, error) {
 	m.mu.Lock()
 	bPath := m.backupPath
@@ -470,6 +655,13 @@ func (m *RepairManager) RestoreBackup() (RepairActionResult, error) {
 			return RepairActionResult{OK: false, Action: "restore"}, fmt.Errorf("还原环境变量代理失败: %w", err)
 		}
 		restored = append(restored, "用户环境变量代理")
+	}
+	if len(backup.DNSBackup) > 0 {
+		if err := ops.RestoreStaticDNSConfig(backup.DNSBackup); err != nil {
+			m.mu.Unlock()
+			return RepairActionResult{OK: false, Action: "restore"}, fmt.Errorf("还原静态 DNS 配置失败: %w", err)
+		}
+		restored = append(restored, "网卡静态 DNS")
 	}
 	_ = os.Remove(bPath)
 	m.mu.Unlock()

@@ -197,15 +197,11 @@ func main() {
 	})
 	app.SetTray(tray)
 
-	hasCached := app.LoadCacheAndConnect()
+	app.LoadCacheAndConnect()
 	if !*silent {
-		// Manual launch (double-click): prompt to enable CairnRoamingSvc if not running, then open control panel.
+		// Manual launch (double-click): open the control panel cleanly with zero intrusive dialogs or balloons.
 		go func() {
-			time.Sleep(350 * time.Millisecond)
-			if !hasCached {
-				tray.RequestUpdate(AppNameCN, "已驻留系统托盘，点击「一键连接成蹊路由器」即可完成配对。")
-			}
-			_ = app.MaybePromptStartupRoamingInstall(false)
+			time.Sleep(250 * time.Millisecond)
 			app.OpenPanel()
 		}()
 	}

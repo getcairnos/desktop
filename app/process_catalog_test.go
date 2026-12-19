@@ -16,8 +16,13 @@ func TestProcessCatalog_L1AndL2Matching(t *testing.T) {
 	procs := []RunningProcessInfo{
 		{PID: 100, ExeName: "explorer.exe"},
 		{PID: 101, ExeName: "Claude.exe"},
-		{PID: 102, ExeName: "Cursor.exe"},
-		{PID: 103, ExeName: "Discord.exe"},
+		{PID: 102, ExeName: "ChatGPT.exe"},
+		{PID: 103, ExeName: "Cursor.exe"},
+		{PID: 104, ExeName: "Windsurf.exe"},
+		{PID: 105, ExeName: "Antigravity.exe"},
+		{PID: 106, ExeName: "Code.exe"},
+		{PID: 107, ExeName: "Discord.exe"},
+		{PID: 108, ExeName: "Telegram.exe"},
 		{PID: 201, ExeName: "node.exe"},
 		{PID: 202, ExeName: "node.exe"},
 		{PID: 203, ExeName: "python.exe"},
@@ -45,13 +50,18 @@ func TestProcessCatalog_L1AndL2Matching(t *testing.T) {
 		tier string
 		eco  string
 	}{
-		"claude":      {"L1", "claude"},
-		"cursor":      {"L1", "cursor"},
-		"discord":     {"L1", "discord"},
-		"claude-code": {"L2", "claude"},
-		"codex-cli":   {"L2", "openai"},
-		"aider":       {"L2", "openai"},
-		"gemini-cli":  {"L2", "google"},
+		"claude_desktop":  {"L1", "anthropic"},
+		"chatgpt_desktop": {"L1", "openai"},
+		"cursor_ide":      {"L1", "cursor"},
+		"windsurf_ide":    {"L1", "windsurf"},
+		"antigravity_ide": {"L1", "google"},
+		"vscode_ide":      {"L1", "github"},
+		"discord":         {"L1", "discord"},
+		"telegram":        {"L1", "telegram"},
+		"claude-code":     {"L2", "anthropic"},
+		"codex-cli":       {"L2", "openai"},
+		"aider":           {"L2", "openai"},
+		"gemini-cli":      {"L2", "google"},
 	}
 	if len(matched) != len(expected) {
 		t.Fatalf("expected %d matches, got %d: %+v", len(expected), len(matched), matched)
@@ -68,7 +78,10 @@ func TestProcessCatalog_L1AndL2Matching(t *testing.T) {
 
 	labels := CanonicalRiskAppLabels(matched)
 	joined := strings.Join(labels, ",")
-	for _, mustContain := range []string{"Claude.exe", "Cursor.exe", "Discord.exe", "claude-code", "codex-cli", "aider", "gemini-cli"} {
+	for _, mustContain := range []string{
+		"Claude.exe", "ChatGPT.exe", "Cursor.exe", "Windsurf.exe", "Antigravity.exe", "Code.exe",
+		"Discord.exe", "Telegram.exe", "claude-code", "codex-cli", "aider", "gemini-cli",
+	} {
 		if !strings.Contains(joined, mustContain) {
 			t.Fatalf("expected CanonicalRiskAppLabels to contain %q, got %v", mustContain, labels)
 		}
@@ -77,7 +90,7 @@ func TestProcessCatalog_L1AndL2Matching(t *testing.T) {
 
 func TestProcessCatalog_PrivacyZeroSecretLeakage(t *testing.T) {
 	cat := DefaultAIProcessFingerprintCatalog()
-	secretCmd := `node.exe --api-key sk-ant-api03-SUPERSECRET998877 -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.topsecret" C:\tools\@anthropic-ai\claude-code\cli.js --prompt "confidential user prompt"`
+	secretCmd := `node.exe ANTHROPIC_API_KEY=sk-ant-secret999 --token=supersecret --api-key sk-ant-api03-SUPERSECRET998877 -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.topsecret" C:\tools\@anthropic-ai\claude-code\cli.js --prompt "confidential user prompt"`
 
 	procs := []RunningProcessInfo{
 		{PID: 999, ExeName: "node.exe"},
@@ -88,15 +101,18 @@ func TestProcessCatalog_PrivacyZeroSecretLeakage(t *testing.T) {
 		}
 		return ""
 	})
-	if len(matched) != 1 || matched[0].AppID != "claude-code" || matched[0].EcosystemID != "claude" {
-		t.Fatalf("expected claude-code match, got %+v", matched)
+	if len(matched) != 1 || matched[0].AppID != "claude-code" || matched[0].EcosystemID != "anthropic" {
+		t.Fatalf("expected claude-code (anthropic) match, got %+v", matched)
 	}
 
 	labels := CanonicalRiskAppLabels(matched)
 	snap := DeviceEnvSnapshot{
+		SchemaVersion:  1,
 		Hostname:       "DEV-PC",
+		OS:             "windows",
 		OSPlatform:     "windows",
 		ActiveRiskApps: labels,
+		ActiveAIApps:   buildActiveAIAppsFromMatched(matched),
 	}
 	guard := NewAntiRiskGuardManager()
 	arResp := guard.EvaluateAlerts(AntiRiskEvalInput{
@@ -107,8 +123,12 @@ func TestProcessCatalog_PrivacyZeroSecretLeakage(t *testing.T) {
 		ActiveRiskApps:   labels,
 	})
 
-	payloads := []any{matched, snap, arResp}
+	payloads := []any{matched, labels, snap, arResp}
 	forbidden := []string{
+		"ANTHROPIC_API_KEY",
+		"sk-ant-secret999",
+		"supersecret",
+		"--token",
 		"sk-",
 		"sk-ant-api03",
 		"SUPERSECRET",

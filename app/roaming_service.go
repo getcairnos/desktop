@@ -30,22 +30,6 @@ const (
 	RoamingServiceListenAddr    = "127.0.0.1:18089"
 	RoamingServiceInstallFlag   = "--install-roaming-service"
 	RoamingServiceUninstallFlag = "--uninstall-roaming-service"
-
-	StartupRoamingPromptTitle = "成蹊电脑助手 · 开启出差防抢跑护航"
-	StartupRoamingPromptBody  = "检测到尚未开启「出差防抢跑护航服务」。\n\n开启后，离家出差或电脑休眠唤醒时将自动保护 AI 账号不直连泄露。\n\n是否现在开启？（点击「是」后在系统授权框点允许即可）"
-)
-
-// StartupRoamingPromptOutcome describes the decision taken by the one-shot startup prompt.
-type StartupRoamingPromptOutcome string
-
-const (
-	StartupPromptSkippedSilent    StartupRoamingPromptOutcome = "skipped_silent"
-	StartupPromptSkippedAlready   StartupRoamingPromptOutcome = "skipped_already_prompted"
-	StartupPromptSkippedRunning   StartupRoamingPromptOutcome = "skipped_already_running"
-	StartupPromptDeclined         StartupRoamingPromptOutcome = "declined"
-	StartupPromptInstallSucceeded StartupRoamingPromptOutcome = "install_succeeded"
-	StartupPromptInstallCancelled StartupRoamingPromptOutcome = "install_cancelled"
-	StartupPromptInstallFailed    StartupRoamingPromptOutcome = "install_failed"
 )
 
 var (
@@ -57,7 +41,6 @@ var (
 	// Testable hooks (default to real platform implementations).
 	installRoamingServiceElevatedFn   = InstallRoamingServiceElevated
 	uninstallRoamingServiceElevatedFn = UninstallRoamingServiceElevated
-	promptStartupRoamingInstallFn     = PromptStartupRoamingInstallNative
 	queryRoamingServiceSCMStatusFn    = QueryRoamingServiceSCMStatus
 )
 

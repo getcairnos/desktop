@@ -35,12 +35,13 @@ type L2CLIFingerprint struct {
 // Persisted locally at %LOCALAPPDATA%\Cairn\ai_process_catalog.json and incrementally
 // refreshed from router GET /api/ext/process-catalog with ETag / If-None-Match.
 type AIProcessFingerprintCatalog struct {
-	Version   string             `json:"version"`
-	ETag      string             `json:"etag,omitempty"`
-	UpdatedAt string             `json:"updated_at,omitempty"`
-	Source    string             `json:"source,omitempty"` // "builtin" | "cache" | "router"
-	L1Apps    []L1AppFingerprint `json:"l1_apps"`
-	L2CLIs    []L2CLIFingerprint `json:"l2_clis"`
+	SchemaVersion int                `json:"schema_version,omitempty"`
+	Version       string             `json:"version"`
+	ETag          string             `json:"etag,omitempty"`
+	UpdatedAt     string             `json:"updated_at,omitempty"`
+	Source        string             `json:"source,omitempty"` // "builtin" | "cache" | "router"
+	L1Apps        []L1AppFingerprint `json:"l1_apps"`
+	L2CLIs        []L2CLIFingerprint `json:"l2_clis"`
 }
 
 // MatchedAIProcess is the privacy-safe matched result emitted by MatchProcesses.
@@ -53,17 +54,21 @@ type MatchedAIProcess struct {
 	EcosystemID string `json:"ecosystem_id"`
 }
 
-// DefaultAIProcessFingerprintCatalog returns the pure-white built-in L1/L2/L3 catalog.
+// DefaultAIProcessFingerprintCatalog returns the pure-white built-in L1/L2/L3 catalog
+// covering the Phase 1 Windows AI desktop/IDE & CLI baseline (plus Discord/Telegram).
 func DefaultAIProcessFingerprintCatalog() AIProcessFingerprintCatalog {
 	defaultRuntimes := []string{"node.exe", "python.exe", "python3.exe", "bun.exe", "uv.exe"}
 	return AIProcessFingerprintCatalog{
-		Version: "1.0.0",
-		Source:  "builtin",
+		SchemaVersion: 1,
+		Version:       "1.1.0",
+		Source:        "builtin",
 		L1Apps: []L1AppFingerprint{
-			{ExeName: "Claude.exe", AppID: "claude", DisplayName: "Claude", EcosystemID: "claude"},
-			{ExeName: "ChatGPT.exe", AppID: "chatgpt", DisplayName: "ChatGPT", EcosystemID: "openai"},
-			{ExeName: "Cursor.exe", AppID: "cursor", DisplayName: "Cursor", EcosystemID: "cursor"},
-			{ExeName: "Windsurf.exe", AppID: "windsurf", DisplayName: "Windsurf", EcosystemID: "windsurf"},
+			{ExeName: "Claude.exe", AppID: "claude_desktop", DisplayName: "Claude Desktop", EcosystemID: "anthropic"},
+			{ExeName: "ChatGPT.exe", AppID: "chatgpt_desktop", DisplayName: "ChatGPT Desktop", EcosystemID: "openai"},
+			{ExeName: "Cursor.exe", AppID: "cursor_ide", DisplayName: "Cursor", EcosystemID: "cursor"},
+			{ExeName: "Windsurf.exe", AppID: "windsurf_ide", DisplayName: "Windsurf", EcosystemID: "windsurf"},
+			{ExeName: "Antigravity.exe", AppID: "antigravity_ide", DisplayName: "Antigravity", EcosystemID: "google"},
+			{ExeName: "Code.exe", AppID: "vscode_ide", DisplayName: "VS Code", EcosystemID: "github"},
 			{ExeName: "Discord.exe", AppID: "discord", DisplayName: "Discord", EcosystemID: "discord"},
 			{ExeName: "Telegram.exe", AppID: "telegram", DisplayName: "Telegram", EcosystemID: "telegram"},
 		},
@@ -71,7 +76,7 @@ func DefaultAIProcessFingerprintCatalog() AIProcessFingerprintCatalog {
 			{
 				AppID:         "claude-code",
 				DisplayName:   "Claude Code CLI",
-				EcosystemID:   "claude",
+				EcosystemID:   "anthropic",
 				Runtimes:      append([]string(nil), defaultRuntimes...),
 				CmdSubstrings: []string{"@anthropic-ai/claude-code", "claude-code"},
 			},
@@ -83,18 +88,18 @@ func DefaultAIProcessFingerprintCatalog() AIProcessFingerprintCatalog {
 				CmdSubstrings: []string{"@openai/codex", "codex"},
 			},
 			{
-				AppID:         "aider",
-				DisplayName:   "Aider CLI",
-				EcosystemID:   "openai",
-				Runtimes:      append([]string(nil), defaultRuntimes...),
-				CmdSubstrings: []string{"aider"},
-			},
-			{
 				AppID:         "gemini-cli",
 				DisplayName:   "Gemini CLI",
 				EcosystemID:   "google",
 				Runtimes:      append([]string(nil), defaultRuntimes...),
 				CmdSubstrings: []string{"@google/gemini-cli", "gemini-cli"},
+			},
+			{
+				AppID:         "aider",
+				DisplayName:   "Aider",
+				EcosystemID:   "openai",
+				Runtimes:      append([]string(nil), defaultRuntimes...),
+				CmdSubstrings: []string{"aider"},
 			},
 		},
 	}
@@ -382,11 +387,29 @@ func (m *ProcessCatalogManager) SyncFromRouter(ctx context.Context, rc *RouterCl
 		return false, err
 	}
 	var cat AIProcessFingerprintCatalog
-	if err := json.Unmarshal(stripUTF8BOM(rawBytes), &cat); err != nil {
+	cleanBytes := stripUTF8BOM(rawBytes)
+	if err := json.Unmarshal(cleanBytes, &cat); err != nil {
 		return false, err
+	}
+	// Support envelope responses such as {"ok":true,"catalog":{...}} or {"data":{...}}.
+	if len(cat.L1Apps) == 0 && len(cat.L2CLIs) == 0 {
+		var envelope struct {
+			Catalog *AIProcessFingerprintCatalog `json:"catalog"`
+			Data    *AIProcessFingerprintCatalog `json:"data"`
+		}
+		if err := json.Unmarshal(cleanBytes, &envelope); err == nil {
+			if envelope.Catalog != nil && (len(envelope.Catalog.L1Apps) > 0 || len(envelope.Catalog.L2CLIs) > 0) {
+				cat = *envelope.Catalog
+			} else if envelope.Data != nil && (len(envelope.Data.L1Apps) > 0 || len(envelope.Data.L2CLIs) > 0) {
+				cat = *envelope.Data
+			}
+		}
 	}
 	if len(cat.L1Apps) == 0 && len(cat.L2CLIs) == 0 {
 		return false, nil
+	}
+	if cat.SchemaVersion <= 0 {
+		cat.SchemaVersion = 1
 	}
 	if et := strings.TrimSpace(resp.Header.Get("ETag")); et != "" {
 		cat.ETag = et

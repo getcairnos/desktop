@@ -87,6 +87,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/roaming/status", wp.handleRoamingStatus)
 	mux.HandleFunc("/api/roaming/guard/status", wp.handleRoamingGuardStatus)
 	mux.HandleFunc("/api/roaming/guard/config", wp.handleRoamingGuardConfig)
+	mux.HandleFunc("/api/roaming/away-prompt/dismiss", wp.handleRoamingAwayPromptDismiss)
 	mux.HandleFunc("/api/roaming/invite/apply", wp.handleRoamingInviteApply)
 	mux.HandleFunc("/api/roaming/tunnel/status", wp.handleRoamingTunnelStatus)
 	mux.HandleFunc("/api/roaming/tunnel/config", wp.handleRoamingTunnelConfig)
@@ -127,6 +128,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/repair/status", wp.handleRepairStatus)
 	mux.HandleFunc("/api/repair/proxy", wp.handleRepairProxy)
 	mux.HandleFunc("/api/repair/env-proxy", wp.handleRepairEnvProxy)
+	mux.HandleFunc("/api/repair/dns", wp.handleRepairDNS)
 	mux.HandleFunc("/api/repair/restore", wp.handleRepairRestore)
 	mux.HandleFunc("/api/repair/open-net-panel", wp.handleRepairOpenNetPanel)
 	mux.HandleFunc("/api/repair/open-hosts-dir", wp.handleRepairOpenHostsDir)
@@ -842,6 +844,19 @@ func (wp *WebPanelServer) handleRepairEnvProxy(w http.ResponseWriter, r *http.Re
 		return
 	}
 	res, err := wp.app.RepairEnvProxy()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error(), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (wp *WebPanelServer) handleRepairDNS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	res, err := wp.app.RepairDNSAuto()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error(), "result": res})
 		return
