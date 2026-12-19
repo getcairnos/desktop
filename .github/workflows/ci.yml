@@ -14,6 +14,9 @@ jobs:
   build-and-test:
     name: Build, Test & Compliance (Windows x64)
     runs-on: windows-latest
+    env:
+      TEMP: ${{ runner.temp }}
+      TMP: ${{ runner.temp }}
     defaults:
       run:
         shell: pwsh

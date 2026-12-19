@@ -25,6 +25,9 @@ jobs:
   release:
     name: Build, Sign & Publish Release (Windows x64)
     runs-on: windows-latest
+    env:
+      TEMP: ${{ runner.temp }}
+      TMP: ${{ runner.temp }}
     defaults:
       run:
         shell: pwsh
