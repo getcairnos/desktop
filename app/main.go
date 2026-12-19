@@ -29,6 +29,12 @@ func main() {
 	uninstallRoamingService := flag.Bool("uninstall-roaming-service", false, "停止并彻底卸载 CairnRoamingSvc 轻量系统服务（需管理员权限）")
 	uninstallRoamingSvcAlias := flag.Bool("uninstall-roaming-svc", false, "停止并彻底卸载 CairnRoamingSvc 轻量系统服务（需管理员权限，简写）")
 	cleanHostsConflicts := flag.Bool("clean-hosts-conflicts", false, "内部提权参数：备份并注释本机 hosts 中的 AI 域名冲突条目后退出（需管理员权限）")
+	doInstall := flag.Bool("install", false, "无 UAC 安装至当前用户目录并创建快捷方式与标准卸载项")
+	doUninstall := flag.Bool("uninstall", false, "彻底卸载当前用户安装的成蹊电脑助手（零残留）")
+	desktopShortcut := flag.Bool("desktop-shortcut", true, "配合 --install 使用：是否创建桌面快捷方式")
+	noLaunch := flag.Bool("no-launch", false, "配合 --install 使用：安装完成后不自动启动主面板")
+	fromSetup := flag.Bool("from-setup", false, "内部参数：由单文件安装器调用")
+	quietUninstall := flag.Bool("quiet", false, "配合 --uninstall 使用：静默卸载")
 	routerIP := flag.String("router-ip", DefaultRouterIP, "成蹊路由器局域网 IP")
 	routerPort := flag.Int("router-port", DefaultRouterPort, "成蹊路由器端口")
 	flag.Parse()
@@ -56,6 +62,28 @@ func main() {
 	if *cleanHostsConflicts {
 		if _, err := CleanSystemHostsConflictsDirect(); err != nil {
 			fmt.Fprintf(os.Stderr, "清理冲突 hosts 失败: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *doInstall {
+		if err := InstallHelperUserLevel(InstallOptions{
+			DesktopShortcut: *desktopShortcut,
+			LaunchAfter:     !*noLaunch,
+			FromSetup:       *fromSetup,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "安装失败: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *doUninstall {
+		if err := UninstallHelperUserLevel(UninstallOptions{
+			Quiet: *quietUninstall,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "卸载失败: %v\n", err)
 			os.Exit(1)
 		}
 		return

@@ -68,16 +68,19 @@ jobs:
           $buildTag = (Get-Date).ToUniversalTime().ToString("MMdd-HHmm")
           $verDisplay = "$verTag ($buildTag)"
           $zipName = "CairnHelper-$verTag-windows-amd64.zip"
+          $setupName = "CairnHelper-Setup-$verTag-windows-amd64.exe"
 
           Write-Host "Release Tag:     $verTag"
           Write-Host "Build Tag:       $buildTag"
           Write-Host "Version Display: $verDisplay"
           Write-Host "Archive Name:    $zipName"
+          Write-Host "Installer Name:  $setupName"
 
           "ver_tag=$verTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "build_tag=$buildTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "ver_display=$verDisplay" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_name=$setupName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Run go vet and unit tests
         working-directory: app
@@ -161,19 +164,86 @@ jobs:
             throw "Signed CairnHelper.exe signature validation failed: $($sig.Status)"
           }
 
+      - name: Build zero-UAC single-file installer (CairnHelper-Setup)
+        working-directory: app
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          $setupName = "${{ steps.meta.outputs.setup_name }}"
+          New-Item -ItemType Directory -Path cmd\setup\payload -Force | Out-Null
+          Copy-Item -Path ..\dist\CairnHelper.exe -Destination cmd\setup\payload\CairnHelper.exe -Force
+          go run ./tools/genrsrc -out cmd/setup/rsrc_windows_amd64.syso -ico assets/cairn.ico -manifest assets/CairnHelper.manifest
+          $setupLdflags = "-H=windowsgui -X main.setupBuildTag=${{ steps.meta.outputs.build_tag }}"
+          go build -tags setup_embed -trimpath -ldflags $setupLdflags -o "..\dist\$setupName" ./cmd/setup
+          Remove-Item -Path cmd\setup\payload\CairnHelper.exe -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path cmd\setup\rsrc_windows_amd64.syso -Force -ErrorAction SilentlyContinue
+          $setupPath = Resolve-Path "..\dist\$setupName"
+          $setupInfo = Get-Item $setupPath
+          $setupVerOut = (& $setupPath --version 2>&1 | Out-String).Trim()
+          Write-Host "Built $setupName ($($setupInfo.Length) bytes) --version: $setupVerOut"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($setupVerOut)) {
+            throw "$setupName --version self-check failed (exit=$LASTEXITCODE)"
+          }
+
+      - name: Upload unsigned installer artifact for SignPath verification
+        if: ${{ steps.check_signpath.outputs.enabled == 'true' }}
+        id: upload_unsigned_setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-cairnhelper-setup
+          path: dist/${{ steps.meta.outputs.setup_name }}
+          retention-days: 7
+
+      - name: Sign CairnHelper-Setup with SignPath
+        if: ${{ steps.check_signpath.outputs.enabled == 'true' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'cairn-desktop' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload_unsigned_setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: ./signed-setup
+
+      - name: Replace installer with SignPath-signed CairnHelper-Setup
+        if: ${{ steps.check_signpath.outputs.enabled == 'true' }}
+        run: |
+          $setupName = "${{ steps.meta.outputs.setup_name }}"
+          $signedSetup = "./signed-setup/$setupName"
+          if (-not (Test-Path $signedSetup)) {
+            $found = Get-ChildItem -Path "./signed-setup" -Filter "*.exe" -Recurse | Select-Object -First 1
+            if ($found) {
+              $signedSetup = $found.FullName
+            } else {
+              throw "Signed $setupName not found in ./signed-setup"
+            }
+          }
+          Copy-Item -Path $signedSetup -Destination "dist/$setupName" -Force
+          $sig = Get-AuthenticodeSignature -FilePath "dist/$setupName"
+          Write-Host "Installer Authenticode Status: $($sig.Status) | Subject: $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne "Valid") {
+            throw "Signed $setupName signature validation failed: $($sig.Status)"
+          }
+
       - name: Package release archive, SHA256SUMS.txt and latest.json
         id: package
         run: |
           $verTag = "${{ steps.meta.outputs.ver_tag }}"
           $verDisplay = "${{ steps.meta.outputs.ver_display }}"
           $zipName = "${{ steps.meta.outputs.zip_name }}"
+          $setupName = "${{ steps.meta.outputs.setup_name }}"
           $repo = "${{ github.repository }}"
           $downloadURL = "https://github.com/$repo/releases/download/$verTag/$zipName"
+          $setupDownloadURL = "https://github.com/$repo/releases/download/$verTag/$setupName"
 
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           $exePath = "dist/CairnHelper.exe"
           $verPath = "dist/CairnHelper.version"
           $zipPath = "dist/$zipName"
+          $setupPath = "dist/$setupName"
           $sumsPath = "dist/SHA256SUMS.txt"
           $latestJsonPath = "dist/latest.json"
 
@@ -199,33 +269,40 @@ jobs:
 
           $exeInfo = Get-Item $exePath
           $zipInfo = Get-Item $zipPath
+          $setupInfo = Get-Item $setupPath
           $exeHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $updatedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 
-          $sumsText = "$zipHash  $zipName`n$exeHash  CairnHelper.exe`n"
+          $sumsText = "$zipHash  $zipName`n$setupHash  $setupName`n$exeHash  CairnHelper.exe`n"
           [System.IO.File]::WriteAllText($sumsPath, $sumsText, $utf8NoBom)
 
           $manifestObj = [ordered]@{
-            ok               = $true
-            available        = $true
-            filename         = "CairnHelper.exe"
-            version          = $verTag
-            version_display  = $verDisplay
-            sha256           = $exeHash
-            size_bytes       = [int64]$exeInfo.Length
-            zip_filename     = $zipName
-            zip_sha256       = $zipHash
-            zip_size_bytes   = [int64]$zipInfo.Length
-            zip_download_url = $downloadURL
-            updated_at       = $updatedAt
-            download_url     = $downloadURL
+            ok                 = $true
+            available          = $true
+            filename           = "CairnHelper.exe"
+            version            = $verTag
+            version_display    = $verDisplay
+            sha256             = $exeHash
+            size_bytes         = [int64]$exeInfo.Length
+            zip_filename       = $zipName
+            zip_sha256         = $zipHash
+            zip_size_bytes     = [int64]$zipInfo.Length
+            zip_download_url   = $downloadURL
+            setup_filename     = $setupName
+            setup_sha256       = $setupHash
+            setup_size_bytes   = [int64]$setupInfo.Length
+            setup_download_url = $setupDownloadURL
+            updated_at         = $updatedAt
+            download_url       = $downloadURL
           }
           $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
           [System.IO.File]::WriteAllText($latestJsonPath, $manifestJson, $utf8NoBom)
 
           "exe_sha256=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "zip_sha256=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_sha256=$setupHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -235,13 +312,15 @@ jobs:
           body: |
             CairnHelper ${{ steps.meta.outputs.ver_display }} Windows x86_64 release.
 
-            - **SHA-256 (`${{ steps.meta.outputs.zip_name }}`)**: `${{ steps.package.outputs.zip_sha256 }}`
-            - **SHA-256 (`CairnHelper.exe`)**: `${{ steps.package.outputs.exe_sha256 }}`
+            - **Single-File Installer (`${{ steps.meta.outputs.setup_name }}`, zero-UAC)**: SHA-256 `${{ steps.package.outputs.setup_sha256 }}`
+            - **Portable Archive (`${{ steps.meta.outputs.zip_name }}`)**: SHA-256 `${{ steps.package.outputs.zip_sha256 }}`
+            - **Binary (`CairnHelper.exe`)**: SHA-256 `${{ steps.package.outputs.exe_sha256 }}`
             - **Code Signing**: ${{ steps.check_signpath.outputs.enabled == 'true' && 'Signed via SignPath.io (SignPath Foundation)' || 'Unsigned build (SignPath not configured)' }}
 
             Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
           files: |
             dist/${{ steps.meta.outputs.zip_name }}
+            dist/${{ steps.meta.outputs.setup_name }}
             dist/SHA256SUMS.txt
             dist/latest.json
 

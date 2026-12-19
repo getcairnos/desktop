@@ -1100,6 +1100,24 @@ input[type="text"]:focus {
   transition: color 0.15s, border-color 0.15s;
 }
 .row-ip:hover { color: var(--primary); border-color: var(--primary); }
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.synergy-select {
+  height: 24px;
+  max-width: 112px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--card-alt);
+  color: var(--text);
+  font-size: var(--text-badge);
+  font-weight: 500;
+  outline: none;
+}
 .collapse-toggle {
   margin-top: 6px;
   width: 100%;

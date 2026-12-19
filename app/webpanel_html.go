@@ -285,6 +285,33 @@ const panelBodyHTML = `<body>
         </div>
         <div class="msg-hint" id="computeEnginesHint"></div>
       </section>
+
+      <!-- 2.9 多账号 / 指纹浏览器隔离启动器（无端口池时默认 hidden 零占位） -->
+      <section class="section-card hidden" id="popoverIsolationCard">
+        <div class="section-head">
+          <span class="section-title">多账号隔离启动器</span>
+          <div class="section-head-actions">
+            <span class="pill" id="isolationPortsCountPill">0 个端口</span>
+            <button type="button" class="btn btn-xs" id="btnRefreshIsolationPorts">刷新</button>
+          </div>
+        </div>
+        <div class="compact-list" id="isolationPortsList"></div>
+        <div class="msg-hint" id="isolationPortsHint"></div>
+      </section>
+
+      <!-- 2.10 路由器实用插件按需协同（未安装对应运行中插件时默认 hidden 零占位） -->
+      <section class="section-card hidden" id="popoverPluginSynergyCard">
+        <div class="section-head">
+          <span class="section-title">路由器插件协同</span>
+          <div class="section-head-actions">
+            <span class="pill" id="synergyPluginsCountPill">0 项</span>
+            <button type="button" class="btn btn-xs" id="btnRefreshSynergyPlugins">刷新</button>
+          </div>
+        </div>
+        <div class="compact-list" id="synergyPluginsList"></div>
+        <input type="file" id="synergyQuickDropInput" class="hidden">
+        <div class="msg-hint" id="synergyPluginsHint"></div>
+      </section>
       </div>
 
       <!-- Tab 3: 设置（面向新手小白：常规设置 3 项 + 默认折叠的高级设置与系统服务） -->
@@ -403,7 +430,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill">v1.4.0</span>
+        <span class="brand-ver" id="helperVersionPill">v1.5.0</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

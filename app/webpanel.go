@@ -186,6 +186,16 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/ai/plan/confirm", wp.handleAIPlanConfirm)
 	mux.HandleFunc("/api/ai/rollback", wp.handleAIRollback)
 	mux.HandleFunc("/api/diag/full-report", wp.handleDiagFullReport)
+	mux.HandleFunc("/api/dev-proxy/status", wp.handleDevProxyStatus)
+	mux.HandleFunc("/api/dev-proxy/clean", wp.handleDevProxyClean)
+	mux.HandleFunc("/api/dev-proxy/restore", wp.handleDevProxyRestore)
+	mux.HandleFunc("/api/isolation/ports", wp.handleIsolationPorts)
+	mux.HandleFunc("/api/isolation/launch", wp.handleIsolationLaunch)
+	mux.HandleFunc("/api/synergy/plugins", wp.handleSynergyPlugins)
+	mux.HandleFunc("/api/synergy/clipboard/push", wp.handleSynergyClipboardPush)
+	mux.HandleFunc("/api/synergy/clipboard/pull", wp.handleSynergyClipboardPull)
+	mux.HandleFunc("/api/synergy/wol/wake", wp.handleSynergyWolWake)
+	mux.HandleFunc("/api/synergy/quickdrop/upload", wp.handleSynergyQuickDropUpload)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Global write-request guard: enforce loopback RemoteAddr, loopback Host (anti-DNS-rebinding),

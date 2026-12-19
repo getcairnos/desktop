@@ -1,14 +1,18 @@
 # Build artifacts & binaries
 *.exe
+*.exe~
 *.dll
 *.zip
 *.old
 *.new
 dist/*.exe
+dist/*.exe~
 dist/*.dll
 dist/*.zip
 dist/latest.json
 dist/SHA256SUMS.txt
+app/cmd/setup/payload/
+app/cmd/setup/*.syso
 
 # Logs & temporary files
 *.log

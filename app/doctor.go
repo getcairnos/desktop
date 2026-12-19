@@ -82,6 +82,7 @@ type DoctorReport struct {
 	EnvProxy        EnvProxyCheck      `json:"env_proxy"`
 	VpnTun          VpnTunCheck        `json:"vpn_tun"`
 	HostsFile       HostsFileCheck     `json:"hosts_file"`
+	DevProxy        DevProxyReport     `json:"dev_proxy"`
 	RouterNetwork   RouterNetworkCheck `json:"router_network"`
 	Issues          []string           `json:"issues"`
 	Recommendations []string           `json:"recommendations"`
@@ -605,6 +606,11 @@ func RunNetworkDoctor(ctx context.Context, routerIP string, routerPort int) Doct
 		issues = append(issues, "存在环境变量代理："+strings.Join(names, ", "))
 		recs = append(recs, "清理终端/系统中的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 环境变量。")
 	}
+	devProxy := ScanDevProxies()
+	if devProxy.HasConflict {
+		issues = append(issues, devProxy.Summary)
+		recs = append(recs, "可在「设备与引擎 → 系统代理」中一键备份并清理 git/npm/pip 终端代理残留。")
+	}
 	if vpnCheck.HasConflict {
 		var names []string
 		for _, a := range vpnCheck.VpnTunAdapters {
@@ -670,6 +676,7 @@ func RunNetworkDoctor(ctx context.Context, routerIP string, routerPort int) Doct
 		EnvProxy:        envProxy,
 		VpnTun:          vpnCheck,
 		HostsFile:       hostsCheck,
+		DevProxy:        devProxy,
 		RouterNetwork:   routerCheck,
 		Issues:          issues,
 		Recommendations: recs,

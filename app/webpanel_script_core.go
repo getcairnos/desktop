@@ -584,16 +584,21 @@ const panelScriptHTML = `<script>
       setStatusPillState('pillLocalDns', '', '本机 DNS 检测中');
     }
 
-    // 3. 系统代理
-    if (conflicts) {
-      var sysProxyBad = !!(conflicts.system_proxy && conflicts.system_proxy.has_conflict);
-      var winHttpBad = !!(conflicts.winhttp_proxy && conflicts.winhttp_proxy.enabled);
-      var envProxyBad = !!(conflicts.env_proxy && conflicts.env_proxy.has_conflict);
-      if (sysProxyBad || winHttpBad || envProxyBad) {
-        setStatusPillState('pillLocalProxy', 'warn', '检测到系统代理或终端环境变量代理残留，点击一键安全清理');
+    // 3. 系统代理（含终端 git/npm/pip 死代理检测）
+    var devProxySnap = state.devProxySnap || null;
+    var devProxyBad = !!(devProxySnap && devProxySnap.has_conflict);
+    if (conflicts || devProxySnap) {
+      var sysProxyBad = !!(conflicts && conflicts.system_proxy && conflicts.system_proxy.has_conflict);
+      var winHttpBad = !!(conflicts && conflicts.winhttp_proxy && conflicts.winhttp_proxy.enabled);
+      var envProxyBad = !!(conflicts && conflicts.env_proxy && conflicts.env_proxy.has_conflict);
+      if (sysProxyBad || winHttpBad || envProxyBad || devProxyBad) {
+        var proxyTip = devProxyBad
+          ? '检测到系统代理或终端开发工具（git/npm/pip）代理残留，点击一键备份并清理'
+          : '检测到系统代理或终端环境变量代理残留，点击一键安全清理';
+        setStatusPillState('pillLocalProxy', 'warn', proxyTip);
         issues++;
       } else {
-        setStatusPillState('pillLocalProxy', 'ok', '系统代理与终端环境变量代理干净');
+        setStatusPillState('pillLocalProxy', 'ok', '系统代理与终端开发工具代理干净');
       }
     } else {
       setStatusPillState('pillLocalProxy', '', '系统代理检测中');
@@ -715,16 +720,28 @@ const panelScriptHTML = `<script>
       var sp = conflicts.system_proxy || {};
       var ep = conflicts.env_proxy || {};
       var wh = conflicts.winhttp_proxy || {};
+      var dp = state.devProxySnap || {};
       var parts = [];
       if (sp.has_conflict) parts.push('Windows 系统代理已开启（' + (sp.proxy_server || sp.auto_config_url || '已启用') + '）');
       if (wh.enabled) parts.push('WinHTTP 代理已开启（' + (wh.proxy_server || '已启用') + '）');
       if (ep.has_conflict) parts.push('终端环境变量代理残留');
-      msg = parts.length > 0 ? ('检测到代理冲突：' + parts.join('；') + '。清理前会自动备份，可随时还原。') : '本机系统代理与环境变量代理干净。';
+      if (dp.has_conflict) {
+        var dpEntries = Array.isArray(dp.entries) ? dp.entries : [];
+        var dpSummary = dpEntries.map(function (e) { return (e.tool || '') + ':' + (e.key || 'proxy'); }).slice(0, 4).join('、');
+        parts.push('终端开发工具死代理残留（' + (dpSummary || (dpEntries.length + ' 处')) + '）');
+      }
+      msg = parts.length > 0 ? ('检测到代理冲突：' + parts.join('；') + '。清理前会自动备份，可随时还原。') : '本机系统代理、环境变量与终端开发工具（git/npm/pip）代理均干净。';
       if (sp.has_conflict) {
         btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/proxy" data-local-action="repair_proxy" data-local-alert-id="local:system_proxy">一键清理系统代理（可还原）</button>');
       }
       if (ep.has_conflict) {
         btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/env-proxy" data-local-action="repair_env_proxy" data-local-alert-id="local:env_proxy">一键清理环境变量代理</button>');
+      }
+      if (dp.has_conflict) {
+        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/dev-proxy/clean" data-local-action="clean_dev_proxy">一键清理并备份</button>');
+      }
+      if (dp.has_backup) {
+        btns.push('<button type="button" class="btn btn-xs" data-local-repair="/api/dev-proxy/restore" data-local-action="restore_dev_proxy">还原终端代理备份</button>');
       }
       if (rep.has_backup) {
         btns.push('<button type="button" class="btn btn-xs" data-local-repair="/api/repair/restore" data-local-action="restore_backup">还原代理备份</button>');
@@ -1244,6 +1261,12 @@ const panelScriptHTML = `<script>
       }
     } catch (_) {}
     try {
+      var dpRes = await apiJSON('/api/dev-proxy/status');
+      if (dpRes.data) {
+        state.devProxySnap = dpRes.data;
+      }
+    } catch (_) {}
+    try {
       var ar = await apiJSON('/api/anti-risk/alerts');
       if (ar.data) {
         renderAntiRiskAlerts(ar.data);
@@ -1276,6 +1299,8 @@ const panelScriptHTML = `<script>
     } catch (_) {}
     refreshLanDevices(false);
     refreshComputeEngines(false);
+    refreshIsolationPorts(false);
+    refreshSynergyPlugins(false);
     if (!skipUpdatePoll) {
       pollSelfUpdateStatus(false);
     }
@@ -3932,6 +3957,271 @@ const panelScriptHTML = `<script>
         setHint($('settingsHint'), '还原失败：' + e.message, 'err');
       } finally {
         btn.disabled = false;
+      }
+    });
+  }
+
+  // --- v1.5.0: 多账号 / 指纹浏览器隔离启动器（无端口池时严格 hidden 零占位） ---
+  function renderIsolationPorts(snap) {
+    state.isolationSnap = snap || null;
+    var card = $('popoverIsolationCard');
+    var listEl = $('isolationPortsList');
+    var countPill = $('isolationPortsCountPill');
+    if (!card || !listEl) return;
+    var ports = (snap && snap.enabled && Array.isArray(snap.ports)) ? snap.ports : [];
+    if (ports.length === 0) {
+      card.classList.add('hidden');
+      listEl.innerHTML = '';
+      if (countPill) setPill(countPill, '0 个端口', '');
+      return;
+    }
+    card.classList.remove('hidden');
+    if (countPill) setPill(countPill, ports.length + ' 个端口', 'ok');
+    listEl.innerHTML = ports.map(function (p) {
+      var portNum = Number(p.port) || 0;
+      var addrText = (p.router_ip || '') + ':' + portNum;
+      var proxyUri = p.proxy_uri || ('socks5://' + addrText);
+      var dotCls = p.healthy ? 'on' : 'err';
+      var exitInfo = p.pinned_exit_ip ? ('固定出口 ' + p.pinned_exit_ip) : (p.geo_label || '固定出口');
+      var titleTip = p.healthy ? (exitInfo + ' · ' + proxyUri) : (p.block_reason || '固定出口异常，已拦截启动');
+      var launchDisabled = p.healthy ? '' : ' disabled';
+      return '<div class="compact-row" title="' + escHTML(titleTip) + '">'
+        + '<span class="row-dot ' + dotCls + '"></span>'
+        + '<span class="row-name">' + escHTML(p.label || p.slot_id || ('端口 ' + portNum)) + '</span>'
+        + '<span class="row-ip" data-iso-copy="' + escHTML(proxyUri) + '" title="点击复制代理地址：' + escHTML(proxyUri) + '">' + escHTML(addrText) + '</span>'
+        + '<div class="row-actions">'
+        + '<button type="button" class="btn btn-xs" data-iso-copy="' + escHTML(proxyUri) + '">复制代理</button>'
+        + '<button type="button" class="btn btn-xs btn-primary" data-iso-launch="' + portNum + '" data-iso-id="' + escHTML(p.slot_id || ('port-' + portNum)) + '" data-iso-label="' + escHTML(p.label || '') + '"' + launchDisabled + '>隔离启动</button>'
+        + '</div>'
+        + '</div>';
+    }).join('');
+  }
+
+  async function refreshIsolationPorts(showHint) {
+    try {
+      var res = await apiJSON('/api/isolation/ports');
+      if (res.data) {
+        renderIsolationPorts(res.data);
+        if (showHint) {
+          var cnt = (res.data.enabled && Array.isArray(res.data.ports)) ? res.data.ports.length : 0;
+          setHint($('isolationPortsHint'), cnt > 0 ? ('已刷新 ' + cnt + ' 个隔离端口') : '路由器暂未开启隔离端口池', 'ok');
+        }
+      }
+    } catch (e) {
+      if (showHint) setHint($('isolationPortsHint'), '刷新隔离端口失败：' + e.message, 'err');
+    }
+  }
+
+  var btnRefreshIso = $('btnRefreshIsolationPorts');
+  if (btnRefreshIso) {
+    btnRefreshIso.addEventListener('click', function () { refreshIsolationPorts(true); });
+  }
+
+  var isoListEl = $('isolationPortsList');
+  if (isoListEl) {
+    isoListEl.addEventListener('click', async function (ev) {
+      var copyEl = ev.target.closest('[data-iso-copy]');
+      if (copyEl) {
+        var uri = copyEl.getAttribute('data-iso-copy') || '';
+        if (uri) {
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(uri);
+            }
+            setHint($('isolationPortsHint'), '已复制代理地址：' + uri, 'ok');
+          } catch (_) {
+            setHint($('isolationPortsHint'), '代理地址：' + uri, 'ok');
+          }
+        }
+        return;
+      }
+      var launchBtn = ev.target.closest('[data-iso-launch]');
+      if (launchBtn && !launchBtn.disabled) {
+        var portNum = parseInt(launchBtn.getAttribute('data-iso-launch') || '0', 10);
+        var profId = launchBtn.getAttribute('data-iso-id') || '';
+        var lbl = launchBtn.getAttribute('data-iso-label') || '';
+        launchBtn.disabled = true;
+        setHint($('isolationPortsHint'), '正在校验固定出口健康状态并启动隔离浏览器...', '');
+        try {
+          var res = await apiJSON('/api/isolation/launch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ port: portNum, profile_id: profId, label: lbl })
+          });
+          if (res.ok && res.data && res.data.ok) {
+            setHint($('isolationPortsHint'), res.data.message || '已启动隔离浏览器', 'ok');
+          } else {
+            setHint($('isolationPortsHint'), (res.data && res.data.error) || '启动失败', 'err');
+          }
+        } catch (e) {
+          setHint($('isolationPortsHint'), '启动失败：' + e.message, 'err');
+        } finally {
+          launchBtn.disabled = false;
+        }
+      }
+    });
+  }
+
+  // --- v1.5.0: 路由器实用插件按需协同（未装运行中插件时严格 hidden 零占位） ---
+  function renderSynergyPlugins(snap) {
+    state.synergySnap = snap || null;
+    var card = $('popoverPluginSynergyCard');
+    var listEl = $('synergyPluginsList');
+    var countPill = $('synergyPluginsCountPill');
+    if (!card || !listEl) return;
+    var plugins = (snap && Array.isArray(snap.plugins)) ? snap.plugins : [];
+    if (plugins.length === 0) {
+      card.classList.add('hidden');
+      listEl.innerHTML = '';
+      if (countPill) setPill(countPill, '0 项', '');
+      return;
+    }
+    card.classList.remove('hidden');
+    if (countPill) setPill(countPill, plugins.length + ' 项可用', 'ok');
+    var wolDevices = (snap && Array.isArray(snap.wol_devices)) ? snap.wol_devices : [];
+    listEl.innerHTML = plugins.map(function (pl) {
+      var pid = pl.id || '';
+      var uiUrl = pl.ui_url || '';
+      if (pid === 'native-clip-board') {
+        return '<div class="compact-row">'
+          + '<span class="row-dot on"></span>'
+          + '<span class="row-name">' + escHTML(pl.name || '局域网剪贴板') + '</span>'
+          + '<div class="row-actions">'
+          + '<button type="button" class="btn btn-xs" data-syn-action="clip-push">推送</button>'
+          + '<button type="button" class="btn btn-xs" data-syn-action="clip-pull">拉取</button>'
+          + '</div>'
+          + '</div>';
+      }
+      if (pid === 'native-quick-drop') {
+        return '<div class="compact-row">'
+          + '<span class="row-dot on"></span>'
+          + '<span class="row-name">' + escHTML(pl.name || '局域网文件快传') + '</span>'
+          + '<div class="row-actions">'
+          + '<button type="button" class="btn btn-xs" data-syn-action="qd-pick">选择文件上传</button>'
+          + (uiUrl ? '<button type="button" class="btn btn-xs" data-syn-open="' + escHTML(uiUrl) + '">打开 ↗</button>' : '')
+          + '</div>'
+          + '</div>';
+      }
+      if (pid === 'native-wol-hub') {
+        var selHtml = '';
+        if (wolDevices.length > 0) {
+          selHtml = '<select class="synergy-select" id="synergyWolDeviceSelect">'
+            + wolDevices.map(function (d) {
+                return '<option value="' + escHTML(d.id || d.mac) + '" data-mac="' + escHTML(d.mac || '') + '">' + escHTML(d.name || d.mac) + '</option>';
+              }).join('')
+            + '</select>'
+            + '<button type="button" class="btn btn-xs btn-primary" data-syn-action="wol-wake">唤醒</button>';
+        }
+        return '<div class="compact-row">'
+          + '<span class="row-dot on"></span>'
+          + '<span class="row-name">' + escHTML(pl.name || '局域网远程唤醒') + '</span>'
+          + '<div class="row-actions">'
+          + selHtml
+          + (uiUrl ? '<button type="button" class="btn btn-xs" data-syn-open="' + escHTML(uiUrl) + '">打开 ↗</button>' : '')
+          + '</div>'
+          + '</div>';
+      }
+      return '';
+    }).join('');
+  }
+
+  async function refreshSynergyPlugins(showHint) {
+    try {
+      var res = await apiJSON('/api/synergy/plugins');
+      if (res.data) {
+        renderSynergyPlugins(res.data);
+        if (showHint) {
+          var cnt = Array.isArray(res.data.plugins) ? res.data.plugins.length : 0;
+          setHint($('synergyPluginsHint'), cnt > 0 ? ('已检测到 ' + cnt + ' 项可协同插件') : '路由器暂未安装可协同实用插件', 'ok');
+        }
+      }
+    } catch (e) {
+      if (showHint) setHint($('synergyPluginsHint'), '探测插件协同失败：' + e.message, 'err');
+    }
+  }
+
+  var btnRefreshSyn = $('btnRefreshSynergyPlugins');
+  if (btnRefreshSyn) {
+    btnRefreshSyn.addEventListener('click', function () { refreshSynergyPlugins(true); });
+  }
+
+  var synListEl = $('synergyPluginsList');
+  if (synListEl) {
+    synListEl.addEventListener('click', async function (ev) {
+      var openBtn = ev.target.closest('[data-syn-open]');
+      if (openBtn) {
+        handleSafeJump(openBtn.getAttribute('data-syn-open'));
+        return;
+      }
+      var actBtn = ev.target.closest('[data-syn-action]');
+      if (!actBtn || actBtn.disabled) return;
+      var act = actBtn.getAttribute('data-syn-action');
+      if (act === 'qd-pick') {
+        var fileIn = $('synergyQuickDropInput');
+        if (fileIn) {
+          fileIn.value = '';
+          fileIn.click();
+        }
+        return;
+      }
+      actBtn.disabled = true;
+      try {
+        if (act === 'clip-push') {
+          var pRes = await apiJSON('/api/synergy/clipboard/push', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+          });
+          setHint($('synergyPluginsHint'), (pRes.ok && pRes.data && pRes.data.ok) ? (pRes.data.message || '已推送剪贴板') : ((pRes.data && pRes.data.error) || '推送失败'), (pRes.ok && pRes.data && pRes.data.ok) ? 'ok' : 'err');
+        } else if (act === 'clip-pull') {
+          var gRes = await apiJSON('/api/synergy/clipboard/pull', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+          });
+          setHint($('synergyPluginsHint'), (gRes.ok && gRes.data && gRes.data.ok) ? (gRes.data.message || '已拉取剪贴板') : ((gRes.data && gRes.data.error) || '拉取失败'), (gRes.ok && gRes.data && gRes.data.ok) ? 'ok' : 'err');
+        } else if (act === 'wol-wake') {
+          var sel = $('synergyWolDeviceSelect');
+          var devId = sel ? sel.value : '';
+          var opt = (sel && sel.selectedOptions && sel.selectedOptions[0]) ? sel.selectedOptions[0] : null;
+          var devMac = opt ? (opt.getAttribute('data-mac') || '') : '';
+          var wRes = await apiJSON('/api/synergy/wol/wake', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: devId, mac: devMac })
+          });
+          setHint($('synergyPluginsHint'), (wRes.ok && wRes.data && wRes.data.ok) ? (wRes.data.message || '已发送唤醒包') : ((wRes.data && wRes.data.error) || '唤醒失败'), (wRes.ok && wRes.data && wRes.data.ok) ? 'ok' : 'err');
+        }
+      } catch (e) {
+        setHint($('synergyPluginsHint'), '操作失败：' + e.message, 'err');
+      } finally {
+        actBtn.disabled = false;
+      }
+    });
+  }
+
+  var qdInput = $('synergyQuickDropInput');
+  if (qdInput) {
+    qdInput.addEventListener('change', async function () {
+      var file = qdInput.files && qdInput.files[0];
+      if (!file) return;
+      if (file.size > 64 * 1024 * 1024) {
+        setHint($('synergyPluginsHint'), '文件超过 64 MiB 上限，已取消上传', 'err');
+        return;
+      }
+      setHint($('synergyPluginsHint'), '正在流式上传「' + file.name + '」至路由器快传...', '');
+      try {
+        var fd = new FormData();
+        fd.append('file', file, file.name);
+        var resp = await fetch('/api/synergy/quickdrop/upload', { method: 'POST', body: fd });
+        var data = await resp.json().catch(function () { return {}; });
+        if (resp.ok && data.ok) {
+          setHint($('synergyPluginsHint'), data.message || ('已上传 ' + file.name), 'ok');
+        } else {
+          setHint($('synergyPluginsHint'), data.error || ('上传失败 (HTTP ' + resp.status + ')'), 'err');
+        }
+      } catch (e) {
+        setHint($('synergyPluginsHint'), '上传失败：' + e.message, 'err');
       }
     });
   }

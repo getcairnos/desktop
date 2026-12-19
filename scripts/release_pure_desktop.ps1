@@ -67,7 +67,10 @@ $VerTag     = "v$AppVersion"
 $VerDisplay = "$VerTag ($BuildTag)"
 $ZipName    = "CairnHelper-$VerTag-windows-amd64.zip"
 $ZipPath    = Join-Path $DistDir $ZipName
+$SetupName  = "CairnHelper-Setup-$VerTag-windows-amd64.exe"
+$SetupPath  = Join-Path $DistDir $SetupName
 $DownloadURL = "https://github.com/$GitHubRepo/releases/download/$VerTag/$ZipName"
+$SetupDownloadURL = "https://github.com/$GitHubRepo/releases/download/$VerTag/$SetupName"
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host " CairnHelper Pure-White Release Pipeline | $VerDisplay" -ForegroundColor Cyan
@@ -207,6 +210,56 @@ if ($DryRun) {
 $exeHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host ("  -> 已生成 CairnHelper.exe ({0:N0} 字节, SHA256={1}, --version='{2}')" -f $exeInfo.Length, $exeHash, $verOut) -ForegroundColor Green
 
+# Build zero-UAC single-file installer CairnHelper-Setup-v<Ver>-windows-amd64.exe
+Write-Host "`n[3.5/5] 确定性编译无 UAC 单文件安装器 $SetupName..." -ForegroundColor Yellow
+$SetupDir        = Join-Path $AppDir "cmd\setup"
+$SetupPayloadDir = Join-Path $SetupDir "payload"
+$SetupPayloadExe = Join-Path $SetupPayloadDir "CairnHelper.exe"
+$SetupSysoPath   = Join-Path $SetupDir "rsrc_windows_amd64.syso"
+
+Push-Location $AppDir
+try {
+    New-Item -ItemType Directory -Path $SetupPayloadDir -Force | Out-Null
+    Copy-Item -Path $ExePath -Destination $SetupPayloadExe -Force
+    & $GoExe run ./tools/genrsrc -out cmd/setup/rsrc_windows_amd64.syso -ico assets/cairn.ico -manifest assets/CairnHelper.manifest
+    if ($LASTEXITCODE -ne 0) {
+        Fail "genrsrc 生成安装器 PE 资源失败 (exit=$LASTEXITCODE)"
+    }
+
+    $prevCGO    = $env:CGO_ENABLED
+    $prevGOOS   = $env:GOOS
+    $prevGOARCH = $env:GOARCH
+    $env:CGO_ENABLED = "0"
+    $env:GOOS        = "windows"
+    $env:GOARCH      = "amd64"
+    try {
+        $setupLdflags = "-H=windowsgui -X main.setupBuildTag=$BuildTag"
+        & $GoExe build -tags setup_embed -trimpath -ldflags $setupLdflags -o $SetupPath ./cmd/setup
+        if ($LASTEXITCODE -ne 0) {
+            Fail "go build CairnHelper-Setup 失败 (exit=$LASTEXITCODE)"
+        }
+    } finally {
+        $env:CGO_ENABLED = $prevCGO
+        $env:GOOS        = $prevGOOS
+        $env:GOARCH      = $prevGOARCH
+    }
+} finally {
+    Pop-Location
+    if (Test-Path $SetupPayloadExe) { Remove-Item -Path $SetupPayloadExe -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $SetupSysoPath) { Remove-Item -Path $SetupSysoPath -Force -ErrorAction SilentlyContinue }
+}
+
+$setupInfo = Get-Item $SetupPath
+if ($setupInfo.Length -lt $exeInfo.Length) {
+    Fail "安装器体积异常 ($($setupInfo.Length) < $($exeInfo.Length))"
+}
+$setupVerOut = (& $SetupPath --version 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or ($setupVerOut -notlike "*$VerTag*")) {
+    Fail "安装器 --version 自检失败 (exit=$LASTEXITCODE, out='$setupVerOut', expected '$VerTag')"
+}
+$setupHash = (Get-FileHash -Path $SetupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Host ("  -> 已生成单文件安装器: {0} ({1:N0} 字节, SHA256={2}, --version='{3}')" -f $SetupName, $setupInfo.Length, $setupHash, $setupVerOut) -ForegroundColor Green
+
 # ------------------------------------------------------------------
 # [4/5] Package Zip, SHA-256 & Standard latest.json
 # ------------------------------------------------------------------
@@ -242,26 +295,30 @@ $zipHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant
 $updatedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 
 # Write SHA256SUMS.txt
-$sumsText = "$zipHash  $ZipName`n$exeHash  CairnHelper.exe`n"
+$sumsText = "$zipHash  $ZipName`n$setupHash  $SetupName`n$exeHash  CairnHelper.exe`n"
 [System.IO.File]::WriteAllText($SumsPath, $sumsText, $utf8NoBom)
 
 # Write latest.json aligned 100% with app/self_update.go RouterHelperMeta semantics:
 #   sha256 / size_bytes describe CairnHelper.exe (for binary self-update verification),
 #   while zip_* fields describe the downloadable release archive.
 $manifestObj = [ordered]@{
-    ok               = $true
-    available        = $true
-    filename         = "CairnHelper.exe"
-    version          = $VerTag
-    version_display  = $VerDisplay
-    sha256           = $exeHash
-    size_bytes       = [int64]$exeInfo.Length
-    zip_filename     = $ZipName
-    zip_sha256       = $zipHash
-    zip_size_bytes   = [int64]$zipInfo.Length
-    zip_download_url = $DownloadURL
-    updated_at       = $updatedAt
-    download_url     = $DownloadURL
+    ok                 = $true
+    available          = $true
+    filename           = "CairnHelper.exe"
+    version            = $VerTag
+    version_display    = $VerDisplay
+    sha256             = $exeHash
+    size_bytes         = [int64]$exeInfo.Length
+    zip_filename       = $ZipName
+    zip_sha256         = $zipHash
+    zip_size_bytes     = [int64]$zipInfo.Length
+    zip_download_url   = $DownloadURL
+    setup_filename     = $SetupName
+    setup_sha256       = $setupHash
+    setup_size_bytes   = [int64]$setupInfo.Length
+    setup_download_url = $SetupDownloadURL
+    updated_at         = $updatedAt
+    download_url       = $DownloadURL
 }
 $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
 [System.IO.File]::WriteAllText($LatestJson, $manifestJson, $utf8NoBom)
@@ -289,8 +346,8 @@ if (-not $ghCmd) {
 }
 
 Write-Host "`n[5/5] 发布至 GitHub Release ($GitHubRepo / $VerTag)..." -ForegroundColor Yellow
-$releaseNotes = "CairnHelper $VerDisplay pure-white Windows amd64 release.`n`n- SHA-256 ($ZipName): $zipHash`n- SHA-256 (CairnHelper.exe): $exeHash"
-& $ghCmd.Source release create $VerTag $ZipPath $LatestJson $SumsPath --repo $GitHubRepo --title "CairnHelper $VerTag" --notes $releaseNotes
+$releaseNotes = "CairnHelper $VerDisplay pure-white Windows amd64 release.`n`n- SHA-256 ($ZipName): $zipHash`n- SHA-256 ($SetupName): $setupHash`n- SHA-256 (CairnHelper.exe): $exeHash"
+& $ghCmd.Source release create $VerTag $ZipPath $SetupPath $LatestJson $SumsPath --repo $GitHubRepo --title "CairnHelper $VerTag" --notes $releaseNotes
 if ($LASTEXITCODE -ne 0) {
     Fail "gh release create 失败 (exit=$LASTEXITCODE)"
 }
