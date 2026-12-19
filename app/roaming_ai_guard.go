@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bufio"
+	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -297,6 +300,7 @@ type RoamingAIGuardStatus struct {
 	RecentBlocks           []FailClosedBlockEvent `json:"recent_blocks"`
 	ProtectedAppCount      int                    `json:"protected_app_count"`
 	ProtectedEcoCount      int                    `json:"protected_ecosystem_count"`
+	DomesticCIDRCount      int                    `json:"domestic_cidr_count"`
 	GeoIPAttribution       string                 `json:"geoip_attribution"`
 	WFPStatus              WFPGuardStatus         `json:"wfp_status"`
 	AlertBanner            string                 `json:"alert_banner,omitempty"`
@@ -345,11 +349,12 @@ func NewRoamingAIGuardEngine(splitMode string, failClosedEnabled bool) *RoamingA
 }
 
 // SetDomesticCIDRs replaces the DB-IP CN CIDR list used for L2 domestic direct routing.
+// Attribution: IP Geolocation by DB-IP (CC BY 4.0).
 func (e *RoamingAIGuardEngine) SetDomesticCIDRs(cidrs []string) int {
 	parsed := make([]*net.IPNet, 0, len(cidrs))
 	for _, raw := range cidrs {
 		s := strings.TrimSpace(raw)
-		if s == "" {
+		if s == "" || strings.HasPrefix(s, "#") {
 			continue
 		}
 		_, ipNet, err := net.ParseCIDR(s)
@@ -359,8 +364,106 @@ func (e *RoamingAIGuardEngine) SetDomesticCIDRs(cidrs []string) int {
 	}
 	e.mu.Lock()
 	e.domesticCIDRs = parsed
+	e.updatedAt = time.Now().Format("15:04:05")
 	e.mu.Unlock()
 	return len(parsed)
+}
+
+// LoadDomesticCIDRsFromReader loads a newline-delimited DB-IP China mainland CIDR dataset
+// (comments starting with '#' and blank lines are skipped). Attribution: IP Geolocation by DB-IP.
+func (e *RoamingAIGuardEngine) LoadDomesticCIDRsFromReader(r io.Reader) (int, error) {
+	if r == nil {
+		return 0, nil
+	}
+	scanner := bufio.NewScanner(r)
+	var cidrs []string
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if line != "" {
+			cidrs = append(cidrs, line)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 0, err
+	}
+	if len(cidrs) == 0 {
+		return 0, nil
+	}
+	return e.SetDomesticCIDRs(cidrs), nil
+}
+
+// LoadDomesticCIDRsFromFile loads a cached/external DB-IP China mainland CIDR list file.
+// Attribution: IP Geolocation by DB-IP (CC BY 4.0).
+func (e *RoamingAIGuardEngine) LoadDomesticCIDRsFromFile(path string) (int, error) {
+	f, err := os.Open(strings.TrimSpace(path))
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	return e.LoadDomesticCIDRsFromReader(f)
+}
+
+// UpdateEcosystemDomains hot-reloads the high-risk AI ecosystem domain families synced from the router.
+// Always preserves built-in defaults for any ecosystem not explicitly overridden when mergeWithDefaults is true.
+func (e *RoamingAIGuardEngine) UpdateEcosystemDomains(ecos map[string][]string, mergeWithDefaults bool) {
+	next := make(map[string][]string)
+	if mergeWithDefaults {
+		for k, v := range DefaultHighRiskEcosystemDomains() {
+			next[k] = append([]string(nil), v...)
+		}
+	}
+	for rawID, domains := range ecos {
+		id := strings.ToLower(strings.TrimSpace(rawID))
+		if id == "" {
+			continue
+		}
+		cleaned := make([]string, 0, len(domains))
+		seen := make(map[string]struct{}, len(domains))
+		for _, d := range domains {
+			norm := normalizeDomainHost(d)
+			if norm == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			cleaned = append(cleaned, norm)
+		}
+		if len(cleaned) > 0 {
+			next[id] = cleaned
+		}
+	}
+	if len(next) == 0 {
+		return
+	}
+	e.mu.Lock()
+	e.ecosystemDomains = next
+	e.updatedAt = time.Now().Format("15:04:05")
+	e.mu.Unlock()
+}
+
+// IsDomesticDomain reports whether host matches the L2 China mainland domain suffix table.
+func (e *RoamingAIGuardEngine) IsDomesticDomain(host string) bool {
+	clean := normalizeDomainHost(host)
+	if clean == "" {
+		return false
+	}
+	e.mu.RLock()
+	suffixes := e.domesticSuffixes
+	e.mu.RUnlock()
+	for _, sfx := range suffixes {
+		if domainMatchesSuffix(clean, sfx) {
+			return true
+		}
+	}
+	return false
 }
 
 // SetCustomProtectedExes updates additional user-configured protected executable names (synced from router).
@@ -711,6 +814,7 @@ func (e *RoamingAIGuardEngine) Status() RoamingAIGuardStatus {
 		RecentBlocks:           blocks,
 		ProtectedAppCount:      len(e.catalog) + len(e.customExes),
 		ProtectedEcoCount:      len(e.ecosystemDomains),
+		DomesticCIDRCount:      len(e.domesticCIDRs),
 		GeoIPAttribution:       DBIPAttribution,
 		WFPStatus:              e.lastWFPStatus,
 		AlertBanner:            alert,

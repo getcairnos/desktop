@@ -18,6 +18,7 @@ const panelScriptHTML = `<script>
     lastComputeFetchMs: 0,
     updatePhase: 'idle',
     updateLatestVer: '',
+    updateDismissedVer: '',
     rlPairExpanded: false,
     rlSnap: null,
     ucDrawerExpanded: false,
@@ -1181,7 +1182,7 @@ const panelScriptHTML = `<script>
     renderLocalStatusPills();
   }
 
-  async function refreshAll() {
+  async function refreshAll(skipUpdatePoll) {
     try {
       var res = await apiJSON('/api/status');
       renderStatus(res.data);
@@ -1205,6 +1206,9 @@ const panelScriptHTML = `<script>
     } catch (_) {}
     refreshLanDevices(false);
     refreshComputeEngines(false);
+    if (!skipUpdatePoll) {
+      pollSelfUpdateStatus(false);
+    }
   }
 
   function isPrivateLanIPv4(ip) {
@@ -2256,11 +2260,79 @@ const panelScriptHTML = `<script>
     }
   }
 
+  function formatUpdateShortVersion(latestVer) {
+    var shortVer = (String(latestVer || '').split(' ')[0] || '新版').trim();
+    if (shortVer && shortVer !== '新版' && shortVer.charAt(0) !== 'v' && shortVer.charAt(0) !== 'V') {
+      shortVer = 'v' + shortVer;
+    }
+    return shortVer || '新版';
+  }
+
+  function renderAutoUpdateStatus(upd) {
+    if (!upd || state.updatePhase === 'checking' || state.updatePhase === 'applying') {
+      return;
+    }
+    var bar = $('globalUpdateBar');
+    if (bar && bar.classList.contains('is-err') && !bar.classList.contains('hidden')) {
+      return;
+    }
+    var btn = $('btnCheckUpdate');
+    if (upd.update_available) {
+      var latestVer = String(upd.remote_version || '').trim();
+      var shortVer = formatUpdateShortVersion(latestVer);
+      var dismissKey = latestVer || shortVer;
+      state.updatePhase = 'ready';
+      state.updateLatestVer = latestVer || shortVer;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '点此升级 ' + shortVer;
+        btn.title = '发现新版本 ' + (latestVer || shortVer) + '，点击立即原地更新并重启';
+      }
+      if (state.updateDismissedVer !== dismissKey) {
+        showGlobalUpdateBar({
+          tone: 'is-available',
+          text: '发现新版本 ' + shortVer,
+          title: '发现新版本 ' + (latestVer || shortVer) + '，点击右侧立即更新并重启',
+          actionLabel: '立即更新',
+          actionType: 'apply',
+          actionPrimary: true
+        });
+      }
+      return;
+    }
+    if (state.updatePhase === 'ready') {
+      state.updatePhase = 'idle';
+      state.updateLatestVer = '';
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '检查更新';
+        btn.title = '';
+      }
+      if (bar && bar.classList.contains('is-available') && !bar.classList.contains('hidden')) {
+        hideGlobalUpdateBar();
+      }
+    }
+  }
+
+  async function pollSelfUpdateStatus(triggerAuto) {
+    if (state.updatePhase === 'checking' || state.updatePhase === 'applying') {
+      return;
+    }
+    try {
+      var url = triggerAuto ? '/api/update/status?auto=1' : '/api/update/status';
+      var res = await apiJSON(url);
+      if (!res.ok) return;
+      var upd = (res.data && res.data.status) ? res.data.status : res.data;
+      renderAutoUpdateStatus(upd);
+    } catch (_) {}
+  }
+
   async function triggerSelfUpdateCheck() {
     var btn = $('btnCheckUpdate');
     if (state.updatePhase === 'checking' || state.updatePhase === 'applying') {
       return;
     }
+    state.updateDismissedVer = '';
     state.updatePhase = 'checking';
     if (btn) {
       btn.disabled = true;
@@ -2293,12 +2365,9 @@ const panelScriptHTML = `<script>
           actionPrimary: false
         });
       } else if (hasUpdate) {
+        var shortVer = formatUpdateShortVersion(latestVer);
         state.updatePhase = 'ready';
-        state.updateLatestVer = latestVer;
-        var shortVer = (latestVer.split(' ')[0] || '新版').trim();
-        if (shortVer && shortVer !== '新版' && shortVer.charAt(0) !== 'v' && shortVer.charAt(0) !== 'V') {
-          shortVer = 'v' + shortVer;
-        }
+        state.updateLatestVer = latestVer || shortVer;
         if (btn) {
           btn.disabled = false;
           btn.textContent = '点此升级 ' + shortVer;
@@ -2366,6 +2435,9 @@ const panelScriptHTML = `<script>
 
   if ($('btnGlobalUpdateClose')) {
     $('btnGlobalUpdateClose').addEventListener('click', function () {
+      if (state.updatePhase === 'ready') {
+        state.updateDismissedVer = state.updateLatestVer || '__dismissed__';
+      }
       hideGlobalUpdateBar();
     });
   }
@@ -3514,8 +3586,10 @@ const panelScriptHTML = `<script>
     });
   }
 
-  refreshAll();
-  setInterval(refreshAll, 5000);
+  refreshAll(true);
+  pollSelfUpdateStatus(true);
+  setTimeout(function () { pollSelfUpdateStatus(false); }, 2500);
+  setInterval(function () { refreshAll(false); }, 5000);
 
   try {
     var qs = new URLSearchParams(window.location.search || '');

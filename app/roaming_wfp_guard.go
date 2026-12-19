@@ -353,13 +353,24 @@ func (c *WFPGuardController) ApplyPolicy(policy WFPGuardPolicy) (WFPGuardStatus,
 	// Empty rule set -> disarm cleanly (idempotent), while preserving validated ProtectedExePaths
 	// in lastPolicy when in LAN_GUARD so 0ms power-resume Fail-Closed knows which AI apps to lock.
 	if len(rules) == 0 {
+		var nextProtectedExes []string
+		if len(policy.ProtectedExePaths) > 0 {
+			cleanExes, sErr := SanitizeProtectedExePaths(policy.ProtectedExePaths)
+			if sErr != nil {
+				c.lastError = sErr.Error()
+				return c.statusLocked(), sErr
+			}
+			nextProtectedExes = cleanExes
+		} else if len(c.lastPolicy.ProtectedExePaths) > 0 {
+			// Preserve previously validated protected paths when disarming without supplying a new list.
+			nextProtectedExes = append([]string(nil), c.lastPolicy.ProtectedExePaths...)
+		}
+
 		clearErr := c.backend.ClearAll()
 		c.armed = false
 		c.dryRun = policy.DryRun
 		c.ruleCount = 0
-		if cleanExes, sErr := SanitizeProtectedExePaths(policy.ProtectedExePaths); sErr == nil && len(cleanExes) > 0 {
-			policy.ProtectedExePaths = cleanExes
-		}
+		policy.ProtectedExePaths = nextProtectedExes
 		c.appCount = 0
 		c.lastPolicy = policy
 		c.cleanupCount++

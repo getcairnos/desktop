@@ -61,14 +61,16 @@ type RoamingSvcStatusResp struct {
 	ForwardPort      int    `json:"forward_port,omitempty"`
 	LastError        string `json:"last_error,omitempty"`
 	DiagTail         string `json:"diag_tail,omitempty"`
-	GuardState       string `json:"guard_state,omitempty"`
-	SplitMode        string `json:"split_mode,omitempty"`
-	WFPArmed         bool   `json:"wfp_armed"`
-	WFPRuleCount     int    `json:"wfp_rule_count,omitempty"`
-	WFPBackend       string `json:"wfp_backend,omitempty"`
-	PowerResumeCount int    `json:"power_resume_count,omitempty"`
-	LastPowerEvent   string `json:"last_power_event,omitempty"`
-	GuardLastError   string `json:"guard_last_error,omitempty"`
+	GuardState        string `json:"guard_state,omitempty"`
+	SplitMode         string `json:"split_mode,omitempty"`
+	WFPArmed          bool   `json:"wfp_armed"`
+	WFPDynamicSession bool   `json:"wfp_dynamic_session"`
+	WFPRuleCount      int    `json:"wfp_rule_count,omitempty"`
+	WFPBackend        string `json:"wfp_backend,omitempty"`
+	WFPHealthOK       bool   `json:"wfp_health_ok"`
+	PowerResumeCount  int    `json:"power_resume_count,omitempty"`
+	LastPowerEvent    string `json:"last_power_event,omitempty"`
+	GuardLastError    string `json:"guard_last_error,omitempty"`
 }
 
 // RoamingServiceSCMStatus is a non-elevated read-only snapshot of CairnRoamingSvc in Windows SCM.
@@ -424,14 +426,16 @@ func (s *RoamingServiceServer) statusSnapshot() RoamingSvcStatusResp {
 		ForwardPort:      forwardPort,
 		LastError:        lastError,
 		DiagTail:         diag,
-		GuardState:       wfpSt.GuardState,
-		SplitMode:        wfpSt.SplitMode,
-		WFPArmed:         wfpSt.Armed,
-		WFPRuleCount:     wfpSt.RuleCount,
-		WFPBackend:       wfpSt.BackendName,
-		PowerResumeCount: powerCount,
-		LastPowerEvent:   lastPowerEv,
-		GuardLastError:   wfpSt.LastError,
+		GuardState:        wfpSt.GuardState,
+		SplitMode:         wfpSt.SplitMode,
+		WFPArmed:          wfpSt.Armed,
+		WFPDynamicSession: wfpSt.DynamicSession,
+		WFPRuleCount:      wfpSt.RuleCount,
+		WFPBackend:        wfpSt.BackendName,
+		WFPHealthOK:       wfpSt.LastHealthOK,
+		PowerResumeCount:  powerCount,
+		LastPowerEvent:    lastPowerEv,
+		GuardLastError:    wfpSt.LastError,
 	}
 }
 

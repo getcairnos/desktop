@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -883,5 +884,213 @@ func TestSelfUpdateSecuritySSRFAndZipSlip(t *testing.T) {
 	}
 	if _, _, err := mgr.fetchRouterMeta(context.Background()); err == nil || !strings.Contains(err.Error(), "非当前路由器主机") {
 		t.Fatalf("expected Router meta SSRF redirect rejection, got: %v", err)
+	}
+}
+
+func TestSelfUpdateMaybeTriggerBackgroundCheck(t *testing.T) {
+	if defaultSelfUpdateInitialDelay != 5*time.Second {
+		t.Fatalf("expected defaultSelfUpdateInitialDelay=5s, got %v", defaultSelfUpdateInitialDelay)
+	}
+	if defaultSelfUpdateCheckInterval != 10*time.Minute {
+		t.Fatalf("expected defaultSelfUpdateCheckInterval=10m, got %v", defaultSelfUpdateCheckInterval)
+	}
+
+	tmpDir := t.TempDir()
+	exePath := filepath.Join(tmpDir, "CairnHelper.exe")
+	if err := os.WriteFile(exePath, []byte("local-v139-binary"), 0755); err != nil {
+		t.Fatalf("write fake exe: %v", err)
+	}
+
+	var hitCount atomic.Int32
+	checkDone := make(chan struct{}, 8)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/latest.json" {
+			http.NotFound(w, r)
+			return
+		}
+		hitCount.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(RouterHelperMeta{
+			OK:          true,
+			Available:   true,
+			Version:     "1.4.0",
+			DownloadURL: "http://" + r.Host + "/CairnHelper.zip",
+		})
+		select {
+		case checkDone <- struct{}{}:
+		default:
+		}
+	}))
+	defer ts.Close()
+
+	mgr := NewSelfUpdateManager(nil, nil, nil)
+	mgr.exePathFn = func() (string, error) { return exePath, nil }
+	mgr.baseURLOvr = ts.URL // 404 for router meta, deterministic offline
+	mgr.githubMetaURLOvr = ts.URL + "/latest.json"
+	mgr.currentVersionOvr = "1.3.9"
+
+	// 1. Concurrent storm on first trigger (never checked): exactly one caller succeeds and triggers 1 request.
+	const callers = 16
+	var triggered atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			if mgr.MaybeTriggerBackgroundCheck(3 * time.Minute) {
+				triggered.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := triggered.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 concurrent trigger to win debounce, got %d", got)
+	}
+
+	select {
+	case <-checkDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for first background check to complete")
+	}
+
+	// Wait briefly for CheckForUpdate to finish updating state.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := mgr.StatusSnapshot()
+		if !st.Checking && st.UpdateAvailable && st.RemoteVersion == "1.4.0" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	st := mgr.StatusSnapshot()
+	if !st.UpdateAvailable || st.RemoteVersion != "1.4.0" {
+		t.Fatalf("expected UpdateAvailable=true RemoteVersion=1.4.0, got %+v", st)
+	}
+	if got := hitCount.Load(); got != 1 {
+		t.Fatalf("expected 1 GitHub request after storm, got %d", got)
+	}
+
+	// 2. Within cooldown (< 3 minutes): must not trigger again.
+	if mgr.MaybeTriggerBackgroundCheck(3 * time.Minute) {
+		t.Fatalf("expected MaybeTriggerBackgroundCheck to return false within 3m cooldown")
+	}
+	if got := hitCount.Load(); got != 1 {
+		t.Fatalf("expected hitCount to stay 1 during cooldown, got %d", got)
+	}
+
+	// 3. After cooldown (> 3 minutes) but while busy (checking / updating / restartScheduled): must not trigger.
+	mgr.mu.Lock()
+	mgr.lastCheckedAt = time.Now().Add(-5 * time.Minute)
+	mgr.lastTriggerAt = time.Now().Add(-5 * time.Minute)
+	mgr.checking = true
+	mgr.mu.Unlock()
+	if mgr.MaybeTriggerBackgroundCheck(3 * time.Minute) {
+		t.Fatalf("expected false while checking=true")
+	}
+
+	mgr.mu.Lock()
+	mgr.checking = false
+	mgr.updating = true
+	mgr.mu.Unlock()
+	if mgr.MaybeTriggerBackgroundCheck(3 * time.Minute) {
+		t.Fatalf("expected false while updating=true")
+	}
+
+	mgr.mu.Lock()
+	mgr.updating = false
+	mgr.restartScheduled = true
+	mgr.mu.Unlock()
+	if mgr.MaybeTriggerBackgroundCheck(3 * time.Minute) {
+		t.Fatalf("expected false while restartScheduled=true")
+	}
+
+	// 4. After cooldown and idle: must trigger again exactly once.
+	mgr.mu.Lock()
+	mgr.restartScheduled = false
+	mgr.mu.Unlock()
+	if !mgr.MaybeTriggerBackgroundCheck(3 * time.Minute) {
+		t.Fatalf("expected MaybeTriggerBackgroundCheck to return true after cooldown elapsed")
+	}
+	select {
+	case <-checkDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for second background check after cooldown")
+	}
+	if got := hitCount.Load(); got != 2 {
+		t.Fatalf("expected hitCount=2 after second trigger, got %d", got)
+	}
+}
+
+func TestHandleUpdateStatusAutoQueryParam(t *testing.T) {
+	tmpDir := t.TempDir()
+	exePath := filepath.Join(tmpDir, "CairnHelper.exe")
+	if err := os.WriteFile(exePath, []byte("local-v139-handler-test"), 0755); err != nil {
+		t.Fatalf("write fake exe: %v", err)
+	}
+
+	var hitCount atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/latest.json" {
+			http.NotFound(w, r)
+			return
+		}
+		hitCount.Add(1)
+		_ = json.NewEncoder(w).Encode(RouterHelperMeta{
+			OK:          true,
+			Available:   true,
+			Version:     "1.4.0",
+			DownloadURL: "http://" + r.Host + "/CairnHelper.zip",
+		})
+	}))
+	defer ts.Close()
+
+	mgr := NewSelfUpdateManager(nil, nil, nil)
+	mgr.exePathFn = func() (string, error) { return exePath, nil }
+	mgr.baseURLOvr = ts.URL
+	mgr.githubMetaURLOvr = ts.URL + "/latest.json"
+	mgr.currentVersionOvr = "1.3.9"
+
+	app := &AppController{selfUpdate: mgr}
+	wp := &WebPanelServer{app: app}
+
+	// 1. Plain GET /api/update/status must NOT trigger background check.
+	req1 := httptest.NewRequest(http.MethodGet, "/api/update/status", nil)
+	rec1 := httptest.NewRecorder()
+	wp.handleUpdateStatus(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 for plain status, got %d", rec1.Code)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := hitCount.Load(); got != 0 {
+		t.Fatalf("expected plain /api/update/status not to trigger check, got %d hits", got)
+	}
+
+	// 2. GET /api/update/status?auto=1 triggers background check without blocking and updates snapshot.
+	req2 := httptest.NewRequest(http.MethodGet, "/api/update/status?auto=1", nil)
+	rec2 := httptest.NewRecorder()
+	wp.handleUpdateStatus(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for auto=1 status, got %d", rec2.Code)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var finalBody struct {
+		OK     bool             `json:"ok"`
+		Status SelfUpdateStatus `json:"status"`
+	}
+	for time.Now().Before(deadline) {
+		req3 := httptest.NewRequest(http.MethodGet, "/api/update/status", nil)
+		rec3 := httptest.NewRecorder()
+		wp.handleUpdateStatus(rec3, req3)
+		if err := json.Unmarshal(rec3.Body.Bytes(), &finalBody); err == nil && finalBody.Status.UpdateAvailable {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !finalBody.OK || !finalBody.Status.UpdateAvailable || finalBody.Status.RemoteVersion != "1.4.0" {
+		t.Fatalf("expected auto=1 background check to populate UpdateAvailable=true v1.4.0, got %+v", finalBody)
+	}
+	if got := hitCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 GitHub check hit, got %d", got)
 	}
 }

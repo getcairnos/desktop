@@ -24,12 +24,13 @@ import (
 )
 
 const (
-	defaultSelfUpdateInitialDelay  = 15 * time.Second
-	defaultSelfUpdateCheckInterval = 30 * time.Minute
-	defaultSelfUpdateMinBytes      = int64(1 << 20) // 1 MB sanity floor to prevent corrupt/HTML downloads
-	defaultSelfUpdateMaxBytes      = int64(128 << 20)
-	defaultSelfUpdateZipPath       = "/api/client-downloads/CairnHelper-Windows-%E5%AE%8C%E6%95%B4%E7%BB%BF%E8%89%B2%E5%8C%85.zip"
-	DefaultGitHubLatestJSONURL     = "https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json"
+	defaultSelfUpdateInitialDelay      = 5 * time.Second
+	defaultSelfUpdateCheckInterval     = 10 * time.Minute
+	defaultSelfUpdateAutoTriggerMinGap = 3 * time.Minute
+	defaultSelfUpdateMinBytes          = int64(1 << 20) // 1 MB sanity floor to prevent corrupt/HTML downloads
+	defaultSelfUpdateMaxBytes          = int64(128 << 20)
+	defaultSelfUpdateZipPath           = "/api/client-downloads/CairnHelper-Windows-%E5%AE%8C%E6%95%B4%E7%BB%BF%E8%89%B2%E5%8C%85.zip"
+	DefaultGitHubLatestJSONURL         = "https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json"
 )
 
 // RouterHelperMeta mirrors GET /api/client-downloads/helper-meta on the router
@@ -113,6 +114,7 @@ type SelfUpdateManager struct {
 	updating         bool
 	restartScheduled bool
 	lastCheckedAt    time.Time
+	lastTriggerAt    time.Time
 	lastError        string
 	notifiedSHA      string
 
@@ -225,9 +227,7 @@ func (m *SelfUpdateManager) Start() {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			checkCtx, checkCancel := context.WithTimeout(ctx, 10*time.Second)
-			_, _ = m.CheckForUpdate(checkCtx, false)
-			checkCancel()
+			m.MaybeTriggerBackgroundCheck(defaultSelfUpdateAutoTriggerMinGap)
 		}
 
 		ticker := time.NewTicker(interval)
@@ -237,9 +237,7 @@ func (m *SelfUpdateManager) Start() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				checkCtx, checkCancel := context.WithTimeout(ctx, 10*time.Second)
-				_, _ = m.CheckForUpdate(checkCtx, false)
-				checkCancel()
+				m.MaybeTriggerBackgroundCheck(defaultSelfUpdateAutoTriggerMinGap)
 			}
 		}
 	}()
@@ -494,24 +492,41 @@ func (m *SelfUpdateManager) StatusSnapshot() SelfUpdateStatus {
 	}
 }
 
-// TriggerAutoCheckIfStale triggers a non-blocking update check if no check has run in the last 5 minutes.
-func (m *SelfUpdateManager) TriggerAutoCheckIfStale() {
-	m.mu.RLock()
-	last := m.lastCheckedAt
-	checking := m.checking
-	updating := m.updating
-	m.mu.RUnlock()
-	if checking || updating {
-		return
+// MaybeTriggerBackgroundCheck triggers a non-blocking background update check if no check/update/restart
+// is in progress and both lastCheckedAt and lastTriggerAt are older than minInterval.
+// It uses lastTriggerAt under lock to debounce concurrent callers (e.g. multiple panel opens in the same second).
+func (m *SelfUpdateManager) MaybeTriggerBackgroundCheck(minInterval time.Duration) bool {
+	if minInterval <= 0 {
+		minInterval = defaultSelfUpdateAutoTriggerMinGap
 	}
-	if !last.IsZero() && time.Since(last) < 5*time.Minute {
-		return
+	now := time.Now()
+	m.mu.Lock()
+	if m.checking || m.updating || m.restartScheduled {
+		m.mu.Unlock()
+		return false
 	}
+	if !m.lastCheckedAt.IsZero() && now.Sub(m.lastCheckedAt) < minInterval {
+		m.mu.Unlock()
+		return false
+	}
+	if !m.lastTriggerAt.IsZero() && now.Sub(m.lastTriggerAt) < minInterval {
+		m.mu.Unlock()
+		return false
+	}
+	m.lastTriggerAt = now
+	m.mu.Unlock()
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_, _ = m.CheckForUpdate(ctx, false)
 	}()
+	return true
+}
+
+// TriggerAutoCheckIfStale triggers a non-blocking update check if no check has run in the last 5 minutes.
+func (m *SelfUpdateManager) TriggerAutoCheckIfStale() {
+	m.MaybeTriggerBackgroundCheck(5 * time.Minute)
 }
 
 type updateEndpointCandidate struct {
@@ -864,6 +879,10 @@ func (m *SelfUpdateManager) fetchRouterMeta(ctx context.Context) (RouterHelperMe
 // CheckForUpdate queries both router and GitHub official manifest and determines whether an update is available.
 func (m *SelfUpdateManager) CheckForUpdate(ctx context.Context, manual bool) (SelfUpdateStatus, error) {
 	m.mu.Lock()
+	if m.checking {
+		m.mu.Unlock()
+		return m.StatusSnapshot(), nil
+	}
 	m.checking = true
 	if manual {
 		m.lastError = ""

@@ -54,12 +54,35 @@ type DeviceEnvActiveAIApp struct {
 	PreflightVerdict string   `json:"preflight_verdict,omitempty"`
 }
 
-// DeviceEnvRoamingInfo captures the host's roaming tunnel & fail-closed status.
+// DeviceEnvRoamingInfo captures the host's roaming tunnel, WFP outbound lock & fail-closed status.
 type DeviceEnvRoamingInfo struct {
-	TunnelActive           bool   `json:"tunnel_active"`
-	LinkMode               string `json:"link_mode,omitempty"`
-	LinkLatencyMs          int64  `json:"link_latency_ms"`
-	FailClosedBlockedCount int    `json:"fail_closed_blocked_count"`
+	TunnelActive           bool                   `json:"tunnel_active"`
+	LinkMode               string                 `json:"link_mode,omitempty"`
+	LinkLatencyMs          int64                  `json:"link_latency_ms"`
+	SplitMode              string                 `json:"split_mode,omitempty"`
+	WFPArmed               bool                   `json:"wfp_armed"`
+	WFPDynamicSession      bool                   `json:"wfp_dynamic_session"`
+	WFPRuleCount           int                    `json:"wfp_rule_count"`
+	SlotPinTripped         bool                   `json:"slot_pin_tripped"`
+	FailClosedBlockedCount int                    `json:"fail_closed_blocked_count"`
+	RecentBlocks           []FailClosedBlockEvent `json:"recent_blocks,omitempty"`
+}
+
+const maxEnvSnapshotRecentBlocks = 10
+
+// TruncateRecentFailClosedBlocks returns up to maxEnvSnapshotRecentBlocks (10) most recent
+// sanitized Fail-Closed block events suitable for POST /api/host/env-snapshot.
+func TruncateRecentFailClosedBlocks(events []FailClosedBlockEvent) []FailClosedBlockEvent {
+	if len(events) == 0 {
+		return nil
+	}
+	start := 0
+	if len(events) > maxEnvSnapshotRecentBlocks {
+		start = len(events) - maxEnvSnapshotRecentBlocks
+	}
+	out := make([]FailClosedBlockEvent, len(events)-start)
+	copy(out, events[start:])
+	return out
 }
 
 // DeviceEnvSnapshot is the ADR-012 OS/desktop environment snapshot reported by CairnHelper
@@ -560,6 +583,9 @@ func (r *DeviceEnvReporter) Snapshot() DeviceEnvSnapshot {
 	}
 	if r.lastSnap.Roaming != nil {
 		rCopy := *r.lastSnap.Roaming
+		if len(r.lastSnap.Roaming.RecentBlocks) > 0 {
+			rCopy.RecentBlocks = append([]FailClosedBlockEvent(nil), r.lastSnap.Roaming.RecentBlocks...)
+		}
 		cp.Roaming = &rCopy
 	}
 	return cp

@@ -67,6 +67,8 @@ type AppController struct {
 	roaming       *RoamingGuardManager
 	roamingTunnel *RoamingTunnelManager
 	aiGuard                *RoamingAIGuardEngine
+	roamingIngress         *RoamingIngressClient
+	roamingPolicy          *RoamingPolicySyncer
 	wfpPushMu                  sync.Mutex
 	roamingSvcOpBusy           atomic.Bool
 	hostsCleanOpBusy           atomic.Bool
@@ -180,6 +182,29 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.getRouterConnSnapshot,
 	)
 	a.aiGuard = NewRoamingAIGuardEngine(a.roamingSplitMode, a.roamingFailClosed)
+	a.roamingIngress = NewRoamingIngressClient(RoamingIngressConfig{ClientID: a.clientID}, a.aiGuard)
+	a.roamingIngress.SetCallbacks(func(reason string) {
+		go a.pushWFPPolicyToService()
+		a.requestTrayRefresh()
+		if a.deviceEnv != nil {
+			a.deviceEnv.TriggerReport()
+		}
+		switch reason {
+		case IngressReasonSlotPinTripped:
+			a.onFeedBalloon(AppNameCN+" · 固定出口锁定熔断", "自家路由器固定落地槽位触发锁定（PinTripped），已自动阻断受保护 AI 客户端直连。")
+		case IngressReasonAuthRevoked:
+			a.onFeedBalloon(AppNameCN+" · 漫游凭证已吊销", "路由器已吊销本机漫游授权，已切入 Fail-Closed 熔断保护。")
+		case IngressReasonHeartbeatTimeout:
+			a.onFeedBalloon(AppNameCN+" · 漫游隧道断链熔断", "与自家成蹊路由器心跳连续超时，已切入 Fail-Closed 保护防止 IP 漂移。")
+		}
+	}, func() {
+		go a.pushWFPPolicyToService()
+		a.requestTrayRefresh()
+		if a.deviceEnv != nil {
+			a.deviceEnv.TriggerReport()
+		}
+	})
+	a.roamingPolicy = NewRoamingPolicySyncer("", a.aiGuard, a.roamingIngress)
 	a.roamingTunnel.SetTunMode(a.roamingTunMode)
 	a.roaming.preProbeStopTunnelFn = a.roamingTunnel.StopTunnelForHomeLAN
 	a.roaming.onStateEvaluated = func(st RoamingStatus, profWithSecret *RoamingHomeProfile) {
@@ -188,6 +213,10 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.EvaluateAwayAIPrompt(nil)
 	}
 	a.roaming.onHomeLANEntered = func(st RoamingStatus) {
+		if a.roamingIngress != nil {
+			a.roamingIngress.StopHeartbeat()
+			a.roamingIngress.ResetActiveProtectedConns()
+		}
 		a.requestTrayRefresh()
 		if a.deviceEnv != nil {
 			a.deviceEnv.TriggerReport()
@@ -211,6 +240,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 			a.aiGuard.UpdateGuardState(GuardStateRoamingConnected)
 			go a.pushWFPPolicyToService()
 		}
+		a.startRoamingIngressAndPolicySync()
 		a.requestTrayRefresh()
 		if a.sentinel != nil {
 			a.sentinel.TriggerReconnect()
@@ -286,34 +316,55 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		func() string { return a.clientName },
 		func() (string, *DeviceEnvRoamingInfo) {
 			ownRoam := a.isOwnRoamingActive()
+			var guardSt RoamingAIGuardStatus
+			hasGuard := false
+			if a.aiGuard != nil {
+				guardSt = a.aiGuard.Status()
+				hasGuard = true
+			}
+			var gs, mode string
+			var lat int64
 			if a.roaming == nil {
-				gs := GuardStateLANGuard
-				mode := "direct_lan"
+				gs = GuardStateLANGuard
+				mode = "direct_lan"
 				if ownRoam {
 					gs = GuardStateRoamingConnected
 					mode = "p2p"
 				}
-				return gs, &DeviceEnvRoamingInfo{TunnelActive: ownRoam, LinkMode: mode}
-			}
-			rst := a.roaming.Status()
-			gs := MapRoamingStateToGuardState(rst.State, ownRoam)
-			mode := rst.LinkMode
-			if mode == "" {
-				if gs == GuardStateLANGuard {
-					mode = "direct_lan"
-				} else if ownRoam {
-					mode = "p2p"
+			} else {
+				rst := a.roaming.Status()
+				gs = MapRoamingStateToGuardState(rst.State, ownRoam)
+				mode = rst.LinkMode
+				if mode == "" {
+					if gs == GuardStateLANGuard {
+						mode = "direct_lan"
+					} else if ownRoam {
+						mode = "p2p"
+					}
+				}
+				lat = rst.LinkLatencyMs
+				if lat <= 0 {
+					lat = rst.LatencyMs
 				}
 			}
-			lat := rst.LinkLatencyMs
-			if lat <= 0 {
-				lat = rst.LatencyMs
+			if hasGuard && guardSt.GuardState != "" && guardSt.GuardState != GuardStateUnpaired {
+				gs = guardSt.GuardState
 			}
-			return gs, &DeviceEnvRoamingInfo{
+			info := &DeviceEnvRoamingInfo{
 				TunnelActive:  ownRoam,
 				LinkMode:      mode,
 				LinkLatencyMs: lat,
 			}
+			if hasGuard {
+				info.SplitMode = guardSt.SplitMode
+				info.WFPArmed = guardSt.WFPStatus.Armed
+				info.WFPDynamicSession = guardSt.WFPStatus.DynamicSession
+				info.WFPRuleCount = guardSt.WFPStatus.RuleCount
+				info.SlotPinTripped = guardSt.SlotPinTripped
+				info.FailClosedBlockedCount = int(guardSt.FailClosedBlockedCount)
+				info.RecentBlocks = TruncateRecentFailClosedBlocks(guardSt.RecentBlocks)
+			}
+			return gs, info
 		},
 		func() []MatchedAIProcess {
 			if a.procCatalog == nil {
@@ -497,8 +548,14 @@ func (a *AppController) SelfUpdateStatus() SelfUpdateStatus {
 			VersionDisplay:  FormatAppVersionDisplay(),
 		}
 	}
-	a.selfUpdate.TriggerAutoCheckIfStale()
 	return a.selfUpdate.StatusSnapshot()
+}
+
+func (a *AppController) TriggerBackgroundSelfUpdateCheck(minInterval time.Duration) bool {
+	if a.selfUpdate == nil {
+		return false
+	}
+	return a.selfUpdate.MaybeTriggerBackgroundCheck(minInterval)
 }
 
 func (a *AppController) CheckSelfUpdate(ctx context.Context, manual bool) (SelfUpdateStatus, error) {
@@ -1746,14 +1803,21 @@ func (a *AppController) SetRoamingGuardConfig(splitMode *string, failClosedEnabl
 }
 
 // OnPowerResume reacts to Windows WM_POWERBROADCAST suspend/resume at 0ms by forcing
-// ROAMING_FAIL_CLOSED before any background AI client can leak direct SYN packets.
+// ROAMING_FAIL_CLOSED and tearing down all live protected AI connections before any background
+// AI client can leak direct SYN packets.
 func (a *AppController) OnPowerResume() {
 	if a.aiGuard != nil {
 		a.aiGuard.OnPowerResume()
 		go a.pushWFPPolicyToService()
 	}
+	if a.roamingIngress != nil {
+		a.roamingIngress.ResetActiveProtectedConns()
+	}
 	if a.roaming != nil {
 		a.roaming.OnPowerResume()
+	}
+	if a.deviceEnv != nil {
+		a.deviceEnv.TriggerReport()
 	}
 	a.requestTrayRefresh()
 }
@@ -1770,7 +1834,44 @@ func (a *AppController) syncAIGuardFromRoamingState(st RoamingStatus) {
 	cur := a.aiGuard.Status()
 	next := MapLegacyRoamingState(st.State, tunnelConn, cur.SlotPinTripped)
 	a.aiGuard.UpdateGuardState(next)
+	if next == GuardStateLANGuard || next == GuardStateUnpaired {
+		if a.roamingIngress != nil {
+			a.roamingIngress.StopHeartbeat()
+			a.roamingIngress.ResetActiveProtectedConns()
+		}
+	}
 	go a.pushWFPPolicyToService()
+}
+
+func (a *AppController) startRoamingIngressAndPolicySync() {
+	if a.roamingIngress == nil {
+		return
+	}
+	_, _, creds := a.getRouterConnSnapshot()
+	token := ""
+	if creds != nil {
+		token = strings.TrimSpace(creds.McpToken)
+	}
+	entryURL := ""
+	if a.roamingTunnel != nil {
+		entryURL = strings.TrimSpace(a.roamingTunnel.ActiveUnifiedEntryURL())
+	}
+	if entryURL != "" {
+		ingressHost := strings.TrimPrefix(strings.TrimPrefix(entryURL, "http://"), "https://")
+		a.roamingIngress.UpdateConfig(RoamingIngressConfig{
+			IngressAddr: ingressHost,
+			ClientID:    a.clientID,
+			Token:       token,
+		})
+		a.roamingIngress.StartHeartbeat()
+		if a.roamingPolicy != nil && token != "" {
+			go func(base, tok string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				defer cancel()
+				_, _ = a.roamingPolicy.SyncOnce(ctx, base, tok)
+			}(entryURL, token)
+		}
+	}
 }
 
 func (a *AppController) pushWFPPolicyToService() {
@@ -1794,11 +1895,11 @@ func (a *AppController) pushWFPPolicyToService() {
 			a.aiGuard.UpdateWFPStatus(WFPGuardStatus{
 				BackendName:    resp.WFPBackend,
 				Armed:          resp.WFPArmed,
-				DynamicSession: true,
+				DynamicSession: resp.WFPDynamicSession,
 				GuardState:     resp.GuardState,
 				SplitMode:      resp.SplitMode,
 				RuleCount:      resp.WFPRuleCount,
-				LastHealthOK:   true,
+				LastHealthOK:   resp.WFPHealthOK || resp.GuardLastError == "",
 				LastError:      resp.GuardLastError,
 			})
 		}
@@ -1819,11 +1920,11 @@ func (a *AppController) pushWFPPolicyToService() {
 		a.aiGuard.UpdateWFPStatus(WFPGuardStatus{
 			BackendName:    resp.WFPBackend,
 			Armed:          resp.WFPArmed,
-			DynamicSession: true,
+			DynamicSession: resp.WFPDynamicSession,
 			GuardState:     resp.GuardState,
 			SplitMode:      resp.SplitMode,
 			RuleCount:      resp.WFPRuleCount,
-			LastHealthOK:   resp.GuardLastError == "",
+			LastHealthOK:   resp.WFPHealthOK && resp.GuardLastError == "",
 			LastError:      resp.GuardLastError,
 		})
 	}
@@ -2474,6 +2575,10 @@ func (a *AppController) Shutdown() {
 	a.roaming.Stop()
 	if a.selfUpdate != nil {
 		a.selfUpdate.Stop()
+	}
+	if a.roamingIngress != nil {
+		a.roamingIngress.StopHeartbeat()
+		a.roamingIngress.ResetActiveProtectedConns()
 	}
 	if a.roamingTunnel != nil {
 		a.roamingTunnel.Stop()

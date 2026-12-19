@@ -21,6 +21,7 @@ var (
 	procFwpmTransactionCommit0   = modFwpuclnt.NewProc("FwpmTransactionCommit0")
 	procFwpmTransactionAbort0    = modFwpuclnt.NewProc("FwpmTransactionAbort0")
 	procFwpmSubLayerAdd0         = modFwpuclnt.NewProc("FwpmSubLayerAdd0")
+	procFwpmSubLayerGetByKey0    = modFwpuclnt.NewProc("FwpmSubLayerGetByKey0")
 	procFwpmSubLayerDeleteByKey0 = modFwpuclnt.NewProc("FwpmSubLayerDeleteByKey0")
 	procFwpmFilterAdd0           = modFwpuclnt.NewProc("FwpmFilterAdd0")
 	procFwpmFilterDeleteById0    = modFwpuclnt.NewProc("FwpmFilterDeleteById0")
@@ -498,7 +499,11 @@ func (b *WinWFPBackend) ClearAll() error {
 			_, _, _ = procFwpmFilterDeleteById0.Call(b.engineHandle, uintptr(fid))
 		}
 		_, _, _ = procFwpmSubLayerDeleteByKey0.Call(b.engineHandle, uintptr(unsafe.Pointer(&cairnWFPSubLayerGUID)))
-		_, _, _ = procFwpmTransactionCommit0.Call(b.engineHandle)
+		rCommit, _, _ := procFwpmTransactionCommit0.Call(b.engineHandle)
+		if rCommit != 0 {
+			_, _, _ = procFwpmTransactionAbort0.Call(b.engineHandle)
+			return fmt.Errorf("FwpmTransactionCommit0(ClearAll) 失败 (0x%08x)", uint32(rCommit))
+		}
 	} else {
 		for _, fid := range b.activeFilterID {
 			_, _, _ = procFwpmFilterDeleteById0.Call(b.engineHandle, uintptr(fid))
@@ -521,6 +526,25 @@ func (b *WinWFPBackend) HealthCheck() error {
 	defer b.mu.Unlock()
 	if b.engineHandle == 0 && len(b.activeFilterID) > 0 {
 		return fmt.Errorf("WFP 动态会话句柄丢失")
+	}
+	if b.engineHandle != 0 && len(b.activeFilterID) > 0 {
+		var subLayerPtr uintptr
+		r0, _, _ := procFwpmSubLayerGetByKey0.Call(
+			b.engineHandle,
+			uintptr(unsafe.Pointer(&cairnWFPSubLayerGUID)),
+			uintptr(unsafe.Pointer(&subLayerPtr)),
+		)
+		if subLayerPtr != 0 {
+			_, _, _ = procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&subLayerPtr)))
+		}
+		if r0 != 0 {
+			// BFE restarted or session invalidated: close stale handle so caller triggers atomic reapply.
+			_, _, _ = procFwpmEngineClose0.Call(b.engineHandle)
+			b.engineHandle = 0
+			b.subLayerAdded = false
+			b.activeFilterID = nil
+			return fmt.Errorf("WFP 会话探活失败 (0x%08x)，需要重建动态会话", uint32(r0))
+		}
 	}
 	return nil
 }

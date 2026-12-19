@@ -504,6 +504,10 @@ func (wp *WebPanelServer) handleUpdateStatus(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
+	auto := r.URL.Query().Get("auto") == "1" || strings.EqualFold(r.URL.Query().Get("auto"), "true")
+	if auto {
+		wp.app.TriggerBackgroundSelfUpdateCheck(defaultSelfUpdateAutoTriggerMinGap)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"status": wp.app.SelfUpdateStatus(),
