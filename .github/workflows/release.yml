@@ -244,3 +244,19 @@ jobs:
             dist/${{ steps.meta.outputs.zip_name }}
             dist/SHA256SUMS.txt
             dist/latest.json
+
+      - name: Sync latest.json to main branch
+        run: |
+          $verTag = "${{ steps.meta.outputs.ver_tag }}"
+          git fetch origin main
+          git checkout -B main origin/main
+          Copy-Item -Path "dist/latest.json" -Destination "latest.json" -Force
+          git add latest.json
+          $staged = git diff --cached --name-only
+          if (-not [string]::IsNullOrWhiteSpace($staged)) {
+            git -c user.name="CairnOS" -c user.email="cairnos@users.noreply.github.com" commit -m "chore(release): sync latest.json for $verTag [skip ci]"
+            git push origin HEAD:main
+            Write-Host "Synced latest.json to main for $verTag"
+          } else {
+            Write-Host "latest.json already up to date on main"
+          }
