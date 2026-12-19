@@ -17,6 +17,16 @@ type HTTPStatusError struct {
 	StatusCode int
 	Body       string
 	Message    string
+	Code       string // router-side machine-readable error code, e.g. PAIR_CODE_INVALID
+}
+
+// HTTPStatusCode returns the router error code (JSON "code") carried by err, if any.
+func HTTPStatusCode(err error) string {
+	var he *HTTPStatusError
+	if errors.As(err, &he) {
+		return he.Code
+	}
+	return ""
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -157,13 +167,16 @@ func (c *RouterClient) doJSON(ctx context.Context, method, fullURL, bearerToken 
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := ""
+		errCode := ""
 		if parsed != nil {
 			msg = firstString(parsed, "error", "message", "msg")
+			errCode = firstString(parsed, "code", "error_code")
 		}
 		return parsed, rawStr, resp.StatusCode, &HTTPStatusError{
 			StatusCode: resp.StatusCode,
 			Body:       rawStr,
 			Message:    msg,
+			Code:       errCode,
 		}
 	}
 
@@ -265,22 +278,76 @@ func (c *RouterClient) ProbeSessionWithTimeout(ctx context.Context, timeout time
 	}
 }
 
-// ClaimPairCode implements Mode B: POST /api/ai-butler/pair/code/claim.
-func (c *RouterClient) ClaimPairCode(ctx context.Context, code, clientID, clientName string) (PairingCache, error) {
-	cleanCode := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '-' || r == '\t' || r == '\r' || r == '\n' {
+// Unified router pairing endpoints. The legacy /api/ai-butler/pair/* endpoints
+// were removed on the router side, so there is intentionally no fallback to them.
+const (
+	PairingRequestPath = "/api/pairing/request"
+	PairingStatusPath  = "/api/pairing/status"
+	PairingClaimPath   = "/api/pairing/claim"
+
+	PairingClientTypeHost = "host"
+
+	PairCodeLength = 8
+
+	pairErrCodeInvalid     = "PAIR_CODE_INVALID"
+	pairErrCodeRateLimited = "PAIR_RATE_LIMITED"
+
+	PairCodeInvalidMsg     = "配对码无效或已过期"
+	PairRateLimitedMsg     = "尝试过于频繁，请 1 分钟后再试"
+	PairCodeFormatHintMsg  = "请输入 8 位配对码（形如 ABCD-EFGH，大小写均可，横杠可省略）"
+	pairEndpointMissingMsg = "路由器尚未升级统一配对接口（HTTP 404），请先升级成蹊路由器固件"
+)
+
+// NormalizePairCode accepts an 8-character pairing code in any letter case, with or without
+// the middle hyphen / surrounding whitespace, and returns the canonical "ABCD-EFGH" form.
+func NormalizePairCode(raw string) (string, error) {
+	clean := strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '-', '\t', '\r', '\n', '　', '‐', '‑', '‒', '–', '—', '－':
 			return -1
 		}
 		return r
-	}, code)
-	if cleanCode == "" {
-		return PairingCache{}, fmt.Errorf("配对码不能为空，请输入 6 位配对码")
+	}, raw)
+	clean = strings.ToUpper(clean)
+	if clean == "" {
+		return "", fmt.Errorf("配对码不能为空，%s", PairCodeFormatHintMsg)
+	}
+	if len(clean) != PairCodeLength {
+		return "", fmt.Errorf("配对码格式不正确，%s", PairCodeFormatHintMsg)
+	}
+	for _, r := range clean {
+		if !((r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+			return "", fmt.Errorf("配对码格式不正确，%s", PairCodeFormatHintMsg)
+		}
+	}
+	return clean[:4] + "-" + clean[4:], nil
+}
+
+// pairingHTTPError maps unified pairing endpoint errors to user-facing messages.
+// Returns nil when err is not one of the well-known pairing rejections.
+func pairingHTTPError(err error) error {
+	switch {
+	case IsHTTPStatus(err, http.StatusForbidden) && HTTPStatusCode(err) == pairErrCodeInvalid:
+		return errors.New(PairCodeInvalidMsg)
+	case IsHTTPStatus(err, http.StatusTooManyRequests):
+		return errors.New(PairRateLimitedMsg)
+	case IsHTTPStatus(err, http.StatusNotFound):
+		return errors.New(pairEndpointMissingMsg)
+	}
+	return nil
+}
+
+// ClaimPairCode implements Mode B: POST /api/pairing/claim {pair_code, client_type: "host"}.
+func (c *RouterClient) ClaimPairCode(ctx context.Context, code, clientID, clientName string) (PairingCache, error) {
+	pairCode, err := NormalizePairCode(code)
+	if err != nil {
+		return PairingCache{}, err
 	}
 
-	claimURL := c.baseURL() + "/api/ai-butler/pair/code/claim"
+	claimURL := c.baseURL() + PairingClaimPath
 	payload := map[string]any{
-		"code":        cleanCode,
-		"client_type": "host",
+		"pair_code":   pairCode,
+		"client_type": PairingClientTypeHost,
 		"client_id":   clientID,
 		"client_name": clientName,
 		"version":     AppVersion,
@@ -288,8 +355,8 @@ func (c *RouterClient) ClaimPairCode(ctx context.Context, code, clientID, client
 
 	parsed, raw, _, err := c.doJSON(ctx, http.MethodPost, claimURL, "", payload, 10*time.Second)
 	if err != nil {
-		if IsHTTPStatus(err, 404) {
-			return PairingCache{}, fmt.Errorf("路由器暂不支持 6 位配对码接口（HTTP 404），请确认固件版本")
+		if mapped := pairingHTTPError(err); mapped != nil {
+			return PairingCache{}, mapped
 		}
 		return PairingCache{}, fmt.Errorf("配对码校验失败：%w", err)
 	}
@@ -301,12 +368,15 @@ func (c *RouterClient) ClaimPairCode(ctx context.Context, code, clientID, client
 	return creds, nil
 }
 
-// CreatePairRequest sends POST /api/ai-butler/pair/request synchronously so callers know immediately
+// CreatePairRequest sends POST /api/pairing/request synchronously so callers know immediately
 // whether the router accepted the pairing request before opening the router WebUI.
+//
+// The router only answers GET /api/pairing/status for the same source IP that created the
+// request, so callers must poll with the same RouterClient (same base URL and transport).
 func (c *RouterClient) CreatePairRequest(ctx context.Context, clientID, clientName string) (string, *PairingCache, error) {
-	reqURL := c.baseURL() + "/api/ai-butler/pair/request"
+	reqURL := c.baseURL() + PairingRequestPath
 	payload := map[string]any{
-		"client_type": "host",
+		"client_type": PairingClientTypeHost,
 		"client_id":   clientID,
 		"client_name": clientName,
 		"version":     AppVersion,
@@ -314,8 +384,11 @@ func (c *RouterClient) CreatePairRequest(ctx context.Context, clientID, clientNa
 
 	parsed, raw, _, err := c.doJSON(ctx, http.MethodPost, reqURL, "", payload, 10*time.Second)
 	if err != nil {
-		if IsHTTPStatus(err, 404) {
-			return "", nil, fmt.Errorf("路由器暂未开启一键弹窗配对接口（HTTP 404），请确认固件版本或改用 6 位配对码")
+		if IsHTTPStatus(err, http.StatusTooManyRequests) {
+			return "", nil, errors.New(PairRateLimitedMsg)
+		}
+		if IsHTTPStatus(err, http.StatusNotFound) {
+			return "", nil, errors.New(pairEndpointMissingMsg)
 		}
 		return "", nil, fmt.Errorf("发起一键连接请求失败：%w", err)
 	}
@@ -337,7 +410,9 @@ func (c *RouterClient) CreatePairRequest(ctx context.Context, clientID, clientNa
 	return requestID, nil, nil
 }
 
-// WaitWebApproval polls GET /api/ai-butler/pair/status?request_id=... until approved, rejected, or timed out.
+// WaitWebApproval polls GET /api/pairing/status?request_id=... until approved, rejected, or timed out.
+// It must be called on the same RouterClient that created the request: the router rejects status
+// polls from a different source IP with 403, and this client never switches base URL or route.
 func (c *RouterClient) WaitWebApproval(ctx context.Context, requestID string, pollInterval time.Duration, timeout time.Duration, onStatus func(requestID, state string)) (PairingCache, error) {
 	if pollInterval <= 0 {
 		pollInterval = 2 * time.Second
@@ -350,7 +425,7 @@ func (c *RouterClient) WaitWebApproval(ctx context.Context, requestID string, po
 		onStatus(requestID, "pending")
 	}
 
-	statusURL := c.baseURL() + "/api/ai-butler/pair/status?request_id=" + url.QueryEscape(requestID)
+	statusURL := c.baseURL() + PairingStatusPath + "?request_id=" + url.QueryEscape(requestID)
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -367,8 +442,12 @@ func (c *RouterClient) WaitWebApproval(ctx context.Context, requestID string, po
 
 		stParsed, stRaw, _, stErr := c.doJSON(ctx, http.MethodGet, statusURL, "", nil, 8*time.Second)
 		if stErr != nil {
-			if IsHTTPStatus(stErr, 404) {
+			if IsHTTPStatus(stErr, http.StatusNotFound) {
 				return PairingCache{}, fmt.Errorf("配对请求已过期或不存在，请重新发起")
+			}
+			if IsHTTPStatus(stErr, http.StatusForbidden) {
+				// Router only serves status to the IP that created the request.
+				return PairingCache{}, fmt.Errorf("路由器拒绝查询配对状态（HTTP 403）：本机网络出口在等待期间发生变化，请重新发起一键连接")
 			}
 			continue
 		}
@@ -394,12 +473,13 @@ func (c *RouterClient) WaitWebApproval(ctx context.Context, requestID string, po
 		case "rejected", "denied", "cancelled", "canceled":
 			return PairingCache{}, fmt.Errorf("路由器网页端已拒绝本次连接请求")
 		case "expired", "timeout":
-			return PairingCache{}, fmt.Errorf("本次配对请求已超时，请重新发起或使用 6 位配对码")
+			return PairingCache{}, fmt.Errorf("本次配对请求已超时，请重新发起或使用 8 位配对码")
 		}
 	}
 }
 
-// RequestWebApproval implements Mode A: POST /api/ai-butler/pair/request + 2s polling of /api/ai-butler/pair/status.
+// RequestWebApproval implements Mode A: POST /api/pairing/request + 2s polling of /api/pairing/status,
+// both on this same RouterClient so the router sees one source IP.
 func (c *RouterClient) RequestWebApproval(ctx context.Context, clientID, clientName string, pollInterval time.Duration, timeout time.Duration, onStatus func(requestID, state string)) (PairingCache, error) {
 	requestID, imm, err := c.CreatePairRequest(ctx, clientID, clientName)
 	if err != nil {

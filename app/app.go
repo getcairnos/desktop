@@ -50,6 +50,7 @@ type AppController struct {
 
 	sentinel       *ToolBusSentinel
 	feed           *DesktopFeedManager
+	deviceEnv      *DeviceEnvReporter
 	compute        *ComputeBridgeManager
 	computeGateway *ComputeGatewayServer
 	keepAwake      *KeepAwakeGuard
@@ -163,6 +164,9 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	a.roaming.onStateEvaluated = a.roamingTunnel.OnRoamingStateChanged
 	a.roaming.onHomeLANEntered = func(st RoamingStatus) {
 		a.requestTrayRefresh()
+		if a.deviceEnv != nil {
+			a.deviceEnv.TriggerReport()
+		}
 		if a.sentinel != nil {
 			a.sentinel.TriggerReconnect()
 		}
@@ -179,6 +183,9 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		}
 		if a.feed != nil {
 			a.feed.TriggerRefresh()
+		}
+		if a.deviceEnv != nil {
+			a.deviceEnv.TriggerReport()
 		}
 	})
 	a.roamingTunnel.SetOnTunnelExited(func() {
@@ -207,6 +214,27 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.onFeedBalloon,
 	)
 	a.preflight.roamingExposedFn = a.roaming.IsRoamingExposed
+	a.deviceEnv = NewDeviceEnvReporter(
+		func() (PairingCache, bool) {
+			ip, port, c := a.getRouterConnSnapshot()
+			if c == nil || strings.TrimSpace(c.McpToken) == "" {
+				return PairingCache{}, false
+			}
+			cp := *c
+			if cp.RouterIP == "" {
+				cp.RouterIP = ip
+			}
+			if cp.RouterPort == 0 {
+				cp.RouterPort = port
+			}
+			return cp, true
+		},
+		a.IsNotificationsMuted,
+		a.onFeedBalloon,
+		func() []string { return a.preflight.Status().RunningApps },
+		func() bool { return a.roamingTunnel != nil && a.roamingTunnel.Status().TunActive },
+	)
+	a.deviceEnv.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
 	a.selfUpdate = NewSelfUpdateManager(
 		a.getRouterConnSnapshot,
 		a.getRoamingProxyPort,
@@ -437,6 +465,9 @@ func (a *AppController) LoadCacheAndConnect() bool {
 		a.selfUpdate.Start()
 	}
 	a.preflight.Start()
+	if a.deviceEnv != nil {
+		a.deviceEnv.Start()
+	}
 	if a.roamingTunnel != nil {
 		_ = a.roamingTunnel.Start()
 	}
@@ -749,6 +780,9 @@ func (a *AppController) SwitchSavedRouter(id string) (StatusSnapshot, error) {
 	go a.workspaces.FetchRouterSlots(context.Background())
 	go a.procTel.SyncOnce(context.Background(), true)
 	go a.roaming.CheckOnce(context.Background())
+	if a.deviceEnv != nil {
+		a.deviceEnv.TriggerReport()
+	}
 	a.requestTrayRefresh()
 	return a.StatusSnapshot(), nil
 }
@@ -888,7 +922,7 @@ func (a *AppController) ClaimPairCode(targetIP, code string) (StatusSnapshot, er
 	cid := a.clientID
 	cname := a.clientName
 	a.pairing = true
-	a.pairMessage = "正在校验 6 位配对码..."
+	a.pairMessage = "正在校验 8 位配对码..."
 	a.mu.Unlock()
 
 	rc := NewRouterClient(ip, port)
@@ -971,7 +1005,7 @@ func (a *AppController) SyncMcpNow() ([]McpClientSyncResult, error) {
 	a.mu.RUnlock()
 
 	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
-		return nil, fmt.Errorf("尚未配对成蹊路由器，请先点击「一键连接成蹊路由器」或输入 6 位配对码")
+		return nil, fmt.Errorf("尚未配对成蹊路由器，请先点击「一键连接成蹊路由器」或输入 8 位配对码")
 	}
 	results := SyncAllDetectedClients(creds.McpURL, creds.McpToken, DefaultServerName)
 	a.mu.Lock()
@@ -996,7 +1030,7 @@ func (a *AppController) McpSnippet() (string, string, error) {
 	a.mu.RUnlock()
 
 	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
-		return "", "", fmt.Errorf("尚未配对成蹊路由器，请先点击「一键连接成蹊路由器」或输入 6 位配对码")
+		return "", "", fmt.Errorf("尚未配对成蹊路由器，请先点击「一键连接成蹊路由器」或输入 8 位配对码")
 	}
 	fullURL := BuildMcpURLWithToken(creds.McpURL, creds.McpToken, false)
 	snippetJSON := BuildStandardMcpJSON(DefaultServerName, creds.McpURL, creds.McpToken)
@@ -1624,7 +1658,7 @@ func (a *AppController) InjectMcpClient(clientKey string) (McpClientSyncResult, 
 	a.mu.RUnlock()
 
 	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
-		return McpClientSyncResult{}, fmt.Errorf("尚未配对成蹊路由器，请先点击「一键连接成蹊路由器」或输入 6 位配对码")
+		return McpClientSyncResult{}, fmt.Errorf("尚未配对成蹊路由器，请先点击「一键连接成蹊路由器」或输入 8 位配对码")
 	}
 	return InjectSingleClientWithEnv(DefaultPathsEnv(), clientKey, creds.McpURL, creds.McpToken, DefaultServerName, "")
 }
@@ -1903,6 +1937,9 @@ func (a *AppController) Shutdown() {
 		_ = a.keepAwake.SetActive(false)
 	}
 	a.preflight.Stop()
+	if a.deviceEnv != nil {
+		a.deviceEnv.Stop()
+	}
 	a.procTel.Stop()
 	a.purity.Stop()
 	a.roaming.Stop()

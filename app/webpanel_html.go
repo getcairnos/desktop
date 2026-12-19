@@ -83,7 +83,7 @@ const panelBodyHTML = `<body>
             <button type="button" class="btn btn-primary" id="btnPairStart">一键请求连接</button>
           </div>
           <div class="input-row">
-            <input type="text" id="pairCodeInput" maxlength="8" placeholder="输入路由器 6 位配对码">
+            <input type="text" id="pairCodeInput" maxlength="9" placeholder="输入 8 位配对码，如 ABCD-EFGH" autocomplete="off" spellcheck="false">
             <button type="button" class="btn" id="btnPairCodeClaim">配对码绑定</button>
           </div>
           <div class="msg-hint" id="pairHintText"></div>

@@ -18,7 +18,7 @@ func TestPairingModeAWebApproval(t *testing.T) {
 	var pollCount int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/ai-butler/pair/request":
+		case "/api/pairing/request":
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("decode pair/request: %v", err)
@@ -31,7 +31,7 @@ func TestPairingModeAWebApproval(t *testing.T) {
 				"request_id": "req-12345",
 				"status":     "pending",
 			})
-		case "/api/ai-butler/pair/status":
+		case "/api/pairing/status":
 			if r.URL.Query().Get("request_id") != "req-12345" {
 				t.Errorf("unexpected request_id: %s", r.URL.Query().Get("request_id"))
 			}
@@ -69,13 +69,13 @@ func TestPairingModeAWebApproval(t *testing.T) {
 
 func TestPairingModeBClaimCode(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/ai-butler/pair/code/claim" {
+		if r.URL.Path != "/api/pairing/claim" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body["code"] != "654321" {
+		if body["pair_code"] != "ABCD-EFGH" || body["client_type"] != "host" || body["code"] != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid code"})
 			return
@@ -93,12 +93,124 @@ func TestPairingModeBClaimCode(t *testing.T) {
 	rc := NewRouterClient("192.168.101.1", 80)
 	rc.BaseURL = srv.URL
 
-	creds, err := rc.ClaimPairCode(context.Background(), "654-321", "host-test", "成蹊电脑助手 (TEST)")
+	creds, err := rc.ClaimPairCode(context.Background(), "abcdefgh", "host-test", "成蹊电脑助手 (TEST)")
 	if err != nil {
 		t.Fatalf("ClaimPairCode failed: %v", err)
 	}
 	if creds.McpToken != "tok_code_abc123" {
 		t.Fatalf("unexpected token: %s", creds.McpToken)
+	}
+}
+
+func TestNormalizePairCodeAcceptsCaseAndHyphenVariants(t *testing.T) {
+	for _, in := range []string{"ABCD-EFGH", "abcd-efgh", "abcdefgh", " AbCd EfGh ", "ABCD－EFGH"} {
+		got, err := NormalizePairCode(in)
+		if err != nil {
+			t.Fatalf("NormalizePairCode(%q) unexpected error: %v", in, err)
+		}
+		if got != "ABCD-EFGH" {
+			t.Fatalf("NormalizePairCode(%q) = %q, want ABCD-EFGH", in, got)
+		}
+	}
+	for _, in := range []string{"", "   ", "123456", "654-321", "ABCD-EFG", "ABCD-EFGHJ", "ABCD_EFGH", "配对码配对码配对"} {
+		if got, err := NormalizePairCode(in); err == nil {
+			t.Fatalf("NormalizePairCode(%q) expected error, got %q", in, got)
+		}
+	}
+}
+
+func TestPairingModeBClaimRejectsLegacySixDigitCodeLocally(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	rc := NewRouterClient("192.168.101.1", 80)
+	rc.BaseURL = srv.URL
+	if _, err := rc.ClaimPairCode(context.Background(), "654321", "host-test", "TEST"); err == nil || !strings.Contains(err.Error(), "8 位") {
+		t.Fatalf("expected local 8-digit format error, got %v", err)
+	}
+	if atomic.LoadInt32(&hits) != 0 {
+		t.Fatalf("malformed code must not reach the router, hits=%d", hits)
+	}
+}
+
+func TestPairingModeBClaimErrorMapping(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		wantMsg string
+	}{
+		{"invalid_or_expired_403", http.StatusForbidden, `{"ok":false,"error":"pair code rejected","code":"PAIR_CODE_INVALID"}`, PairCodeInvalidMsg},
+		{"rate_limited_429", http.StatusTooManyRequests, `{"ok":false,"error":"too many attempts","code":"PAIR_RATE_LIMITED"}`, PairRateLimitedMsg},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/pairing/claim" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			rc := NewRouterClient("192.168.101.1", 80)
+			rc.BaseURL = srv.URL
+			_, err := rc.ClaimPairCode(context.Background(), "ABCD-EFGH", "host-test", "TEST")
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if err.Error() != tc.wantMsg {
+				t.Fatalf("unexpected message: got %q, want %q", err.Error(), tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestPairingModeAStatusForbiddenStopsPolling(t *testing.T) {
+	var polls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/pairing/request":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "request_id": "req-ip"})
+		case "/api/pairing/status":
+			atomic.AddInt32(&polls, 1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"source ip mismatch"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	rc := NewRouterClient("192.168.101.1", 80)
+	rc.BaseURL = srv.URL
+	_, err := rc.RequestWebApproval(context.Background(), "host-test", "TEST", 10*time.Millisecond, 3*time.Second, nil)
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 stop error, got %v", err)
+	}
+	if n := atomic.LoadInt32(&polls); n != 1 {
+		t.Fatalf("expected polling to stop after first 403, polls=%d", n)
+	}
+}
+
+func TestPairingModeARequestRateLimited(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"code":"PAIR_RATE_LIMITED"}`))
+	}))
+	defer srv.Close()
+
+	rc := NewRouterClient("192.168.101.1", 80)
+	rc.BaseURL = srv.URL
+	if _, _, err := rc.CreatePairRequest(context.Background(), "host-test", "TEST"); err == nil || err.Error() != PairRateLimitedMsg {
+		t.Fatalf("expected rate-limit message, got %v", err)
 	}
 }
 

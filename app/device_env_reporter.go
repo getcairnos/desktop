@@ -1,0 +1,483 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	DefaultDeviceEnvReportInterval     = 30 * time.Second
+	DefaultDeviceEnvAlertCooldown      = 30 * time.Minute
+	DefaultDeviceEnvMinTriggerInterval = 2 * time.Second
+)
+
+// DeviceEnvVPNAdapter mirrors the router state hub's DeviceEnvVPNAdapter JSON contract.
+type DeviceEnvVPNAdapter struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Status      string `json:"status,omitempty"`
+}
+
+// DeviceEnvSnapshot is the ADR-012 OS/desktop environment snapshot reported by CairnHelper
+// to POST /api/ai-butler/device-env on the router state hub.
+type DeviceEnvSnapshot struct {
+	DeviceIP        string                `json:"device_ip,omitempty"`
+	Hostname        string                `json:"hostname,omitempty"`
+	OSTimezone      string                `json:"os_timezone,omitempty"`
+	OSIANATimezone  string                `json:"os_iana_timezone,omitempty"`
+	OSLocale        string                `json:"os_locale,omitempty"`
+	SystemProxyOn   bool                  `json:"system_proxy_on"`
+	SystemProxyAddr string                `json:"system_proxy_addr,omitempty"`
+	EnvProxyOn      bool                  `json:"env_proxy_on"`
+	VPNTunConflict  bool                  `json:"vpn_tun_conflict"`
+	VPNTunAdapters  []DeviceEnvVPNAdapter `json:"vpn_tun_adapters,omitempty"`
+	ActiveRiskApps  []string              `json:"active_risk_apps,omitempty"`
+	HelperVersion   string                `json:"helper_version,omitempty"`
+	ReportedAt      string                `json:"reported_at,omitempty"`
+}
+
+// DeviceEnvAlertNotice represents a device-scoped anti-risk alert returned by the router state hub.
+type DeviceEnvAlertNotice struct {
+	ID       string `json:"id"`
+	Category string `json:"category"`
+	Severity string `json:"severity"`
+	Title    string `json:"title"`
+	Summary  string `json:"summary"`
+	SlotID   string `json:"slot_id,omitempty"`
+	SlotName string `json:"slot_name,omitempty"`
+}
+
+// FilterConflictingVPNAdapters returns VPN/TUN adapters that conflict with Cairn router routing,
+// excluding CairnHelper's own roaming tunnel adapter when ownRoamingActive is true.
+func FilterConflictingVPNAdapters(adapters []AdapterItem, ownRoamingActive bool) []DeviceEnvVPNAdapter {
+	vpn := DetectVpnAdapters(adapters)
+	if !vpn.HasConflict {
+		return nil
+	}
+	out := make([]DeviceEnvVPNAdapter, 0, len(vpn.VpnTunAdapters))
+	for _, ad := range vpn.VpnTunAdapters {
+		lowName := strings.ToLower(strings.TrimSpace(ad.Name))
+		lowDesc := strings.ToLower(strings.TrimSpace(ad.Description))
+		if ownRoamingActive && (strings.Contains(lowName, "cairn") || strings.Contains(lowDesc, "cairn")) {
+			continue
+		}
+		out = append(out, DeviceEnvVPNAdapter{
+			Name:        strings.TrimSpace(ad.Name),
+			Description: strings.TrimSpace(ad.Description),
+			Status:      strings.TrimSpace(ad.Status),
+		})
+	}
+	return out
+}
+
+// windowsTZToCanonicalIANA provides deterministic canonical IANA mappings for common Windows timezone IDs.
+var windowsTZToCanonicalIANA = map[string]string{
+	"china standard time":          "Asia/Shanghai",
+	"taipei standard time":         "Asia/Taipei",
+	"singapore standard time":      "Asia/Singapore",
+	"tokyo standard time":          "Asia/Tokyo",
+	"korea standard time":          "Asia/Seoul",
+	"se asia standard time":        "Asia/Bangkok",
+	"eastern standard time":        "America/New_York",
+	"central standard time":        "America/Chicago",
+	"mountain standard time":       "America/Denver",
+	"pacific standard time":        "America/Los_Angeles",
+	"alaskan standard time":        "America/Anchorage",
+	"hawaiian standard time":       "Pacific/Honolulu",
+	"gmt standard time":            "Europe/London",
+	"w. europe standard time":      "Europe/Berlin",
+	"romance standard time":        "Europe/Paris",
+	"central europe standard time": "Europe/Budapest",
+	"aus eastern standard time":    "Australia/Sydney",
+	"utc":                          "Etc/UTC",
+}
+
+// ianaPrefixOnlyKeys lists non-leaf prefix entries present in ianaToWindowsTZ that are not valid IANA IDs.
+var ianaPrefixOnlyKeys = map[string]bool{
+	"America/Indiana":      true,
+	"America/Kentucky":     true,
+	"America/North_Dakota": true,
+	"America/Argentina":    true,
+}
+
+// mapWindowsTZToIANA maps common Windows timezone IDs to canonical IANA timezone IDs deterministically.
+func mapWindowsTZToIANA(winTZ string) string {
+	w := strings.TrimSpace(winTZ)
+	if w == "" {
+		return ""
+	}
+	if canonical, ok := windowsTZToCanonicalIANA[strings.ToLower(w)]; ok {
+		return canonical
+	}
+	var candidates []string
+	for iana, win := range ianaToWindowsTZ {
+		if strings.EqualFold(win, w) && strings.Contains(iana, "/") && !ianaPrefixOnlyKeys[iana] {
+			candidates = append(candidates, iana)
+		}
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	sort.Strings(candidates)
+	return candidates[0]
+}
+
+// DeviceEnvReporter periodically (and on event trigger) collects the local DeviceEnvSnapshot,
+// reports it to the router state hub (POST /api/ai-butler/device-env), and triggers deduplicated
+// desktop balloon alerts with cooldown for VPN/TUN conflicts and high-risk residential IP drift/outage.
+type DeviceEnvReporter struct {
+	lifecycleMu sync.Mutex
+
+	mu                 sync.Mutex
+	cancel             context.CancelFunc
+	done               chan struct{}
+	triggerCh          chan struct{}
+	reportInterval     time.Duration
+	minTriggerInterval time.Duration
+	alertCooldown      time.Duration
+	notifiedAt         map[string]time.Time
+	lastSnap           DeviceEnvSnapshot
+	lastAlerts         []DeviceEnvAlertNotice
+	lastReportAt       time.Time
+
+	getConn             func() (PairingCache, bool)
+	getMute             func() bool
+	onBalloon           func(title, body string)
+	collectFn           func() DeviceEnvSnapshot
+	nowFn               func() time.Time
+	activeEntryResolver func() string
+	client              *RouterClient
+}
+
+func NewDeviceEnvReporter(
+	getConn func() (PairingCache, bool),
+	getMute func() bool,
+	onBalloon func(title, body string),
+	getRunningApps func() []string,
+	isOwnRoamingActive func() bool,
+) *DeviceEnvReporter {
+	r := &DeviceEnvReporter{
+		triggerCh:          make(chan struct{}, 1),
+		reportInterval:     DefaultDeviceEnvReportInterval,
+		minTriggerInterval: DefaultDeviceEnvMinTriggerInterval,
+		alertCooldown:      DefaultDeviceEnvAlertCooldown,
+		notifiedAt:         make(map[string]time.Time),
+		getConn:            getConn,
+		getMute:            getMute,
+		onBalloon:          onBalloon,
+		nowFn:              time.Now,
+	}
+	r.collectFn = func() DeviceEnvSnapshot {
+		return collectLocalDeviceEnvSnapshot(getRunningApps, isOwnRoamingActive)
+	}
+	return r
+}
+
+// SetActiveEntryResolver configures an optional resolver (e.g. roamingTunnel.ActiveUnifiedEntryURL)
+// so device-env reports work seamlessly when roaming via zero-driver unified local entry.
+func (r *DeviceEnvReporter) SetActiveEntryResolver(fn func() string) {
+	r.mu.Lock()
+	r.activeEntryResolver = fn
+	r.mu.Unlock()
+}
+
+func collectLocalDeviceEnvSnapshot(getRunningApps func() []string, isOwnRoamingActive func() bool) DeviceEnvSnapshot {
+	hostname, _ := os.Hostname()
+	sysProxy := CheckWindowsSystemProxy()
+	envProxy := CheckEnvProxy()
+	netSnap := collectWindowsNetworkSnapshot()
+	ownRoam := isOwnRoamingActive != nil && isOwnRoamingActive()
+	conflicts := FilterConflictingVPNAdapters(netSnap.Adapters, ownRoam)
+
+	var winTZ, locale string
+	if tz, ok, err := regReadString(hkeyLocalMachine, `SYSTEM\CurrentControlSet\Control\TimeZoneInformation`, "TimeZoneKeyName"); err == nil && ok {
+		winTZ = strings.TrimSpace(tz)
+	}
+	if loc, ok, err := regReadString(hkeyCurrentUser, `Control Panel\International`, "LocaleName"); err == nil && ok {
+		locale = strings.TrimSpace(loc)
+	}
+	var riskApps []string
+	if getRunningApps != nil {
+		riskApps = append(riskApps, getRunningApps()...)
+	}
+
+	return DeviceEnvSnapshot{
+		Hostname:        strings.TrimSpace(hostname),
+		OSTimezone:      winTZ,
+		OSIANATimezone:  mapWindowsTZToIANA(winTZ),
+		OSLocale:        locale,
+		SystemProxyOn:   sysProxy.HasConflict,
+		SystemProxyAddr: firstNonEmptyStr(sysProxy.ProxyServer, sysProxy.AutoConfigURL),
+		EnvProxyOn:      envProxy.HasConflict,
+		VPNTunConflict:  len(conflicts) > 0,
+		VPNTunAdapters:  conflicts,
+		ActiveRiskApps:  riskApps,
+		HelperVersion:   AppVersion,
+		ReportedAt:      time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func (r *DeviceEnvReporter) now() time.Time {
+	if r != nil && r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *DeviceEnvReporter) Start() {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	r.stopLocked()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	r.mu.Lock()
+	r.cancel = cancel
+	r.done = done
+	r.mu.Unlock()
+
+	go func() {
+		defer close(done)
+		r.runLoop(ctx)
+	}()
+}
+
+func (r *DeviceEnvReporter) Stop() {
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	r.stopLocked()
+}
+
+func (r *DeviceEnvReporter) stopLocked() {
+	r.mu.Lock()
+	cancel := r.cancel
+	done := r.done
+	r.cancel = nil
+	r.done = nil
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// TriggerReport schedules an immediate out-of-band snapshot collection and report (non-blocking).
+func (r *DeviceEnvReporter) TriggerReport() {
+	r.mu.Lock()
+	ch := r.triggerCh
+	r.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (r *DeviceEnvReporter) Snapshot() DeviceEnvSnapshot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := r.lastSnap
+	if len(r.lastSnap.VPNTunAdapters) > 0 {
+		cp.VPNTunAdapters = append([]DeviceEnvVPNAdapter(nil), r.lastSnap.VPNTunAdapters...)
+	}
+	if len(r.lastSnap.ActiveRiskApps) > 0 {
+		cp.ActiveRiskApps = append([]string(nil), r.lastSnap.ActiveRiskApps...)
+	}
+	return cp
+}
+
+func (r *DeviceEnvReporter) LastAlerts() []DeviceEnvAlertNotice {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.lastAlerts) == 0 {
+		return nil
+	}
+	return append([]DeviceEnvAlertNotice(nil), r.lastAlerts...)
+}
+
+func (r *DeviceEnvReporter) runLoop(ctx context.Context) {
+	_, _, _ = r.ReportOnce(ctx)
+	interval := r.reportInterval
+	if interval <= 0 {
+		interval = DefaultDeviceEnvReportInterval
+	}
+	minGap := r.minTriggerInterval
+	if minGap <= 0 {
+		minGap = DefaultDeviceEnvMinTriggerInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_, _, _ = r.ReportOnce(ctx)
+		case <-r.triggerCh:
+			r.mu.Lock()
+			last := r.lastReportAt
+			r.mu.Unlock()
+			if !last.IsZero() && r.now().Sub(last) < minGap {
+				continue
+			}
+			_, _, _ = r.ReportOnce(ctx)
+		}
+	}
+}
+
+func parseDeviceEnvAlertNotices(raw map[string]any) []DeviceEnvAlertNotice {
+	items := mapSliceOfMaps(raw, "alerts")
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]DeviceEnvAlertNotice, 0, len(items))
+	for _, it := range items {
+		id := firstString(it, "id")
+		title := firstString(it, "title")
+		if id == "" || title == "" {
+			continue
+		}
+		out = append(out, DeviceEnvAlertNotice{
+			ID:       id,
+			Category: strings.ToLower(firstString(it, "category")),
+			Severity: strings.ToLower(firstString(it, "severity")),
+			Title:    title,
+			Summary:  firstString(it, "summary", "detail"),
+			SlotID:   firstString(it, "slot_id"),
+			SlotName: firstString(it, "slot_name"),
+		})
+	}
+	return out
+}
+
+// ReportOnce collects a fresh DeviceEnvSnapshot, uploads it to POST /api/ai-butler/device-env
+// when connected to the Cairn router, and evaluates deduplicated desktop balloon alerts.
+func (r *DeviceEnvReporter) ReportOnce(ctx context.Context) (DeviceEnvSnapshot, []DeviceEnvAlertNotice, error) {
+	var snap DeviceEnvSnapshot
+	if r.collectFn != nil {
+		snap = r.collectFn()
+	}
+	r.mu.Lock()
+	r.lastSnap = snap
+	r.lastReportAt = r.now()
+	entryResolver := r.activeEntryResolver
+	r.mu.Unlock()
+
+	if r.getConn == nil {
+		return snap, nil, nil
+	}
+	creds, connected := r.getConn()
+	if !connected || strings.TrimSpace(creds.McpToken) == "" {
+		return snap, nil, nil
+	}
+
+	rc := r.client
+	if rc == nil {
+		rc = NewRouterClientForCreds(creds)
+		if entryResolver != nil {
+			if entryURL := strings.TrimRight(strings.TrimSpace(entryResolver()), "/"); entryURL != "" {
+				rc.BaseURL = entryURL
+			}
+		}
+	}
+	urlStr := rc.baseURL() + "/api/ai-butler/device-env"
+	parsed, _, _, err := rc.doJSON(ctx, http.MethodPost, urlStr, creds.McpToken, snap, 5*time.Second)
+
+	var routerAlerts []DeviceEnvAlertNotice
+	if err == nil && parsed != nil {
+		routerAlerts = parseDeviceEnvAlertNotices(parsed)
+		r.mu.Lock()
+		r.lastAlerts = routerAlerts
+		r.mu.Unlock()
+	}
+
+	// Emit deduplicated desktop balloon alerts while connected to Cairn router.
+	r.maybeEmitAlerts(snap, routerAlerts)
+	return snap, routerAlerts, err
+}
+
+func (r *DeviceEnvReporter) shouldNotifyLocked(key string, now time.Time) bool {
+	cooldown := r.alertCooldown
+	if cooldown <= 0 {
+		cooldown = DefaultDeviceEnvAlertCooldown
+	}
+	for k, ts := range r.notifiedAt {
+		if now.Sub(ts) > cooldown*2 {
+			delete(r.notifiedAt, k)
+		}
+	}
+	if last, ok := r.notifiedAt[key]; ok && now.Sub(last) < cooldown {
+		return false
+	}
+	r.notifiedAt[key] = now
+	return true
+}
+
+func (r *DeviceEnvReporter) maybeEmitAlerts(snap DeviceEnvSnapshot, routerAlerts []DeviceEnvAlertNotice) {
+	if r.onBalloon == nil {
+		return
+	}
+	if r.getMute != nil && r.getMute() {
+		return
+	}
+	now := r.now()
+	var toSend [][2]string
+
+	r.mu.Lock()
+	// 1. Conflicting local VPN/TUN interface detected while connected to Cairn router.
+	if snap.VPNTunConflict {
+		seenDisplay := make(map[string]bool, len(snap.VPNTunAdapters))
+		names := make([]string, 0, len(snap.VPNTunAdapters))
+		keyParts := make([]string, 0, len(snap.VPNTunAdapters))
+		for _, ad := range snap.VPNTunAdapters {
+			if lbl := firstNonEmptyStr(ad.Name, ad.Description); lbl != "" {
+				low := strings.ToLower(lbl)
+				if !seenDisplay[low] {
+					seenDisplay[low] = true
+					names = append(names, lbl)
+					keyParts = append(keyParts, low)
+				}
+			}
+		}
+		sort.Strings(names)
+		sort.Strings(keyParts)
+		adKey := strings.Join(keyParts, ",")
+		if adKey == "" {
+			adKey = "unknown"
+		}
+		if r.shouldNotifyLocked("vpn_conflict:"+adKey, now) {
+			title := "成蹊防风控提醒：检测到冲突 VPN/TUN"
+			body := fmt.Sprintf("检测到本机活跃虚拟网卡（%s），可能绕过成蹊固定住宅出口，建议立即关闭第三方 VPN 客户端。", firstNonEmptyStr(strings.Join(names, "、"), "VPN/TUN"))
+			toSend = append(toSend, [2]string{title, body})
+		}
+	}
+
+	// 2. High-risk residential IP drift or outage reported by the router for this device.
+	for _, al := range routerAlerts {
+		if al.Category != "residential_risk" && al.Category != "proxy_health" {
+			continue
+		}
+		if al.Severity != "critical" && al.Severity != "error" {
+			continue
+		}
+		if r.shouldNotifyLocked("router_alert:"+al.ID, now) {
+			toSend = append(toSend, [2]string{al.Title, firstNonEmptyStr(al.Summary, al.Title)})
+		}
+	}
+	r.mu.Unlock()
+
+	for _, msg := range toSend {
+		r.onBalloon(msg[0], msg[1])
+	}
+}

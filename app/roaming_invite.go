@@ -30,7 +30,7 @@ type RoamingInvitePayload struct {
 	RouterName   string                 `json:"rn,omitempty"`
 	HomeLanIP    string                 `json:"ip,omitempty"`
 	HomePort     int                    `json:"pt,omitempty"`
-	PairCode     string                 `json:"pc"`
+	PairCode     string                 `json:"pc"` // 8-character unified pairing code, normalized to ABCD-EFGH
 	RouterMeshIP string                 `json:"mip"`
 	EasyTier     *RoamingInviteEasyTier `json:"et"`
 }
@@ -100,6 +100,11 @@ func ParseRoamingInviteCode(raw string) (*RoamingInvitePayload, error) {
 	if payload.PairCode == "" {
 		return nil, fmt.Errorf("远程接入码缺少配对码（pc），请重新从公司路由器生成接入码")
 	}
+	normalizedPC, pcErr := NormalizePairCode(payload.PairCode)
+	if pcErr != nil {
+		return nil, fmt.Errorf("远程接入码中的配对码（pc）不是 8 位 ABCD-EFGH 格式，请在升级后的公司路由器上重新生成接入码")
+	}
+	payload.PairCode = normalizedPC
 	if payload.RouterMeshIP == "" {
 		return nil, fmt.Errorf("远程接入码缺少路由器组网地址（mip），请确认路由器已开启 EasyTier 异地组网")
 	}
@@ -156,7 +161,8 @@ func BuildRoamingHomeProfileFromInvite(payload *RoamingInvitePayload) RoamingHom
 //  3. Enable RoamingAutoTunnelEnabled=true and persist helper_settings.json;
 //  4. Fast-probe office LAN (2s); if unreachable, validate easytier-core.exe + Packet.dll
 //     and launch zero-driver EasyTier --no-tun tunnel (up to 45s);
-//  5. Claim the 6-digit pairing code over the connected endpoint to obtain McpToken,
+//  5. Claim the 8-character unified pairing code (ABCD-EFGH) via POST /api/pairing/claim
+//     (client_type "host") over the connected endpoint to obtain McpToken,
 //     persist pairing.json (keeping company HomeLanIP while routing roaming traffic via 127.0.0.1:<port>);
 //  6. Return structured RoamingInviteResult.
 func (a *AppController) ApplyRoamingInviteCode(ctx context.Context, rawCode string) (*RoamingInviteResult, error) {
@@ -258,7 +264,7 @@ func (a *AppController) ApplyRoamingInviteCode(ctx context.Context, rawCode stri
 		claimRC.BaseURL = entryURL
 	}
 
-	// Step 5: Claim the 6-digit pairing code over the connected router endpoint.
+	// Step 5: Claim the 8-character unified pairing code via /api/pairing/claim over the connected router endpoint.
 	a.mu.Lock()
 	a.pairMessage = "已连通公司路由器，正在自动认领配对凭证..."
 	a.mu.Unlock()

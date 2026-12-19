@@ -693,7 +693,7 @@ func TestComputeGatewayMultiRouterConcurrentTokensAndStats(t *testing.T) {
 	// Verify UpsertSavedRouter auto-generates independent GatewayToken per router
 	var routers []SavedRouterProfile
 	routers = UpsertSavedRouter(routers, SavedRouterProfile{RouterIP: "192.168.101.1", RouterPort: 80, McpToken: "mcp-a"})
-	routers = UpsertSavedRouter(routers, SavedRouterProfile{RouterIP: "192.168.102.1", RouterPort: 80, McpToken: "mcp-b"})
+	routers = UpsertSavedRouter(routers, SavedRouterProfile{RouterIP: "192.168.50.1", RouterPort: 80, McpToken: "mcp-b"})
 	if len(routers) != 2 || routers[0].GatewayToken == "" || routers[1].GatewayToken == "" || routers[0].GatewayToken == routers[1].GatewayToken {
 		t.Fatalf("expected 2 distinct router gateway tokens, got %+v", routers)
 	}

@@ -103,7 +103,7 @@ type FlushDNSResult struct {
 }
 
 var (
-	vpnAdapterRegex = regexp.MustCompile(`(?i)(wireguard|tailscale|easytier|tap-windows|openvpn|wintun|zerotier|utun|\btun\d*\b)`)
+	vpnAdapterRegex = regexp.MustCompile(`(?i)(easetun|wireguard|tailscale|easytier|tap-windows|openvpn|wintun|zerotier|\butun\d*\b|\btun\d*\b)`)
 	aiDomainRegex   = regexp.MustCompile(`(?i)(openai\.com|anthropic\.com|claude\.ai|chatgpt\.com|googleapis\.com|generativelanguage\.googleapis\.com|github\.com|githubusercontent\.com|cursor\.sh|cursor\.com|copilot\.github\.com|huggingface\.co|deepseek\.com|google\.com)`)
 )
 
@@ -166,6 +166,9 @@ func CheckEnvProxy() EnvProxyCheck {
 func DetectVpnAdapters(adapters []AdapterItem) VpnTunCheck {
 	conflicts := []AdapterItem{}
 	for _, ad := range adapters {
+		if st := strings.TrimSpace(ad.Status); st != "" && !strings.EqualFold(st, "up") {
+			continue
+		}
 		if vpnAdapterRegex.MatchString(ad.Name) || vpnAdapterRegex.MatchString(ad.Description) {
 			conflicts = append(conflicts, ad)
 		}

@@ -50,14 +50,14 @@ type RDPDiagnoseResult struct {
 func ValidateRDPDiagnoseTarget(targetIP string, port int) (string, int, error) {
 	rawIP := strings.TrimSpace(targetIP)
 	if rawIP == "" {
-		return "", 0, errors.New("请输入公司电脑的 IPv4 地址（例如 192.168.101.116）")
+		return "", 0, errors.New("请输入公司电脑的 IPv4 地址（例如 192.168.101.100）")
 	}
 	if strings.ContainsAny(rawIP, "/: \t\r\n") {
-		return "", 0, errors.New("目标 IP 格式无效，请填写纯 IPv4 地址（例如 192.168.101.116）")
+		return "", 0, errors.New("目标 IP 格式无效，请填写纯 IPv4 地址（例如 192.168.101.100）")
 	}
 	parsed := net.ParseIP(rawIP)
 	if parsed == nil || parsed.To4() == nil {
-		return "", 0, errors.New("目标 IP 必须是合法的 IPv4 地址（例如 192.168.101.116）")
+		return "", 0, errors.New("目标 IP 必须是合法的 IPv4 地址（例如 192.168.101.100）")
 	}
 	if port == 0 {
 		port = defaultRDPPort

@@ -219,7 +219,7 @@
     <ol>
       <li>在控制面板前排找到 <strong>「🖥️ 原 IP 透明直连（远程桌面 &amp; 共享文件夹直连）」</strong> 独立卡片，点击 <strong>「一键安装并开启原 IP 透明直连（需 1 次管理员确认）」</strong>，通过 Windows UAC 注册并启动轻量后台服务 <code>CairnRoamingSvc</code>；</li>
       <li>装好一次后，离家连手机热点或家里 Wi-Fi 时，系统会自动拉起 TUN 虚拟网卡接管公司内网路由（如 <code>192.168.101.0/24</code>），桌面直接双击原来的 Windows 远程桌面图标（<code>192.168.101.xxx</code>）或局域网共享文件夹即可秒连；同时 <code>127.0.0.1:18080</code> 统一代理入口依然畅通（离家也可通过统一入口一键自更新）；</li>
-      <li><strong>3 秒远程桌面一键体检（v1.2.7 新增）</strong>：在「原 IP 透明直连」卡片内输入公司电脑内网 IP（如 <code>192.168.101.116</code>）并点击 <strong>「一键体检」</strong>，3 秒内自动逐项排查网络位置（是否忘拔公司网线）、<code>CairnRoamingSvc</code> 与 TUN 虚拟网卡状态、路由器 P2P/中继链路质量以及目标机 <code>3389</code> 端口实测连通性，直接给出大白话结论与排障指引；</li>
+      <li><strong>3 秒远程桌面一键体检（v1.2.7 新增）</strong>：在「原 IP 透明直连」卡片内输入公司电脑内网 IP（如 <code>192.168.101.100</code>）并点击 <strong>「一键体检」</strong>，3 秒内自动逐项排查网络位置（是否忘拔公司网线）、<code>CairnRoamingSvc</code> 与 TUN 虚拟网卡状态、路由器 P2P/中继链路质量以及目标机 <code>3389</code> 端口实测连通性，直接给出大白话结论与排障指引；</li>
       <li>回到公司局域网后 TUN 虚拟网卡自动休眠，不干扰日常办公；如需还原，可在卡片「高级管理」中随时一键卸载 <code>CairnRoamingSvc</code> 服务。</li>
     </ol>
   </div>

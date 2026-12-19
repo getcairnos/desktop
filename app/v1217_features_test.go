@@ -224,7 +224,7 @@ func TestSavedRoutersPersistenceSwitchDeleteAndClearStalePairError(t *testing.T)
 		PairedAt:   "2026-12-16T01:00:00Z",
 	})
 	app.finishPairing(PairingCache{
-		RouterIP:   "192.168.102.1",
+		RouterIP:   "192.168.50.1",
 		RouterPort: 8080,
 		McpToken:   "tok-router-b-secret",
 		PairedAt:   "2026-12-16T02:00:00Z",
@@ -243,8 +243,8 @@ func TestSavedRoutersPersistenceSwitchDeleteAndClearStalePairError(t *testing.T)
 		t.Fatalf("StatusSnapshot must never expose raw McpToken in saved_routers")
 	}
 
-	// 2. Deleting active router (192.168.102.1:8080) must be rejected
-	if _, err := app.DeleteSavedRouter("192.168.102.1:8080"); err == nil {
+	// 2. Deleting active router (192.168.50.1:8080) must be rejected
+	if _, err := app.DeleteSavedRouter("192.168.50.1:8080"); err == nil {
 		t.Fatalf("expected deleting active router to fail")
 	}
 
@@ -258,7 +258,7 @@ func TestSavedRoutersPersistenceSwitchDeleteAndClearStalePairError(t *testing.T)
 	}
 
 	// 4. Now deleting inactive router B succeeds
-	rem, err := app.DeleteSavedRouter("192.168.102.1:8080")
+	rem, err := app.DeleteSavedRouter("192.168.50.1:8080")
 	if err != nil {
 		t.Fatalf("DeleteSavedRouter inactive failed: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestValidatePrivateLanIPv4AndFetchLanDevicesViaMCP(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		inner := `{"ok":true,"count":2,"devices":[{"ip":"192.168.101.120","name":"NAS","online":false},{"ip":"192.168.101.116","name":"I712700","online":true}]}`
+		inner := `{"ok":true,"count":2,"devices":[{"ip":"192.168.101.120","name":"NAS","online":false},{"ip":"192.168.101.100","name":"OFFICE-PC","online":true}]}`
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      1,
@@ -331,7 +331,7 @@ func TestValidatePrivateLanIPv4AndFetchLanDevicesViaMCP(t *testing.T) {
 	if len(devs) != 2 {
 		t.Fatalf("expected 2 devices, got %+v", devs)
 	}
-	if devs[1].IP != "192.168.101.116" || devs[1].Name != "I712700" || !devs[1].Online {
+	if devs[1].IP != "192.168.101.100" || devs[1].Name != "OFFICE-PC" || !devs[1].Online {
 		t.Fatalf("unexpected parsed device: %+v", devs)
 	}
 }
@@ -499,7 +499,7 @@ func TestUnifiedProxySameOriginRewriteAndCSRFProtection(t *testing.T) {
 
 func TestUnifiedOnlineDevicesCapabilityClassificationAndRDPProbe(t *testing.T) {
 	rawDevices := []LanDeviceItem{
-		{Name: "I712700", IP: "192.168.101.116", Online: true},
+		{Name: "OFFICE-PC", IP: "192.168.101.100", Online: true},
 		{Name: "Office-Win11", IP: "192.168.101.20", Online: true},
 		{Name: "Unknown-IoT-Box", IP: "192.168.101.66", Online: true}, // tests smoltcp synthetic SYN-ACK false-positive immunity
 		{Name: "iPhoneXR13", IP: "192.168.101.55", Online: true},
@@ -508,9 +508,9 @@ func TestUnifiedOnlineDevicesCapabilityClassificationAndRDPProbe(t *testing.T) {
 	}
 	busClients := []routerBusClientItem{
 		{
-			ClientID:   "host-i712700",
+			ClientID:   "host-office-pc",
 			ClientType: "windows",
-			ClientName: "成蹊电脑助手 (I712700)",
+			ClientName: "成蹊电脑助手 (OFFICE-PC)",
 			Online:     true,
 		},
 		{
@@ -550,17 +550,17 @@ func TestUnifiedOnlineDevicesCapabilityClassificationAndRDPProbe(t *testing.T) {
 		context.Background(),
 		rawDevices,
 		busClients,
-		map[string]bool{"192.168.101.116": true},
-		"host-i712700",
+		map[string]bool{"192.168.101.100": true},
+		"host-office-pc",
 		true,
 		fakeDial,
 	)
 
-	// Primary should have 3 items: self (I712700, first), Office-Win11 (rdp), Pixel 9 (mobile_exit)
+	// Primary should have 3 items: self (OFFICE-PC, first), Office-Win11 (rdp), Pixel 9 (mobile_exit)
 	if len(primary) != 3 {
 		t.Fatalf("expected 3 primary devices, got %d: %+v", len(primary), primary)
 	}
-	if !primary[0].IsSelf || primary[0].IP != "192.168.101.116" || !primary[0].IsCairnNode {
+	if !primary[0].IsSelf || primary[0].IP != "192.168.101.100" || !primary[0].IsCairnNode {
 		t.Fatalf("expected self Cairn node first in primary, got %+v", primary[0])
 	}
 	if primary[0].HasRDP || hasCapability(primary[0].Capabilities, DeviceCapRDP) {

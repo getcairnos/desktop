@@ -35,7 +35,7 @@ func TestParseRoamingInviteCode(t *testing.T) {
 		RouterName:   "公司研发部成蹊网关",
 		HomeLanIP:    "192.168.101.1",
 		HomePort:     80,
-		PairCode:     "839201",
+		PairCode:     "ab7k-m2pq",
 		RouterMeshIP: "10.126.126.1",
 		EasyTier: &RoamingInviteEasyTier{
 			NetworkName:   "cairn-office-mesh",
@@ -53,7 +53,7 @@ func TestParseRoamingInviteCode(t *testing.T) {
 		t.Fatalf("ParseRoamingInviteCode valid failed: %v", err)
 	}
 	if got.Version != 1 || got.RouterName != "公司研发部成蹊网关" || got.HomeLanIP != "192.168.101.1" ||
-		got.HomePort != 80 || got.PairCode != "839201" || got.RouterMeshIP != "10.126.126.1" ||
+		got.HomePort != 80 || got.PairCode != "AB7K-M2PQ" || got.RouterMeshIP != "10.126.126.1" ||
 		got.EasyTier == nil || got.EasyTier.NetworkName != "cairn-office-mesh" ||
 		got.EasyTier.NetworkSecret != "sec-invite-9988" || !got.EasyTier.EnableKCP ||
 		len(got.EasyTier.Peers) != 2 {
@@ -66,7 +66,7 @@ func TestParseRoamingInviteCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseRoamingInviteCode padded failed: %v", err)
 	}
-	if gotPad.PairCode != "839201" || gotPad.EasyTier.NetworkName != "cairn-office-mesh" {
+	if gotPad.PairCode != "AB7K-M2PQ" || gotPad.EasyTier.NetworkName != "cairn-office-mesh" {
 		t.Fatalf("unexpected padded invite payload: %+v", gotPad)
 	}
 
@@ -80,11 +80,12 @@ func TestParseRoamingInviteCode(t *testing.T) {
 		{"empty_body", "cairn-roam://   "},
 		{"bad_base64", "cairn-roam://!!!not-base64!!!"},
 		{"bad_json", RoamingInviteScheme + base64.RawURLEncoding.EncodeToString([]byte(`{broken`))},
-		{"version_zero", encodeTestRoamingInvite(t, map[string]any{"v": 0, "pc": "123456", "mip": "10.0.0.1", "et": map[string]any{"n": "net"}}, false)},
+		{"version_zero", encodeTestRoamingInvite(t, map[string]any{"v": 0, "pc": "ABCD-EFGH", "mip": "10.0.0.1", "et": map[string]any{"n": "net"}}, false)},
 		{"missing_pair_code", encodeTestRoamingInvite(t, map[string]any{"v": 1, "mip": "10.0.0.1", "et": map[string]any{"n": "net"}}, false)},
-		{"missing_mesh_ip", encodeTestRoamingInvite(t, map[string]any{"v": 1, "pc": "123456", "et": map[string]any{"n": "net"}}, false)},
-		{"missing_easytier", encodeTestRoamingInvite(t, map[string]any{"v": 1, "pc": "123456", "mip": "10.0.0.1"}, false)},
-		{"missing_easytier_name", encodeTestRoamingInvite(t, map[string]any{"v": 1, "pc": "123456", "mip": "10.0.0.1", "et": map[string]any{"n": "  "}}, false)},
+		{"missing_mesh_ip", encodeTestRoamingInvite(t, map[string]any{"v": 1, "pc": "ABCD-EFGH", "et": map[string]any{"n": "net"}}, false)},
+		{"missing_easytier", encodeTestRoamingInvite(t, map[string]any{"v": 1, "pc": "ABCD-EFGH", "mip": "10.0.0.1"}, false)},
+		{"missing_easytier_name", encodeTestRoamingInvite(t, map[string]any{"v": 1, "pc": "ABCD-EFGH", "mip": "10.0.0.1", "et": map[string]any{"n": "  "}}, false)},
+		{"legacy_6_digit_pc", encodeTestRoamingInvite(t, map[string]any{"v": 1, "pc": "123456", "mip": "10.0.0.1", "et": map[string]any{"n": "net"}}, false)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,7 +120,7 @@ func newIsolatedAppForInviteTest(t *testing.T, proxyPort int) (*AppController, s
 func TestApplyRoamingInviteCodeEndToEndViaMockEasyTierTunnel(t *testing.T) {
 	const (
 		meshSecret = "super-secret-roam-key-7788"
-		pairCode   = "654321"
+		pairCode   = "WXYZ-2345"
 		issuedTok  = "sk5_remote_invite_tok_999"
 	)
 
@@ -130,10 +131,10 @@ func TestApplyRoamingInviteCodeEndToEndViaMockEasyTierTunnel(t *testing.T) {
 		case "/api/session":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true}`))
-		case "/api/ai-butler/pair/code/claim":
+		case "/api/pairing/claim":
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			if c, ok := body["code"].(string); ok {
+			if c, ok := body["pair_code"].(string); ok && body["client_type"] == "host" {
 				claimedCode.Store(c)
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -258,7 +259,7 @@ func TestApplyRoamingInviteCodeEndToEndViaMockEasyTierTunnel(t *testing.T) {
 		t.Fatalf("expected ET_NETWORK_SECRET in extraEnv, got: %v", capturedEnv)
 	}
 
-	// Verify 6-digit pairing code was claimed via the mock tunnel
+	// Verify the 8-character pairing code was claimed via /api/pairing/claim over the mock tunnel
 	if gotCode, _ := claimedCode.Load().(string); gotCode != pairCode {
 		t.Fatalf("expected claimed code %q, got %q", pairCode, gotCode)
 	}
@@ -322,7 +323,7 @@ func TestApplyRoamingInviteCodeMissingEngineGuidance(t *testing.T) {
 		RouterName:   "公司网关",
 		HomeLanIP:    "192.168.101.1",
 		HomePort:     80,
-		PairCode:     "112233",
+		PairCode:     "QRST-UV23",
 		RouterMeshIP: "10.126.126.1",
 		EasyTier: &RoamingInviteEasyTier{
 			NetworkName: "cairn-office",
@@ -348,7 +349,7 @@ func TestApplyRoamingInviteCodeDirectLANFastPath(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/session":
 			_, _ = w.Write([]byte(`{"ok":true}`))
-		case "/api/ai-butler/pair/code/claim":
+		case "/api/pairing/claim":
 			_, _ = w.Write([]byte(`{"ok":true,"mcp_token":"sk5_lan_fast_tok"}`))
 		default:
 			_, _ = w.Write([]byte(`{"ok":true}`))
@@ -379,7 +380,7 @@ func TestApplyRoamingInviteCodeDirectLANFastPath(t *testing.T) {
 		RouterName:   "公司网关",
 		HomeLanIP:    "192.168.101.1",
 		HomePort:     80,
-		PairCode:     "998877",
+		PairCode:     "HJKM-NP45",
 		RouterMeshIP: "10.126.126.1",
 		EasyTier: &RoamingInviteEasyTier{
 			NetworkName: "cairn-office",

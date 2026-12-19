@@ -809,7 +809,7 @@ const panelScriptHTML = `<script>
     var ip = ($('pairRouterIpInput').value || '').trim();
     var code = ($('pairCodeInput').value || '').trim();
     if (!code) {
-      setHint($('pairHintText'), '请输入路由器后台显示的 6 位配对码', 'err');
+      setHint($('pairHintText'), '请输入路由器后台显示的 8 位配对码（如 ABCD-EFGH）', 'err');
       return;
     }
     btn.disabled = true;
