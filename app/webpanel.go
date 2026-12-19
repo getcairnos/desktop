@@ -1,0 +1,808 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const DefaultWebPanelPort = 18618
+
+type WebPanelServer struct {
+	app      *AppController
+	listener net.Listener
+	server   *http.Server
+	url      string
+}
+
+func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", DefaultWebPanelPort))
+	if err != nil {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+	}
+	wp := &WebPanelServer{
+		app:      app,
+		listener: ln,
+		url:      fmt.Sprintf("http://%s", ln.Addr().String()),
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", wp.handleIndex)
+	mux.HandleFunc("/manual", wp.handleManual)
+	mux.HandleFunc("/favicon.svg", wp.handleFavicon)
+	mux.HandleFunc("/favicon.ico", wp.handleFavicon)
+	mux.HandleFunc("/api/status", wp.handleStatus)
+	mux.HandleFunc("/api/pair/start", wp.handlePairStart)
+	mux.HandleFunc("/api/pair/code", wp.handlePairCode)
+	mux.HandleFunc("/api/doctor", wp.handleDoctor)
+	mux.HandleFunc("/api/flush-dns", wp.handleFlushDNS)
+	mux.HandleFunc("/api/ai-tools", wp.handleAITools)
+	mux.HandleFunc("/api/mcp/sync", wp.handleMcpSync)
+	mux.HandleFunc("/api/mcp/inject", wp.handleMcpInject)
+	mux.HandleFunc("/api/mcp/remove", wp.handleMcpRemove)
+	mux.HandleFunc("/api/mcp/snippet", wp.handleMcpSnippet)
+	mux.HandleFunc("/api/autostart", wp.handleAutoStart)
+	mux.HandleFunc("/api/desktop/feed", wp.handleDesktopFeed)
+	mux.HandleFunc("/api/desktop/action", wp.handleDesktopAction)
+	mux.HandleFunc("/api/desktop/dnd", wp.handleDesktopDND)
+	mux.HandleFunc("/api/compute/status", wp.handleComputeStatus)
+	mux.HandleFunc("/api/compute/config", wp.handleComputeConfig)
+	mux.HandleFunc("/api/compute/selftest", wp.handleComputeSelfTest)
+	mux.HandleFunc("/api/compute/launch-login", wp.handleComputeLaunchLogin)
+	mux.HandleFunc("/api/compute-gateway/status", wp.handleComputeGatewayStatus)
+	mux.HandleFunc("/api/compute-gateway/config", wp.handleComputeGatewayConfig)
+	mux.HandleFunc("/api/compute-gateway/reset-token", wp.handleComputeGatewayResetToken)
+	mux.HandleFunc("/api/preflight/status", wp.handlePreflightStatus)
+	mux.HandleFunc("/api/preflight/config", wp.handlePreflightConfig)
+	mux.HandleFunc("/api/preflight/check", wp.handlePreflightCheck)
+	mux.HandleFunc("/api/preflight/dismiss", wp.handlePreflightDismiss)
+	mux.HandleFunc("/api/workspaces/status", wp.handleWorkspacesStatus)
+	mux.HandleFunc("/api/workspaces/save", wp.handleWorkspacesSave)
+	mux.HandleFunc("/api/workspaces/delete", wp.handleWorkspacesDelete)
+	mux.HandleFunc("/api/workspaces/launch", wp.handleWorkspacesLaunch)
+	mux.HandleFunc("/api/diag/visual", wp.handleVisualDiagnose)
+	mux.HandleFunc("/api/processes/status", wp.handleProcessesStatus)
+	mux.HandleFunc("/api/processes/config", wp.handleProcessesConfig)
+	mux.HandleFunc("/api/purity/status", wp.handlePurityStatus)
+	mux.HandleFunc("/api/purity/config", wp.handlePurityConfig)
+	mux.HandleFunc("/api/purity/run", wp.handlePurityRun)
+	mux.HandleFunc("/api/quartet/l7-signal", wp.handleQuartetL7Signal)
+	mux.HandleFunc("/api/roaming/status", wp.handleRoamingStatus)
+	mux.HandleFunc("/api/roaming/invite/apply", wp.handleRoamingInviteApply)
+	mux.HandleFunc("/api/roaming/tunnel/status", wp.handleRoamingTunnelStatus)
+	mux.HandleFunc("/api/roaming/tunnel/config", wp.handleRoamingTunnelConfig)
+	mux.HandleFunc("/api/roaming/tunnel/download-engine", wp.handleRoamingTunnelDownloadEngine)
+	mux.HandleFunc("/api/roaming/service/install", wp.handleRoamingServiceInstall)
+	mux.HandleFunc("/api/roaming/service/uninstall", wp.handleRoamingServiceUninstall)
+	mux.HandleFunc("/api/roaming-service/status", wp.handleRoamingTunnelStatus)
+	mux.HandleFunc("/api/roaming-service/install", wp.handleRoamingServiceInstall)
+	mux.HandleFunc("/api/roaming-service/toggle", wp.handleRoamingServiceToggle)
+	mux.HandleFunc("/api/roaming-service/retry", wp.handleRoamingServiceRetry)
+	mux.HandleFunc("/api/roaming-service/uninstall", wp.handleRoamingServiceUninstall)
+	mux.HandleFunc("/api/roaming-service/diagnose-rdp", wp.handleRoamingServiceDiagnoseRDP)
+	mux.HandleFunc("/api/remote-assist/status", wp.handleRemoteAssistStatus)
+	mux.HandleFunc("/api/remote-assist/connect", wp.handleRemoteAssistConnect)
+	mux.HandleFunc("/api/remote-assist/disconnect", wp.handleRemoteAssistDisconnect)
+	mux.HandleFunc("/api/universal-code/apply", wp.handleUniversalCodeApply)
+	mux.HandleFunc("/api/exit-share/status", wp.handleExitShareStatus)
+	mux.HandleFunc("/api/exit-share/start", wp.handleExitShareStart)
+	mux.HandleFunc("/api/exit-share/stop", wp.handleExitShareStop)
+	mux.HandleFunc("/api/exit-share/connect", wp.handleExitShareConnect)
+	mux.HandleFunc("/api/exit-share/disconnect", wp.handleExitShareDisconnect)
+	mux.HandleFunc("/api/env/status", wp.handleEnvStatus)
+	mux.HandleFunc("/api/env/region", wp.handleEnvRegion)
+	mux.HandleFunc("/api/env/sync", wp.handleEnvSync)
+	mux.HandleFunc("/api/env/open-lang-settings", wp.handleEnvOpenLangSettings)
+	mux.HandleFunc("/api/env/signout", wp.handleEnvSignOut)
+	mux.HandleFunc("/api/update/status", wp.handleUpdateStatus)
+	mux.HandleFunc("/api/update/check", wp.handleUpdateCheck)
+	mux.HandleFunc("/api/update/apply", wp.handleUpdateApply)
+	mux.HandleFunc("/api/client-sync/overview", wp.handleClientSyncOverview)
+	mux.HandleFunc("/api/client-sync/apply", wp.handleClientSyncApply)
+	mux.HandleFunc("/api/client-sync/pair-poll", wp.handleClientSyncPairPoll)
+	mux.HandleFunc("/api/client-sync/pair-complete", wp.handleClientSyncPairComplete)
+	mux.HandleFunc("/api/routers", wp.handleSavedRoutersList)
+	mux.HandleFunc("/api/routers/switch", wp.handleSavedRouterSwitch)
+	mux.HandleFunc("/api/routers/delete", wp.handleSavedRouterDelete)
+	mux.HandleFunc("/api/lan/devices", wp.handleLanDevices)
+	mux.HandleFunc("/api/tools/launch-rdp", wp.handleLaunchRDP)
+	mux.HandleFunc("/api/remote-lan/status", wp.handleRemoteLanStatus)
+	mux.HandleFunc("/api/remote-lan/pair", wp.handleRemoteLanPair)
+	mux.HandleFunc("/api/remote-lan/connect", wp.handleRemoteLanConnect)
+	mux.HandleFunc("/api/remote-lan/disconnect", wp.handleRemoteLanDisconnect)
+	mux.HandleFunc("/api/remote-lan/unbind", wp.handleRemoteLanUnbind)
+	mux.HandleFunc("/api/remote-lan/traffic-mode", wp.handleRemoteLanTrafficMode)
+	mux.HandleFunc("/api/remote-lan/auto-connect", wp.handleRemoteLanAutoConnect)
+	mux.HandleFunc("/api/remote-lan/quick-service/launch", wp.handleRemoteLanQuickServiceLaunch)
+
+	wp.server = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		_ = wp.server.Serve(ln)
+	}()
+
+	return wp, nil
+}
+
+func (wp *WebPanelServer) URL() string {
+	return wp.url
+}
+
+func (wp *WebPanelServer) Close() {
+	if wp.server != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = wp.server.Shutdown(ctx)
+	}
+}
+
+// cairnBrandFaviconSVG is the official Cairn router brand favicon SVG.
+const cairnBrandFaviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+<rect width="512" height="512" rx="112" fill="#0A0E1C"/>
+<defs>
+  <linearGradient id="fg" gradientUnits="userSpaceOnUse" x1="64.4" y1="0" x2="447.6" y2="0">
+    <stop offset="0" stop-color="#35E3D6"/>
+    <stop offset="1" stop-color="#3B82FF"/>
+  </linearGradient>
+  <radialGradient id="fg-halo" gradientUnits="userSpaceOnUse" cx="256.0" cy="256.0" r="263.7">
+    <stop offset="0" stop-color="#35E3D6" stop-opacity="0.34"/>
+    <stop offset="0.55" stop-color="#3B82FF" stop-opacity="0.13"/>
+    <stop offset="1" stop-color="#3B82FF" stop-opacity="0"/>
+  </radialGradient>
+</defs>
+<g stroke="url(#fg)">
+  <path d="M 225.7 71.6 A 60.7 60.7 0 0 1 286.3 71.6 L 400.5 137.6 A 60.7 60.7 0 0 1 430.8 190.1 L 430.8 321.9 A 60.7 60.7 0 0 1 400.5 374.4 L 286.3 440.4 A 60.7 60.7 0 0 1 225.7 440.4 L 111.5 374.4 A 60.7 60.7 0 0 1 81.2 321.9 L 81.2 190.1 A 60.7 60.7 0 0 1 111.5 137.5 Z" fill="none" stroke-width="35.0" stroke-linejoin="round"/>
+  <path d="M 167.4 155.1 L 228.2 181.8 L 228.2 268.4 L 167.4 295.1 Z" fill="url(#fg)" stroke="none"/>
+  <path d="M 344.6 155.1 L 283.8 181.8 L 283.8 268.4 L 344.6 295.1 Z" fill="url(#fg)" stroke="none"/>
+</g>
+<g>
+  <circle cx="256.0" cy="243.6" r="19.6" fill="url(#fg)"/>
+  <circle cx="256.0" cy="361.8" r="18.5" fill="url(#fg)"/>
+  <circle cx="199.3" cy="342.4" r="18.5" fill="url(#fg)"/>
+  <circle cx="312.7" cy="342.4" r="18.5" fill="url(#fg)"/>
+</g>
+</svg>`
+
+func (wp *WebPanelServer) handleFavicon(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(cairnBrandFaviconSVG))
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (wp *WebPanelServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, wp.app.StatusSnapshot())
+}
+
+func (wp *WebPanelServer) handlePairStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		RouterIP string `json:"router_ip"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := wp.app.StartWebApprovalPairing(req.RouterIP); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": wp.app.StatusSnapshot(),
+	})
+}
+
+func (wp *WebPanelServer) handlePairCode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		RouterIP string `json:"router_ip"`
+		Code     string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	snap, err := wp.app.ClaimPairCode(req.RouterIP, req.Code)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": snap})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": snap})
+}
+
+func (wp *WebPanelServer) handleDoctor(w http.ResponseWriter, r *http.Request) {
+	snap := wp.app.StatusSnapshot()
+	routerIP := strings.TrimSpace(r.URL.Query().Get("router_ip"))
+	if routerIP == "" {
+		routerIP = snap.RouterIP
+	}
+	report := RunNetworkDoctor(r.Context(), routerIP, snap.RouterPort)
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (wp *WebPanelServer) handleFlushDNS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	res := FlushDNS(r.Context())
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (wp *WebPanelServer) handleAITools(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, ScanAITools())
+}
+
+func (wp *WebPanelServer) handleMcpSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	res, err := wp.app.SyncMcpNow()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": res})
+}
+
+func (wp *WebPanelServer) handleMcpInject(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ClientKey string `json:"client_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(req.ClientKey))
+	if key == "" || key == "all" {
+		res, err := wp.app.SyncMcpNow()
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": res})
+		return
+	}
+	res, err := wp.app.InjectMcpClient(key)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "result": res})
+		return
+	}
+	if !res.Applied {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": firstNonEmptyStr(res.Error, "写入配置文件失败"), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+func (wp *WebPanelServer) handleMcpRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ClientKey string `json:"client_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ClientKey) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请指定要卸载移除的客户端 client_key"})
+		return
+	}
+	res, err := wp.app.RemoveMcpClient(req.ClientKey)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if !res.Applied {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": firstNonEmptyStr(res.Error, "移除配置失败"), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+func (wp *WebPanelServer) handleMcpSnippet(w http.ResponseWriter, r *http.Request) {
+	mcpURL, mcpJSON, err := wp.app.McpSnippet()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"mcp_url":  mcpURL,
+		"mcp_json": mcpJSON,
+	})
+}
+
+func (wp *WebPanelServer) handleDesktopFeed(w http.ResponseWriter, r *http.Request) {
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	snap := wp.app.GetDesktopFeed(ctx, refresh)
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (wp *WebPanelServer) handleDesktopAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Action string         `json:"action"`
+		Params map[string]any `json:"params"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	if strings.TrimSpace(req.Action) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "action 不能为空"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	res := wp.app.ExecuteDesktopAction(ctx, req.Action, req.Params)
+	code := http.StatusOK
+	if !res.OK {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, res)
+}
+
+func (wp *WebPanelServer) handleDesktopDND(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Muted *bool `json:"muted"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	var next bool
+	if req.Muted != nil {
+		next = wp.app.SetNotificationsMuted(*req.Muted)
+	} else {
+		next = wp.app.ToggleNotificationsMuted()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mute_notifications": next})
+}
+
+func (wp *WebPanelServer) handleComputeStatus(w http.ResponseWriter, r *http.Request) {
+	rescan := r.URL.Query().Get("rescan") == "1" || strings.EqualFold(r.URL.Query().Get("rescan"), "true")
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	writeJSON(w, http.StatusOK, wp.app.GetComputeStatus(ctx, rescan))
+}
+
+func (wp *WebPanelServer) handleComputeLaunchLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		EngineID string `json:"engine_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求参数格式无效"})
+		return
+	}
+	engID := strings.ToLower(strings.TrimSpace(req.EngineID))
+	label, _, loginCmd, ok := OfficialCLIOnboardingInfo(engID)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "仅支持官方 CLI 引擎登录引导"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	st := wp.app.GetComputeStatus(ctx, false)
+	var target *ComputeEngineInfo
+	for i := range st.Engines {
+		if strings.EqualFold(st.Engines[i].ID, engID) {
+			target = &st.Engines[i]
+			break
+		}
+	}
+	if target == nil || !target.Installed {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("%s 尚未安装，请先复制官方安装命令到 PowerShell 运行", label),
+		})
+		return
+	}
+	if err := LaunchCLILoginTerminal(*target); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("打开登录终端失败：%v", err),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"engine_id": engID,
+		"login_cmd": loginCmd,
+		"message":   fmt.Sprintf("已打开 %s 登录终端，完成登录后点击「刷新」即可就绪", label),
+	})
+}
+
+func (wp *WebPanelServer) handleComputeConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Authorized      *bool   `json:"authorized"`
+		PreferredEngine *string `json:"preferred_engine"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	st := wp.app.SetComputeConfig(ctx, req.Authorized, req.PreferredEngine)
+	gwSt := wp.app.GetComputeGatewayStatus(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "gateway_status": gwSt})
+}
+
+func (wp *WebPanelServer) handleComputeSelfTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Engine string `json:"engine"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+	res, st := wp.app.RunComputeSelfTest(ctx, req.Engine)
+	code := http.StatusOK
+	if !res.OK {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, map[string]any{
+		"ok":     res.OK,
+		"result": res,
+		"status": st,
+		"error":  res.Error,
+	})
+}
+
+func (wp *WebPanelServer) handleComputeGatewayStatus(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	writeJSON(w, http.StatusOK, wp.app.GetComputeGatewayStatus(ctx))
+}
+
+func (wp *WebPanelServer) handleComputeGatewayConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Enabled      *bool `json:"enabled"`
+		Port         *int  `json:"port"`
+		DisableTools *bool `json:"disable_tools"`
+		SessionCache *bool `json:"session_cache"`
+		KeepAwake    *bool `json:"keep_awake"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	st, err := wp.app.SetComputeGatewayConfig(ctx, req.Enabled, req.Port, req.DisableTools, req.SessionCache, req.KeepAwake)
+	bridgeSt := wp.app.GetComputeStatus(ctx, false)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": st, "bridge_status": bridgeSt})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "bridge_status": bridgeSt})
+}
+
+func (wp *WebPanelServer) handleComputeGatewayResetToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	st, err := wp.app.ResetComputeGatewayToken(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (wp *WebPanelServer) handlePreflightStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, wp.app.GetPreflightStatus())
+}
+
+func (wp *WebPanelServer) handlePreflightConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Enabled == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "enabled 参数不能为空"})
+		return
+	}
+	st := wp.app.SetPreflightGuardEnabled(*req.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (wp *WebPanelServer) handlePreflightCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		App string `json:"app"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	res, st := wp.app.RunPreflightCheckNow(ctx, req.App)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"result": res,
+		"status": st,
+	})
+}
+
+func (wp *WebPanelServer) handlePreflightDismiss(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	st := wp.app.DismissPreflightAlert()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (wp *WebPanelServer) handleWorkspacesStatus(w http.ResponseWriter, r *http.Request) {
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+	writeJSON(w, http.StatusOK, wp.app.GetWorkspaceStatus(ctx, refresh))
+}
+
+func (wp *WebPanelServer) handleWorkspacesSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req WorkspaceProfile
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	saved, st, err := wp.app.SaveWorkspace(ctx, req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "workspace": saved, "status": st})
+}
+
+func (wp *WebPanelServer) handleWorkspacesDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请指定要删除的工作舱 id"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	st, err := wp.app.DeleteWorkspace(ctx, req.ID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (wp *WebPanelServer) handleWorkspacesLaunch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请指定要启动的工作舱 id"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	item, st, err := wp.app.LaunchWorkspace(ctx, req.ID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "launched": item, "status": st})
+}
+
+func (wp *WebPanelServer) handleVisualDiagnose(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8*1024*1024)
+	var req VisualDiagnoseInput
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "解析排障请求失败：" + err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.ImageBase64) == "" &&
+		strings.TrimSpace(req.TargetURLOrDomain) == "" &&
+		strings.TrimSpace(req.ErrorHint) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请粘贴/上传一张报错截图，或输入故障网址与报错提示"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	res := wp.app.RunVisualDiagnose(ctx, req)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (wp *WebPanelServer) handleProcessesStatus(w http.ResponseWriter, r *http.Request) {
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+	writeJSON(w, http.StatusOK, wp.app.GetProcessTelemetryStatus(ctx, refresh))
+}
+
+func (wp *WebPanelServer) handleProcessesConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Enabled == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "enabled 参数不能为空"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+	st := wp.app.SetProcessTelemetryEnabled(ctx, *req.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (wp *WebPanelServer) handlePurityStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, wp.app.GetSlotPurityStatus())
+}
+
+func (wp *WebPanelServer) handlePurityConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		AutoPatrolEnabled *bool `json:"auto_patrol_enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AutoPatrolEnabled == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "auto_patrol_enabled 参数不能为空"})
+		return
+	}
+	st := wp.app.SetAutoPurityPatrolEnabled(*req.AutoPatrolEnabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (wp *WebPanelServer) handlePurityRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	st, err := wp.app.RunSlotPurityCheck(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func isAllowedLocalExtensionOrPanelOrigin(origin, reqHost string) bool {
+	if origin == "" {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(origin))
+	if strings.HasPrefix(low, "chrome-extension://") ||
+		strings.HasPrefix(low, "moz-extension://") ||
+		strings.HasPrefix(low, "safari-web-extension://") {
+		return true
+	}
+	if reqHost != "" && (low == "http://"+strings.ToLower(reqHost) || low == "https://"+strings.ToLower(reqHost)) {
+		return true
+	}
+	return false
+}
+
+func (wp *WebPanelServer) handleQuartetL7Signal(w http.ResponseWriter, r *http.Request) {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if !isAllowedLocalExtensionOrPanelOrigin(origin, r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "仅允许本机成蹊浏览器扩展或本地控制面板上报 L7 信号"})
+		return
+	}
+	if origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	}
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req QuartetL7SignalInput
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	rec, err := wp.app.SubmitQuartetL7Signal(ctx, req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"record": rec,
+		"status": wp.app.GetSlotPurityStatus(),
+	})
+}
+
+func (wp *WebPanelServer) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(panelHeadCSS + panelBodyHTML + panelScriptHTML))
+}

@@ -1,0 +1,1215 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	RemoteLanTrafficLAN  = "lan"
+	RemoteLanTrafficExit = "exit"
+
+	RemoteLanStatusConnected = "connected"
+	RemoteLanStatusIdle      = "idle"
+	RemoteLanStatusRevoked   = "revoked"
+	RemoteLanStatusDisabled  = "disabled"
+
+	DefaultRemoteLanHeartbeatInterval = 25 * time.Second
+)
+
+// RemoteLanQuickService represents a router-synced quick shortcut service.
+type RemoteLanQuickService struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Protocol string `json:"protocol"`
+	Target   string `json:"target"`
+	Builtin  bool   `json:"builtin,omitempty"`
+}
+
+// RemoteLanRouterProfile stores a paired router's Remote LAN state on disk.
+type RemoteLanRouterProfile struct {
+	RouterURL       string                  `json:"router_url"`
+	RouterID        string                  `json:"router_id"`
+	RouterName      string                  `json:"router_name"`
+	VirtualIP       string                  `json:"virtual_ip"`
+	WebUIURL        string                  `json:"webui_url"`
+	DeviceID        string                  `json:"device_id"`
+	DeviceToken     string                  `json:"device_token"`
+	AssignedIP      string                  `json:"assigned_ip,omitempty"`
+	RouterPublicKey string                  `json:"router_public_key,omitempty"`
+	Endpoints       []string                `json:"endpoints,omitempty"`
+	RelayEndpoint   string                  `json:"relay_endpoint,omitempty"`
+	AllowedLanCIDRs []string                `json:"allowed_lan_cidrs,omitempty"`
+	DNSServers      []string                `json:"dns_servers,omitempty"`
+	AllowExitNode   bool                    `json:"allow_exit_node"`
+	QuickServices   []RemoteLanQuickService `json:"quick_services,omitempty"`
+	ConfigVersion   int                     `json:"config_version"`
+	Status          string                  `json:"status"`
+	StatusMessage   string                  `json:"status_message,omitempty"`
+	LinkMode        string                  `json:"link_mode,omitempty"`
+	LatencyMs       int                     `json:"latency_ms,omitempty"`
+	PairedAt        string                  `json:"paired_at,omitempty"`
+	LastConnectedAt string                  `json:"last_connected_at,omitempty"`
+	LastSyncedAt    string                  `json:"last_synced_at,omitempty"`
+}
+
+// RemoteLanRouterView is the sanitized UI representation (never exposes DeviceToken).
+type RemoteLanRouterView struct {
+	RouterURL       string                  `json:"router_url"`
+	RouterID        string                  `json:"router_id"`
+	RouterName      string                  `json:"router_name"`
+	VirtualIP       string                  `json:"virtual_ip"`
+	WebUIURL        string                  `json:"webui_url"`
+	DeviceID        string                  `json:"device_id"`
+	AssignedIP      string                  `json:"assigned_ip,omitempty"`
+	AllowedLanCIDRs []string                `json:"allowed_lan_cidrs,omitempty"`
+	AllowExitNode   bool                    `json:"allow_exit_node"`
+	QuickServices   []RemoteLanQuickService `json:"quick_services,omitempty"`
+	ConfigVersion   int                     `json:"config_version"`
+	Status          string                  `json:"status"`
+	StatusMessage   string                  `json:"status_message,omitempty"`
+	LinkMode        string                  `json:"link_mode,omitempty"`
+	LatencyMs       int                     `json:"latency_ms,omitempty"`
+	Active          bool                    `json:"active"`
+	PairedAt        string                  `json:"paired_at,omitempty"`
+	LastConnectedAt string                  `json:"last_connected_at,omitempty"`
+	LastSyncedAt    string                  `json:"last_synced_at,omitempty"`
+}
+
+// RemoteLanStateFile is persisted to %LOCALAPPDATA%\Cairn\remote_lan_state.json.
+type RemoteLanStateFile struct {
+	PrivateKey      string                   `json:"private_key"`
+	PublicKey       string                   `json:"public_key"`
+	Routers         []RemoteLanRouterProfile `json:"routers"`
+	ActiveRouterID  string                   `json:"active_router_id,omitempty"`
+	LastRouterID    string                   `json:"last_router_id,omitempty"`
+	TrafficMode     string                   `json:"traffic_mode"`
+	AutoConnectLast bool                     `json:"auto_connect_last"`
+	UpdatedAt       string                   `json:"updated_at,omitempty"`
+}
+
+// RemoteLanStatusSnapshot is returned to the local WebPanel UI.
+type RemoteLanStatusSnapshot struct {
+	OK              bool                    `json:"ok"`
+	PublicKey       string                  `json:"public_key"`
+	Routers         []RemoteLanRouterView   `json:"routers"`
+	ActiveRouterID  string                  `json:"active_router_id,omitempty"`
+	ActiveRouter    *RemoteLanRouterView    `json:"active_router,omitempty"`
+	LastRouterID    string                  `json:"last_router_id,omitempty"`
+	TrafficMode     string                  `json:"traffic_mode"`
+	AutoConnectLast bool                    `json:"auto_connect_last"`
+	QuickServices   []RemoteLanQuickService `json:"quick_services"`
+	Notice          string                  `json:"notice,omitempty"`
+	NoticeLevel     string                  `json:"notice_level,omitempty"`
+	UpdatedAt       string                  `json:"updated_at,omitempty"`
+}
+
+// RemoteLanAPIError represents a structured router error response.
+type RemoteLanAPIError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *RemoteLanAPIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if strings.TrimSpace(e.Message) != "" {
+		return e.Message
+	}
+	if strings.TrimSpace(e.Code) != "" {
+		return e.Code
+	}
+	return fmt.Sprintf("HTTP %d", e.StatusCode)
+}
+
+type remoteLanRouterInfoDTO struct {
+	RouterID   string `json:"router_id"`
+	RouterName string `json:"router_name"`
+	VirtualIP  string `json:"virtual_ip"`
+	WebUIURL   string `json:"webui_url"`
+}
+
+type remoteLanPairRespDTO struct {
+	OK          *bool                  `json:"ok,omitempty"`
+	DeviceID    string                 `json:"device_id"`
+	DeviceToken string                 `json:"device_token"`
+	Router      remoteLanRouterInfoDTO `json:"router"`
+	Code        string                 `json:"code,omitempty"`
+	Error       string                 `json:"error,omitempty"`
+}
+
+type remoteLanBootstrapRespDTO struct {
+	OK     *bool                  `json:"ok,omitempty"`
+	Router remoteLanRouterInfoDTO `json:"router"`
+	Tunnel struct {
+		AssignedIP      string   `json:"assigned_ip"`
+		RouterPublicKey string   `json:"router_public_key"`
+		Endpoints       []string `json:"endpoints"`
+		RelayEndpoint   string   `json:"relay_endpoint"`
+		AllowedLanCIDRs []string `json:"allowed_lan_cidrs"`
+		AllowExitNode   bool     `json:"allow_exit_node"`
+		DNSServers      []string `json:"dns_servers"`
+	} `json:"tunnel"`
+	QuickServices []RemoteLanQuickService `json:"quick_services"`
+	ConfigVersion int                     `json:"config_version"`
+	Code          string                  `json:"code,omitempty"`
+	Error         string                  `json:"error,omitempty"`
+}
+
+type remoteLanHeartbeatRespDTO struct {
+	OK            *bool  `json:"ok,omitempty"`
+	ConfigVersion *int   `json:"config_version,omitempty"`
+	AllowExitNode *bool  `json:"allow_exit_node,omitempty"`
+	Code          string `json:"code,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
+// RemoteLanManager manages multi-router Remote LAN pairing, bootstrap, heartbeat, and quick service launch.
+type RemoteLanManager struct {
+	mu                sync.RWMutex
+	statePath         string
+	deviceName        string
+	httpClient        *http.Client
+	heartbeatInterval time.Duration
+	onNotify          func(title, body string)
+	launchCmdFn       func(name string, args ...string) error
+
+	state       RemoteLanStateFile
+	notice      string
+	noticeLevel string
+
+	hbMu     sync.Mutex
+	hbCancel context.CancelFunc
+	hbDone   chan struct{}
+}
+
+func GetRemoteLanStatePath() string {
+	base := os.Getenv("LOCALAPPDATA")
+	if strings.TrimSpace(base) == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			base = filepath.Join(home, "AppData", "Local")
+		}
+	}
+	return filepath.Join(base, "Cairn", "remote_lan_state.json")
+}
+
+func GenerateCurve25519KeyPairBase64() (privB64, pubB64 string, err error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", fmt.Errorf("生成 Curve25519 密钥失败: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(priv.Bytes()),
+		base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
+		nil
+}
+
+func NewRemoteLanManager(statePath string, deviceName string, onNotify func(title, body string)) *RemoteLanManager {
+	if strings.TrimSpace(statePath) == "" {
+		statePath = GetRemoteLanStatePath()
+	}
+	if strings.TrimSpace(deviceName) == "" {
+		deviceName = HostDisplayName()
+	}
+	m := &RemoteLanManager{
+		statePath:         statePath,
+		deviceName:        deviceName,
+		httpClient:        &http.Client{Timeout: 8 * time.Second},
+		heartbeatInterval: DefaultRemoteLanHeartbeatInterval,
+		onNotify:          onNotify,
+	}
+	m.loadOrInitState()
+	return m
+}
+
+func (m *RemoteLanManager) loadOrInitState() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	st := RemoteLanStateFile{
+		TrafficMode: RemoteLanTrafficLAN,
+		Routers:     []RemoteLanRouterProfile{},
+	}
+	dirty := false
+
+	if data, err := os.ReadFile(m.statePath); err == nil {
+		data = stripUTF8BOM(data)
+		var parsed RemoteLanStateFile
+		if uErr := json.Unmarshal(data, &parsed); uErr == nil {
+			st = parsed
+		}
+	}
+	if st.TrafficMode != RemoteLanTrafficLAN && st.TrafficMode != RemoteLanTrafficExit {
+		st.TrafficMode = RemoteLanTrafficLAN
+		dirty = true
+	}
+	if st.Routers == nil {
+		st.Routers = []RemoteLanRouterProfile{}
+	}
+	// On cold startup, no live tunnel/heartbeat is active yet; mark previously connected routers as idle.
+	for i := range st.Routers {
+		if st.Routers[i].Status == RemoteLanStatusConnected || strings.TrimSpace(st.Routers[i].Status) == "" {
+			st.Routers[i].Status = RemoteLanStatusIdle
+		}
+		if strings.TrimSpace(st.Routers[i].LinkMode) == "" {
+			st.Routers[i].LinkMode = "p2p"
+		}
+	}
+	st.ActiveRouterID = ""
+
+	if !isValidCurve25519KeyPair(st.PrivateKey, st.PublicKey) {
+		if priv, pub, err := GenerateCurve25519KeyPairBase64(); err == nil {
+			st.PrivateKey = priv
+			st.PublicKey = pub
+			dirty = true
+		}
+	}
+
+	m.state = st
+	if dirty {
+		_ = m.persistLocked()
+	}
+}
+
+func isValidCurve25519KeyPair(privB64, pubB64 string) bool {
+	privRaw, err1 := base64.StdEncoding.DecodeString(strings.TrimSpace(privB64))
+	pubRaw, err2 := base64.StdEncoding.DecodeString(strings.TrimSpace(pubB64))
+	if err1 != nil || err2 != nil || len(privRaw) != 32 || len(pubRaw) != 32 {
+		return false
+	}
+	priv, err := ecdh.X25519().NewPrivateKey(privRaw)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(priv.PublicKey().Bytes(), pubRaw)
+}
+
+func (m *RemoteLanManager) persistLocked() error {
+	if strings.TrimSpace(m.statePath) == "" {
+		return nil
+	}
+	m.state.UpdatedAt = time.Now().Format(time.RFC3339)
+	if err := os.MkdirAll(filepath.Dir(m.statePath), 0755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(m.state, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return os.WriteFile(m.statePath, b, 0600)
+}
+
+func NormalizeRemoteLanRouterURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "http://" + DefaultRouterIP, nil
+	}
+	if !strings.Contains(s, "://") {
+		s = "http://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return "", fmt.Errorf("路由器地址格式无效，请输入如 http://192.168.101.1")
+	}
+	return strings.TrimRight(u.Scheme+"://"+u.Host, "/"), nil
+}
+
+// Start optionally auto-connects the last used router if AutoConnectLast is enabled.
+func (m *RemoteLanManager) Start() {
+	m.mu.RLock()
+	autoConn := m.state.AutoConnectLast
+	lastID := m.state.LastRouterID
+	m.mu.RUnlock()
+	if autoConn && strings.TrimSpace(lastID) != "" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = m.Connect(ctx, lastID)
+		}()
+	}
+}
+
+// Stop terminates any running heartbeat goroutine cleanly.
+func (m *RemoteLanManager) Stop() {
+	m.stopHeartbeatLoop()
+}
+
+func (m *RemoteLanManager) stopHeartbeatLoop() {
+	m.hbMu.Lock()
+	cancel := m.hbCancel
+	done := m.hbDone
+	m.hbCancel = nil
+	m.hbDone = nil
+	m.hbMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (m *RemoteLanManager) startHeartbeatLoop(routerID string) {
+	m.stopHeartbeatLoop()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	m.hbMu.Lock()
+	m.hbCancel = cancel
+	m.hbDone = done
+	interval := m.heartbeatInterval
+	if interval <= 0 {
+		interval = DefaultRemoteLanHeartbeatInterval
+	}
+	m.hbMu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				hbCtx, hbCancel := context.WithTimeout(ctx, 8*time.Second)
+				err := m.SendHeartbeat(hbCtx, routerID)
+				hbCancel()
+				if err != nil {
+					var apiErr *RemoteLanAPIError
+					if errors.As(err, &apiErr) && (apiErr.Code == "DEVICE_REVOKED" || apiErr.Code == "DEVICE_DISABLED") {
+						return
+					}
+				}
+			}
+		}
+	}()
+}
+
+// StatusSnapshot returns a UI-safe snapshot of all paired routers and active state.
+func (m *RemoteLanManager) StatusSnapshot() RemoteLanStatusSnapshot {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	views := make([]RemoteLanRouterView, 0, len(m.state.Routers))
+	var activeView *RemoteLanRouterView
+	var quickSvcs []RemoteLanQuickService
+
+	for _, r := range m.state.Routers {
+		isActive := m.state.ActiveRouterID != "" && r.RouterID == m.state.ActiveRouterID && r.Status == RemoteLanStatusConnected
+		v := toRemoteLanRouterView(r, isActive)
+		views = append(views, v)
+		if isActive {
+			cp := v
+			activeView = &cp
+			quickSvcs = append([]RemoteLanQuickService(nil), r.QuickServices...)
+		}
+	}
+	if quickSvcs == nil {
+		quickSvcs = []RemoteLanQuickService{}
+	}
+
+	return RemoteLanStatusSnapshot{
+		OK:              true,
+		PublicKey:       m.state.PublicKey,
+		Routers:         views,
+		ActiveRouterID:  m.state.ActiveRouterID,
+		ActiveRouter:    activeView,
+		LastRouterID:    m.state.LastRouterID,
+		TrafficMode:     m.state.TrafficMode,
+		AutoConnectLast: m.state.AutoConnectLast,
+		QuickServices:   quickSvcs,
+		Notice:          m.notice,
+		NoticeLevel:     m.noticeLevel,
+		UpdatedAt:       m.state.UpdatedAt,
+	}
+}
+
+func toRemoteLanRouterView(r RemoteLanRouterProfile, active bool) RemoteLanRouterView {
+	svcs := make([]RemoteLanQuickService, len(r.QuickServices))
+	copy(svcs, r.QuickServices)
+	cidrs := make([]string, len(r.AllowedLanCIDRs))
+	copy(cidrs, r.AllowedLanCIDRs)
+	return RemoteLanRouterView{
+		RouterURL:       r.RouterURL,
+		RouterID:        r.RouterID,
+		RouterName:      r.RouterName,
+		VirtualIP:       r.VirtualIP,
+		WebUIURL:        r.WebUIURL,
+		DeviceID:        r.DeviceID,
+		AssignedIP:      r.AssignedIP,
+		AllowedLanCIDRs: cidrs,
+		AllowExitNode:   r.AllowExitNode,
+		QuickServices:   svcs,
+		ConfigVersion:   r.ConfigVersion,
+		Status:          r.Status,
+		StatusMessage:   r.StatusMessage,
+		LinkMode:        r.LinkMode,
+		LatencyMs:       r.LatencyMs,
+		Active:          active,
+		PairedAt:        r.PairedAt,
+		LastConnectedAt: r.LastConnectedAt,
+		LastSyncedAt:    r.LastSyncedAt,
+	}
+}
+
+func (m *RemoteLanManager) findRouterIndexLocked(routerID string) int {
+	for i, r := range m.state.Routers {
+		if r.RouterID == routerID {
+			return i
+		}
+	}
+	return -1
+}
+
+// Pair exchanges a 6-digit pair_code with the router, persists credentials, bootstraps, and connects.
+func (m *RemoteLanManager) Pair(ctx context.Context, rawRouterURL, rawPairCode string) (RemoteLanStatusSnapshot, error) {
+	routerURL, err := NormalizeRemoteLanRouterURL(rawRouterURL)
+	if err != nil {
+		return m.StatusSnapshot(), err
+	}
+	pairCode := strings.TrimSpace(rawPairCode)
+	if pairCode == "" {
+		return m.StatusSnapshot(), fmt.Errorf("请输入路由器生成的 6 位配对码")
+	}
+
+	m.mu.RLock()
+	pubKey := m.state.PublicKey
+	devName := m.deviceName
+	m.mu.RUnlock()
+
+	payload := map[string]any{
+		"pair_code":      pairCode,
+		"device_name":    devName,
+		"os":             runtime.GOOS,
+		"client_version": AppVersion,
+		"public_key":     pubKey,
+	}
+	bodyBytes, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, routerURL+"/api/remote-lan/client/pair", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return m.StatusSnapshot(), err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	start := time.Now()
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return m.StatusSnapshot(), fmt.Errorf("无法连接路由器 %s：%w", routerURL, err)
+	}
+	defer resp.Body.Close()
+	rttMs := int(time.Since(start).Milliseconds())
+	if rttMs <= 0 {
+		rttMs = 1
+	}
+
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var parsed remoteLanPairRespDTO
+	_ = json.Unmarshal(rawBody, &parsed)
+
+	if resp.StatusCode != http.StatusOK || (parsed.OK != nil && !*parsed.OK) {
+		apiErr := classifyRemoteLanError(resp.StatusCode, parsed.Code, parsed.Error)
+		return m.StatusSnapshot(), apiErr
+	}
+	if strings.TrimSpace(parsed.DeviceID) == "" || strings.TrimSpace(parsed.DeviceToken) == "" {
+		return m.StatusSnapshot(), fmt.Errorf("路由器返回凭证不完整")
+	}
+	routerID := strings.TrimSpace(parsed.Router.RouterID)
+	if routerID == "" {
+		routerID = "rt_" + strings.ReplaceAll(strings.TrimPrefix(strings.TrimPrefix(routerURL, "http://"), "https://"), ":", "_")
+	}
+	routerName := strings.TrimSpace(parsed.Router.RouterName)
+	if routerName == "" {
+		routerName = "成蹊路由器"
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	prof := RemoteLanRouterProfile{
+		RouterURL:   routerURL,
+		RouterID:    routerID,
+		RouterName:  routerName,
+		VirtualIP:   strings.TrimSpace(parsed.Router.VirtualIP),
+		WebUIURL:    strings.TrimSpace(parsed.Router.WebUIURL),
+		DeviceID:    strings.TrimSpace(parsed.DeviceID),
+		DeviceToken: strings.TrimSpace(parsed.DeviceToken),
+		Status:      RemoteLanStatusIdle,
+		LinkMode:    "p2p",
+		LatencyMs:   rttMs,
+		PairedAt:    now,
+	}
+
+	m.mu.Lock()
+	idx := m.findRouterIndexLocked(routerID)
+	if idx >= 0 {
+		m.state.Routers[idx] = prof
+	} else {
+		m.state.Routers = append(m.state.Routers, prof)
+	}
+	m.notice = fmt.Sprintf("已绑定 %s，正在同步组网配置...", routerName)
+	m.noticeLevel = "ok"
+	_ = m.persistLocked()
+	m.mu.Unlock()
+
+	// Automatically connect & bootstrap the newly paired router.
+	return m.Connect(ctx, routerID)
+}
+
+// Connect switches active single-connection focus to routerID, pulls bootstrap, sends initial heartbeat, and starts 25s heartbeat loop.
+func (m *RemoteLanManager) Connect(ctx context.Context, routerID string) (RemoteLanStatusSnapshot, error) {
+	routerID = strings.TrimSpace(routerID)
+	if routerID == "" {
+		return m.StatusSnapshot(), fmt.Errorf("请指定要连接的路由器")
+	}
+
+	m.mu.Lock()
+	idx := m.findRouterIndexLocked(routerID)
+	if idx < 0 {
+		m.mu.Unlock()
+		return m.StatusSnapshot(), fmt.Errorf("未找到已绑定的路由器 %s", routerID)
+	}
+	// Single active connection: mark any previous connected router as idle before switching.
+	prevActive := m.state.ActiveRouterID
+	if prevActive != "" && prevActive != routerID {
+		if prevIdx := m.findRouterIndexLocked(prevActive); prevIdx >= 0 && m.state.Routers[prevIdx].Status == RemoteLanStatusConnected {
+			m.state.Routers[prevIdx].Status = RemoteLanStatusIdle
+		}
+		m.state.ActiveRouterID = ""
+	}
+	m.mu.Unlock()
+
+	if prevActive != "" && prevActive != routerID {
+		m.stopHeartbeatLoop()
+	}
+
+	if err := m.Bootstrap(ctx, routerID); err != nil {
+		return m.StatusSnapshot(), err
+	}
+
+	m.mu.Lock()
+	idx = m.findRouterIndexLocked(routerID)
+	if idx < 0 {
+		m.mu.Unlock()
+		return m.StatusSnapshot(), fmt.Errorf("路由器记录已不存在")
+	}
+	m.state.Routers[idx].Status = RemoteLanStatusConnected
+	m.state.Routers[idx].StatusMessage = ""
+	m.state.Routers[idx].LastConnectedAt = time.Now().Format(time.RFC3339)
+	m.state.ActiveRouterID = routerID
+	m.state.LastRouterID = routerID
+	if !m.state.Routers[idx].AllowExitNode && m.state.TrafficMode == RemoteLanTrafficExit {
+		m.state.TrafficMode = RemoteLanTrafficLAN
+		m.notice = "该路由器未开启出口权限，已自动回退至「仅连内网」"
+		m.noticeLevel = "warn"
+	} else {
+		m.notice = fmt.Sprintf("已连接 %s", m.state.Routers[idx].RouterName)
+		m.noticeLevel = "ok"
+	}
+	_ = m.persistLocked()
+	m.mu.Unlock()
+
+	// Send immediate heartbeat so router peer table reflects online status right away.
+	if err := m.SendHeartbeat(ctx, routerID); err != nil {
+		var apiErr *RemoteLanAPIError
+		if errors.As(err, &apiErr) && (apiErr.Code == "DEVICE_REVOKED" || apiErr.Code == "DEVICE_DISABLED") {
+			return m.StatusSnapshot(), err
+		}
+	}
+
+	m.startHeartbeatLoop(routerID)
+	return m.StatusSnapshot(), nil
+}
+
+// Disconnect cleanly disconnects the active router and stops heartbeat.
+func (m *RemoteLanManager) Disconnect() RemoteLanStatusSnapshot {
+	m.stopHeartbeatLoop()
+
+	m.mu.Lock()
+	if m.state.ActiveRouterID != "" {
+		if idx := m.findRouterIndexLocked(m.state.ActiveRouterID); idx >= 0 {
+			if m.state.Routers[idx].Status == RemoteLanStatusConnected {
+				m.state.Routers[idx].Status = RemoteLanStatusIdle
+			}
+		}
+		m.state.ActiveRouterID = ""
+	}
+	m.notice = "已断开异地组网连接"
+	m.noticeLevel = ""
+	_ = m.persistLocked()
+	m.mu.Unlock()
+
+	return m.StatusSnapshot()
+}
+
+// Unbind removes a paired router from local storage.
+func (m *RemoteLanManager) Unbind(routerID string) (RemoteLanStatusSnapshot, error) {
+	routerID = strings.TrimSpace(routerID)
+	if routerID == "" {
+		return m.StatusSnapshot(), fmt.Errorf("请指定要解绑的路由器")
+	}
+
+	m.mu.RLock()
+	wasActive := m.state.ActiveRouterID == routerID
+	m.mu.RUnlock()
+	if wasActive {
+		m.stopHeartbeatLoop()
+	}
+
+	m.mu.Lock()
+	idx := m.findRouterIndexLocked(routerID)
+	if idx < 0 {
+		m.mu.Unlock()
+		return m.StatusSnapshot(), fmt.Errorf("未找到路由器 %s", routerID)
+	}
+	removedName := m.state.Routers[idx].RouterName
+	m.state.Routers = append(m.state.Routers[:idx], m.state.Routers[idx+1:]...)
+	if m.state.ActiveRouterID == routerID {
+		m.state.ActiveRouterID = ""
+	}
+	if m.state.LastRouterID == routerID {
+		m.state.LastRouterID = ""
+		if len(m.state.Routers) > 0 {
+			m.state.LastRouterID = m.state.Routers[0].RouterID
+		}
+	}
+	m.notice = fmt.Sprintf("已解绑 %s", removedName)
+	m.noticeLevel = ""
+	_ = m.persistLocked()
+	m.mu.Unlock()
+
+	return m.StatusSnapshot(), nil
+}
+
+// Bootstrap fetches latest tunnel config and quick_services from router.
+func (m *RemoteLanManager) Bootstrap(ctx context.Context, routerID string) error {
+	m.mu.RLock()
+	idx := m.findRouterIndexLocked(routerID)
+	if idx < 0 {
+		m.mu.RUnlock()
+		return fmt.Errorf("未找到路由器 %s", routerID)
+	}
+	routerURL := m.state.Routers[idx].RouterURL
+	token := m.state.Routers[idx].DeviceToken
+	m.mu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, routerURL+"/api/remote-lan/client/bootstrap", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	start := time.Now()
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("拉取组网配置失败：%w", err)
+	}
+	defer resp.Body.Close()
+	rttMs := int(time.Since(start).Milliseconds())
+	if rttMs <= 0 {
+		rttMs = 1
+	}
+
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var parsed remoteLanBootstrapRespDTO
+	_ = json.Unmarshal(rawBody, &parsed)
+
+	if resp.StatusCode != http.StatusOK || (parsed.OK != nil && !*parsed.OK) {
+		apiErr := classifyRemoteLanError(resp.StatusCode, parsed.Code, parsed.Error)
+		m.handleControlPlaneError(routerID, apiErr)
+		return apiErr
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	idx = m.findRouterIndexLocked(routerID)
+	if idx < 0 {
+		return nil
+	}
+	r := &m.state.Routers[idx]
+	if strings.TrimSpace(parsed.Router.RouterName) != "" {
+		r.RouterName = strings.TrimSpace(parsed.Router.RouterName)
+	}
+	if strings.TrimSpace(parsed.Router.VirtualIP) != "" {
+		r.VirtualIP = strings.TrimSpace(parsed.Router.VirtualIP)
+	}
+	if strings.TrimSpace(parsed.Router.WebUIURL) != "" {
+		r.WebUIURL = strings.TrimSpace(parsed.Router.WebUIURL)
+	}
+	r.AssignedIP = strings.TrimSpace(parsed.Tunnel.AssignedIP)
+	r.RouterPublicKey = strings.TrimSpace(parsed.Tunnel.RouterPublicKey)
+	r.Endpoints = append([]string(nil), parsed.Tunnel.Endpoints...)
+	r.RelayEndpoint = strings.TrimSpace(parsed.Tunnel.RelayEndpoint)
+	r.AllowedLanCIDRs = append([]string(nil), parsed.Tunnel.AllowedLanCIDRs...)
+	r.DNSServers = append([]string(nil), parsed.Tunnel.DNSServers...)
+	r.AllowExitNode = parsed.Tunnel.AllowExitNode
+	r.QuickServices = append([]RemoteLanQuickService(nil), parsed.QuickServices...)
+	r.ConfigVersion = parsed.ConfigVersion
+	r.LatencyMs = rttMs
+	if len(r.Endpoints) > 0 || r.RelayEndpoint == "" {
+		r.LinkMode = "p2p"
+	} else {
+		r.LinkMode = "relay"
+	}
+	r.LastSyncedAt = time.Now().Format(time.RFC3339)
+
+	if m.state.ActiveRouterID == routerID && !r.AllowExitNode && m.state.TrafficMode == RemoteLanTrafficExit {
+		m.state.TrafficMode = RemoteLanTrafficLAN
+		m.notice = "路由器未开启出口权限，已自动回退至「仅连内网」"
+		m.noticeLevel = "warn"
+	}
+	_ = m.persistLocked()
+	return nil
+}
+
+// SendHeartbeat posts client heartbeat and reacts to config_version / allow_exit_node changes or revocations.
+func (m *RemoteLanManager) SendHeartbeat(ctx context.Context, routerID string) error {
+	m.mu.RLock()
+	idx := m.findRouterIndexLocked(routerID)
+	if idx < 0 {
+		m.mu.RUnlock()
+		return fmt.Errorf("未找到路由器 %s", routerID)
+	}
+	r := m.state.Routers[idx]
+	trafficMode := m.state.TrafficMode
+	m.mu.RUnlock()
+
+	linkMode := strings.TrimSpace(r.LinkMode)
+	if linkMode != "p2p" && linkMode != "relay" {
+		linkMode = "p2p"
+	}
+	latency := r.LatencyMs
+	if latency <= 0 {
+		latency = 1
+	}
+
+	payload := map[string]any{
+		"client_version": AppVersion,
+		"link_mode":      linkMode,
+		"latency_ms":     latency,
+		"traffic_mode":   trafficMode,
+	}
+	bodyBytes, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.RouterURL+"/api/remote-lan/client/heartbeat", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+r.DeviceToken)
+
+	start := time.Now()
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	rttMs := int(time.Since(start).Milliseconds())
+	if rttMs <= 0 {
+		rttMs = 1
+	}
+
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var parsed remoteLanHeartbeatRespDTO
+	_ = json.Unmarshal(rawBody, &parsed)
+
+	if resp.StatusCode != http.StatusOK || (parsed.OK != nil && !*parsed.OK) {
+		apiErr := classifyRemoteLanError(resp.StatusCode, parsed.Code, parsed.Error)
+		m.handleControlPlaneError(routerID, apiErr)
+		return apiErr
+	}
+
+	needBootstrap := false
+	m.mu.Lock()
+	if idx = m.findRouterIndexLocked(routerID); idx >= 0 {
+		cur := &m.state.Routers[idx]
+		cur.LatencyMs = rttMs
+		cur.LastSyncedAt = time.Now().Format(time.RFC3339)
+		if parsed.ConfigVersion != nil && *parsed.ConfigVersion != cur.ConfigVersion {
+			needBootstrap = true
+		}
+		if parsed.AllowExitNode != nil && *parsed.AllowExitNode != cur.AllowExitNode {
+			cur.AllowExitNode = *parsed.AllowExitNode
+			needBootstrap = true
+			if !cur.AllowExitNode && m.state.ActiveRouterID == routerID && m.state.TrafficMode == RemoteLanTrafficExit {
+				m.state.TrafficMode = RemoteLanTrafficLAN
+				m.notice = "路由器已关闭出口权限，已自动回退至「仅连内网」"
+				m.noticeLevel = "warn"
+			}
+		}
+		_ = m.persistLocked()
+	}
+	m.mu.Unlock()
+
+	if needBootstrap {
+		_ = m.Bootstrap(ctx, routerID)
+	}
+	return nil
+}
+
+// SetTrafficMode switches between "lan" (default) and "exit", enforcing router AllowExitNode and EXIT_NODE_DENIED fallback.
+func (m *RemoteLanManager) SetTrafficMode(ctx context.Context, mode string) (RemoteLanStatusSnapshot, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != RemoteLanTrafficLAN && mode != RemoteLanTrafficExit {
+		return m.StatusSnapshot(), fmt.Errorf("无效的流量模式：%s", mode)
+	}
+
+	m.mu.Lock()
+	activeID := m.state.ActiveRouterID
+	if mode == RemoteLanTrafficExit && activeID != "" {
+		if idx := m.findRouterIndexLocked(activeID); idx >= 0 && !m.state.Routers[idx].AllowExitNode {
+			m.state.TrafficMode = RemoteLanTrafficLAN
+			m.notice = "路由器未开启出口权限，仅支持「仅连内网」模式"
+			m.noticeLevel = "warn"
+			_ = m.persistLocked()
+			m.mu.Unlock()
+			return m.StatusSnapshot(), &RemoteLanAPIError{
+				StatusCode: http.StatusForbidden,
+				Code:       "EXIT_NODE_DENIED",
+				Message:    "路由器未开启出口权限",
+			}
+		}
+	}
+	m.state.TrafficMode = mode
+	if mode == RemoteLanTrafficLAN {
+		m.notice = "已切换为「仅连内网」模式"
+		m.noticeLevel = "ok"
+	} else {
+		m.notice = "已切换为「走该路由出口」模式"
+		m.noticeLevel = "ok"
+	}
+	_ = m.persistLocked()
+	m.mu.Unlock()
+
+	// If currently connected, immediately report heartbeat so router enforces EXIT_NODE_DENIED in real time.
+	if activeID != "" {
+		if err := m.SendHeartbeat(ctx, activeID); err != nil {
+			var apiErr *RemoteLanAPIError
+			if errors.As(err, &apiErr) && (apiErr.Code == "EXIT_NODE_DENIED" || apiErr.Code == "DEVICE_REVOKED" || apiErr.Code == "DEVICE_DISABLED") {
+				return m.StatusSnapshot(), err
+			}
+		}
+	}
+	return m.StatusSnapshot(), nil
+}
+
+// SetAutoConnectLast persists whether to auto-connect the last used router on startup.
+func (m *RemoteLanManager) SetAutoConnectLast(enabled bool) RemoteLanStatusSnapshot {
+	m.mu.Lock()
+	m.state.AutoConnectLast = enabled
+	_ = m.persistLocked()
+	m.mu.Unlock()
+	return m.StatusSnapshot()
+}
+
+func (m *RemoteLanManager) handleControlPlaneError(routerID string, apiErr *RemoteLanAPIError) {
+	if apiErr == nil {
+		return
+	}
+	switch apiErr.Code {
+	case "DEVICE_REVOKED":
+		m.mu.Lock()
+		routerName := "路由器"
+		if idx := m.findRouterIndexLocked(routerID); idx >= 0 {
+			m.state.Routers[idx].Status = RemoteLanStatusRevoked
+			m.state.Routers[idx].StatusMessage = "已被路由器移除"
+			routerName = m.state.Routers[idx].RouterName
+		}
+		if m.state.ActiveRouterID == routerID {
+			m.state.ActiveRouterID = ""
+		}
+		m.notice = fmt.Sprintf("「%s」已移除本机，已自动断开连接", routerName)
+		m.noticeLevel = "err"
+		_ = m.persistLocked()
+		m.mu.Unlock()
+		go m.stopHeartbeatLoop()
+		if m.onNotify != nil {
+			m.onNotify(AppNameCN+" · 异地组网已断开", fmt.Sprintf("设备已被「%s」移除，请重新配对。", routerName))
+		}
+	case "DEVICE_DISABLED":
+		m.mu.Lock()
+		routerName := "路由器"
+		if idx := m.findRouterIndexLocked(routerID); idx >= 0 {
+			m.state.Routers[idx].Status = RemoteLanStatusDisabled
+			m.state.Routers[idx].StatusMessage = "已被路由器暂停接入"
+			routerName = m.state.Routers[idx].RouterName
+		}
+		if m.state.ActiveRouterID == routerID {
+			m.state.ActiveRouterID = ""
+		}
+		m.notice = fmt.Sprintf("「%s」已暂停本机接入，已自动断开连接", routerName)
+		m.noticeLevel = "warn"
+		_ = m.persistLocked()
+		m.mu.Unlock()
+		go m.stopHeartbeatLoop()
+		if m.onNotify != nil {
+			m.onNotify(AppNameCN+" · 接入已暂停", fmt.Sprintf("「%s」管理员已暂停本机接入。", routerName))
+		}
+	case "EXIT_NODE_DENIED":
+		m.mu.Lock()
+		if idx := m.findRouterIndexLocked(routerID); idx >= 0 {
+			m.state.Routers[idx].AllowExitNode = false
+		}
+		m.state.TrafficMode = RemoteLanTrafficLAN
+		m.notice = "路由器未开启出口权限，已自动回退至「仅连内网」"
+		m.noticeLevel = "warn"
+		_ = m.persistLocked()
+		m.mu.Unlock()
+	}
+}
+
+func classifyRemoteLanError(statusCode int, code, msg string) *RemoteLanAPIError {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	msg = strings.TrimSpace(msg)
+	if code == "" {
+		switch statusCode {
+		case http.StatusUnauthorized:
+			code = "DEVICE_REVOKED"
+		case http.StatusGone:
+			code = "PAIR_CODE_EXPIRED"
+		}
+	}
+	switch code {
+	case "PAIR_CODE_INVALID":
+		if msg == "" {
+			msg = "配对码格式错误或不存在，请核对后重试"
+		}
+	case "PAIR_CODE_EXPIRED":
+		if msg == "" {
+			msg = "配对码已过期或已被使用，请在路由器重新生成"
+		}
+	case "DEVICE_REVOKED":
+		if msg == "" {
+			msg = "设备已被路由器移除，请重新配对"
+		}
+	case "DEVICE_DISABLED":
+		if msg == "" {
+			msg = "设备已被路由器暂停接入"
+		}
+	case "EXIT_NODE_DENIED":
+		if msg == "" {
+			msg = "路由器未开启该设备的出口权限"
+		}
+	default:
+		if msg == "" {
+			msg = fmt.Sprintf("路由器返回错误 (HTTP %d)", statusCode)
+		}
+	}
+	return &RemoteLanAPIError{
+		StatusCode: statusCode,
+		Code:       code,
+		Message:    msg,
+	}
+}
+
+// LaunchQuickService dispatches a quick service shortcut natively by protocol (http/https/rdp/ssh/smb).
+func (m *RemoteLanManager) LaunchQuickService(serviceID, protocol, target string) (string, error) {
+	serviceID = strings.TrimSpace(serviceID)
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	target = strings.TrimSpace(target)
+
+	var svcName string
+	if serviceID != "" {
+		m.mu.RLock()
+		if m.state.ActiveRouterID != "" {
+			if idx := m.findRouterIndexLocked(m.state.ActiveRouterID); idx >= 0 {
+				for _, s := range m.state.Routers[idx].QuickServices {
+					if s.ID == serviceID {
+						protocol = strings.ToLower(strings.TrimSpace(s.Protocol))
+						target = strings.TrimSpace(s.Target)
+						svcName = s.Name
+						break
+					}
+				}
+			}
+		}
+		m.mu.RUnlock()
+	}
+
+	if protocol == "" || target == "" {
+		return "", fmt.Errorf("未找到对应的快捷直达服务")
+	}
+	if strings.ContainsAny(target, "\r\n\t\"'`;&|<>") {
+		return "", fmt.Errorf("服务地址包含非法字符，已拦截")
+	}
+
+	cmdName, cmdArgs, displayDesc, err := buildQuickServiceCommand(protocol, target)
+	if err != nil {
+		return "", err
+	}
+
+	runner := m.launchCmdFn
+	if runner == nil {
+		runner = defaultStartDetachedCommand
+	}
+	if err := runner(cmdName, cmdArgs...); err != nil {
+		return "", fmt.Errorf("唤起快捷服务失败：%w", err)
+	}
+	if svcName != "" {
+		return fmt.Sprintf("已打开「%s」（%s）", svcName, displayDesc), nil
+	}
+	return fmt.Sprintf("已打开 %s", displayDesc), nil
+}
+
+func buildQuickServiceCommand(protocol, target string) (cmdName string, args []string, desc string, err error) {
+	switch protocol {
+	case "http", "https":
+		rawURL := target
+		if !strings.HasPrefix(strings.ToLower(rawURL), "http://") && !strings.HasPrefix(strings.ToLower(rawURL), "https://") {
+			rawURL = protocol + "://" + rawURL
+		}
+		u, parseErr := url.Parse(rawURL)
+		if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+			return "", nil, "", fmt.Errorf("无效的网页地址：%s", target)
+		}
+		return "rundll32.exe", []string{"url.dll,FileProtocolHandler", u.String()}, u.String(), nil
+
+	case "rdp":
+		addr := strings.TrimPrefix(strings.TrimPrefix(target, "rdp://"), "RDP://")
+		addr = strings.TrimRight(addr, "/")
+		if !isSafeHostPort(addr) {
+			return "", nil, "", fmt.Errorf("无效的 RDP 地址：%s", target)
+		}
+		return "mstsc.exe", []string{"/v:" + addr}, "RDP " + addr, nil
+
+	case "ssh":
+		dest := strings.TrimPrefix(strings.TrimPrefix(target, "ssh://"), "SSH://")
+		dest = strings.TrimRight(dest, "/")
+		sshArgs, parseErr := parseSSHTargetArgs(dest)
+		if parseErr != nil {
+			return "", nil, "", parseErr
+		}
+		if wtPath, lookErr := exec.LookPath("wt.exe"); lookErr == nil && wtPath != "" {
+			wtArgs := append([]string{"ssh"}, sshArgs...)
+			return "wt.exe", wtArgs, "SSH " + dest, nil
+		}
+		cmdArgs := append([]string{"/c", "start", "", "ssh"}, sshArgs...)
+		return "cmd.exe", cmdArgs, "SSH " + dest, nil
+
+	case "smb":
+		unc, parseErr := normalizeSMBUNC(target)
+		if parseErr != nil {
+			return "", nil, "", parseErr
+		}
+		return "explorer.exe", []string{unc}, unc, nil
+
+	default:
+		return "", nil, "", fmt.Errorf("不支持的快捷直达协议：%s", protocol)
+	}
+}
+
+func isSafeHostPort(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	host := addr
+	if h, p, err := net.SplitHostPort(addr); err == nil {
+		host = h
+		if p == "" {
+			return false
+		}
+		for _, ch := range p {
+			if ch < '0' || ch > '9' {
+				return false
+			}
+		}
+	}
+	if host == "" {
+		return false
+	}
+	for _, ch := range host {
+		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_' || ch == ':'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func parseSSHTargetArgs(dest string) ([]string, error) {
+	if dest == "" {
+		return nil, fmt.Errorf("SSH 地址不能为空")
+	}
+	user := ""
+	hostPort := dest
+	if idx := strings.LastIndex(dest, "@"); idx >= 0 {
+		user = strings.TrimSpace(dest[:idx])
+		hostPort = strings.TrimSpace(dest[idx+1:])
+		if user == "" {
+			return nil, fmt.Errorf("SSH 用户名不能为空")
+		}
+		for _, ch := range user {
+			ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_'
+			if !ok {
+				return nil, fmt.Errorf("SSH 用户名包含非法字符")
+			}
+		}
+	}
+	if !isSafeHostPort(hostPort) {
+		return nil, fmt.Errorf("无效的 SSH 主机地址：%s", dest)
+	}
+	host := hostPort
+	port := ""
+	if h, p, err := net.SplitHostPort(hostPort); err == nil {
+		host = h
+		port = p
+	}
+	targetArg := host
+	if user != "" {
+		targetArg = user + "@" + host
+	}
+	if port != "" {
+		return []string{"-p", port, targetArg}, nil
+	}
+	return []string{targetArg}, nil
+}
+
+func normalizeSMBUNC(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(s), "smb://") {
+		s = s[6:]
+		s = strings.ReplaceAll(s, "/", `\`)
+		s = `\\` + strings.TrimLeft(s, `\`)
+	} else if !strings.HasPrefix(s, `\\`) {
+		s = `\\` + strings.TrimLeft(strings.ReplaceAll(s, "/", `\`), `\`)
+	}
+	trimmed := strings.TrimLeft(s, `\`)
+	if trimmed == "" {
+		return "", fmt.Errorf("无效的 SMB 共享路径：%s", raw)
+	}
+	parts := strings.Split(trimmed, `\`)
+	if !isSafeHostPort(parts[0]) {
+		return "", fmt.Errorf("无效的 SMB 主机名：%s", parts[0])
+	}
+	return `\\` + trimmed, nil
+}
+
+func defaultStartDetachedCommand(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}

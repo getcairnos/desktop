@@ -1,0 +1,25 @@
+# Build artifacts & binaries
+*.exe
+*.dll
+*.zip
+*.old
+*.new
+dist/*.exe
+dist/*.dll
+dist/*.zip
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# Local runtime state & secrets
+.env
+*.pem
+*.key
+config.json
+pairing_cache.json
+gateway_stats.json
+
+# OS generated files
+Thumbs.db
+.DS_Store

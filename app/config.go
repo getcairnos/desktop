@@ -1,0 +1,602 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	AppVersion        = "1.2.24"
+	AppNameCN         = "成蹊电脑助手"
+	AppNameEN         = "CairnHelper"
+	DefaultRouterIP   = "192.168.101.1"
+	DefaultRouterPort = 80
+	DefaultMcpPath    = "/mcp"
+	DefaultServerName = "cairn"
+	DefaultPollSec    = 25
+	DefaultPairSec    = 180
+)
+
+// AppBuildTag can be injected at compile time via:
+//   -ldflags "-X main.AppBuildTag=20261215-2330"
+var AppBuildTag = "dev"
+
+// FormatAppVersionDisplay returns a human-friendly version label such as "v1.1.1 (1215-2330)".
+func FormatAppVersionDisplay() string {
+	tag := strings.TrimSpace(AppBuildTag)
+	if tag == "" {
+		return "v" + AppVersion
+	}
+	// Shorten yyyyMMdd-HHmm (13 chars) -> MMdd-HHmm for compact UI display.
+	if len(tag) == 13 && tag[8] == '-' {
+		allDigits := true
+		for i, ch := range tag {
+			if i == 8 {
+				continue
+			}
+			if ch < '0' || ch > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			tag = tag[4:]
+		}
+	}
+	return fmt.Sprintf("v%s (%s)", AppVersion, tag)
+}
+
+// PairingCache mirrors %LOCALAPPDATA%\Cairn\pairing.json for compatibility with the PowerShell helper.
+type PairingCache struct {
+	RouterIP   string `json:"router_ip"`
+	RouterPort int    `json:"router_port"`
+	McpToken   string `json:"mcp_token"`
+	McpURL     string `json:"mcp_url"`
+	BusURL     string `json:"bus_url"`
+	PairedAt   string `json:"paired_at"`
+}
+
+const (
+	DefaultPreferredComputeEngine = "auto"
+	DefaultComputeGatewayPort     = 18787
+	DefaultRoamingLocalProxyPort  = 18080
+)
+
+func NormalizeComputeGatewayPort(port int) int {
+	if port < 1 || port > 65535 {
+		return DefaultComputeGatewayPort
+	}
+	return port
+}
+
+func NormalizeComputeGatewayMaxConcurrent(n int) int {
+	if n <= 0 {
+		return 2
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
+}
+
+func NormalizeRoamingLocalProxyPort(port int) int {
+	if port < 1 || port > 65535 {
+		return DefaultRoamingLocalProxyPort
+	}
+	return port
+}
+
+func GenerateComputeGatewayToken() string {
+	var buf [24]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("sk-cairn-%d", time.Now().UnixNano())
+	}
+	return "sk-cairn-" + hex.EncodeToString(buf[:])
+}
+
+func NormalizePreferredComputeEngine(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto", "cairn-auto":
+		return DefaultPreferredComputeEngine
+	case "claude-cli", "claude":
+		return "claude-cli"
+	case "codex-cli", "codex":
+		return "codex-cli"
+	case "gemini-cli", "gemini":
+		return "gemini-cli"
+	case "codebuddy-cli", "codebuddy", "codebuddy-auto", "cbc":
+		return "codebuddy-cli"
+	case "ollama":
+		return "ollama"
+	case "lm-studio", "lmstudio":
+		return "lm-studio"
+	default:
+		return DefaultPreferredComputeEngine
+	}
+}
+
+// SavedRouterProfile persists a paired Cairn router entry for quick multi-router switching
+// and simultaneous multi-router compute gateway sharing.
+type SavedRouterProfile struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	RouterIP     string `json:"router_ip"`
+	RouterPort   int    `json:"router_port"`
+	McpToken     string `json:"mcp_token"`
+	GatewayToken string `json:"gateway_token,omitempty"`
+	McpURL       string `json:"mcp_url,omitempty"`
+	BusURL       string `json:"bus_url,omitempty"`
+	PairedAt     string `json:"paired_at,omitempty"`
+	LastUsedAt   string `json:"last_used_at,omitempty"`
+}
+
+// SavedRouterSummary is the sanitized UI view of SavedRouterProfile (never exposes McpToken).
+type SavedRouterSummary struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	RouterIP   string `json:"router_ip"`
+	RouterPort int    `json:"router_port"`
+	RouterURL  string `json:"router_url"`
+	PairedAt   string `json:"paired_at,omitempty"`
+	LastUsedAt string `json:"last_used_at,omitempty"`
+	Active     bool   `json:"active"`
+}
+
+func SavedRouterID(ip string, port int) string {
+	cleanIP := strings.TrimSpace(ip)
+	if cleanIP == "" {
+		cleanIP = DefaultRouterIP
+	}
+	if port <= 0 {
+		port = DefaultRouterPort
+	}
+	return fmt.Sprintf("%s:%d", cleanIP, port)
+}
+
+func NormalizeSavedRouterProfile(r SavedRouterProfile) (SavedRouterProfile, bool) {
+	ip := strings.TrimSpace(r.RouterIP)
+	tok := strings.TrimSpace(r.McpToken)
+	if ip == "" || tok == "" {
+		return SavedRouterProfile{}, false
+	}
+	port := r.RouterPort
+	if port <= 0 || port > 65535 {
+		port = DefaultRouterPort
+	}
+	id := SavedRouterID(ip, port)
+	name := strings.TrimSpace(r.Name)
+	if name == "" {
+		name = fmt.Sprintf("成蹊路由器 (%s)", ip)
+	}
+	mcpURL := strings.TrimSpace(r.McpURL)
+	if mcpURL == "" {
+		mcpURL = McpEndpointURL(ip, port, DefaultMcpPath)
+	}
+	busURL := strings.TrimSpace(r.BusURL)
+	if busURL == "" {
+		busURL = BusEndpointURL(ip, port)
+	}
+	return SavedRouterProfile{
+		ID:           id,
+		Name:         name,
+		RouterIP:     ip,
+		RouterPort:   port,
+		McpToken:     tok,
+		GatewayToken: strings.TrimSpace(r.GatewayToken),
+		McpURL:       mcpURL,
+		BusURL:       busURL,
+		PairedAt:     strings.TrimSpace(r.PairedAt),
+		LastUsedAt:   strings.TrimSpace(r.LastUsedAt),
+	}, true
+}
+
+func UpsertSavedRouter(list []SavedRouterProfile, item SavedRouterProfile) []SavedRouterProfile {
+	norm, ok := NormalizeSavedRouterProfile(item)
+	if !ok {
+		return list
+	}
+	if norm.LastUsedAt == "" {
+		norm.LastUsedAt = time.Now().Format(time.RFC3339)
+	}
+	out := make([]SavedRouterProfile, 0, len(list)+1)
+	replaced := false
+	for _, existing := range list {
+		exNorm, exOK := NormalizeSavedRouterProfile(existing)
+		if !exOK {
+			continue
+		}
+		if strings.EqualFold(exNorm.ID, norm.ID) {
+			if norm.PairedAt == "" {
+				norm.PairedAt = exNorm.PairedAt
+			}
+			if norm.GatewayToken == "" {
+				norm.GatewayToken = exNorm.GatewayToken
+			}
+			if norm.GatewayToken == "" {
+				norm.GatewayToken = GenerateComputeGatewayToken()
+			}
+			// Preserve custom name if caller passed default generated name
+			defaultName := fmt.Sprintf("成蹊路由器 (%s)", norm.RouterIP)
+			if exNorm.Name != "" && exNorm.Name != defaultName && norm.Name == defaultName {
+				norm.Name = exNorm.Name
+			}
+			out = append(out, norm)
+			replaced = true
+		} else {
+			if exNorm.GatewayToken == "" {
+				exNorm.GatewayToken = GenerateComputeGatewayToken()
+			}
+			out = append(out, exNorm)
+		}
+	}
+	if !replaced {
+		if norm.GatewayToken == "" {
+			norm.GatewayToken = GenerateComputeGatewayToken()
+		}
+		out = append(out, norm)
+	}
+	return out
+}
+
+// HelperSettings persists local user preferences (such as manual target region override, DND,
+// white-box compute co-processor authorization, and pre-flight account guard)
+// separately from router pairing credentials so re-pairing never resets user choices.
+type HelperSettings struct {
+	TargetRegion               string               `json:"target_region"`
+	MuteNotifications          bool                 `json:"mute_notifications"`
+	ComputeShareAuthorized     bool                 `json:"compute_share_authorized"`
+	ComputeShareUserToggled    bool                 `json:"compute_share_user_toggled,omitempty"`
+	PreferredComputeEngine     string               `json:"preferred_compute_engine"`
+	ComputeGatewayEnabled       bool                 `json:"compute_gateway_enabled"`
+	ComputeGatewayPort          int                  `json:"compute_gateway_port"`
+	ComputeGatewayToken         string               `json:"compute_gateway_token,omitempty"`
+	ComputeGatewayDisableTools  bool                 `json:"compute_gateway_disable_tools"`
+	ComputeGatewaySessionCache  bool                 `json:"compute_gateway_session_cache"`
+	ComputeGatewayKeepAwake     bool                 `json:"compute_gateway_keep_awake"`
+	ComputeGatewayMaxConcurrent int                  `json:"compute_gateway_max_concurrent,omitempty"`
+	PreflightGuardEnabled      bool                 `json:"preflight_guard_enabled"`
+	ProcessTelemetryEnabled    bool                 `json:"process_telemetry_enabled"`
+	AutoPurityPatrolEnabled    bool                 `json:"auto_purity_patrol_enabled"`
+	RoamingAutoTunnelEnabled   bool                 `json:"roaming_auto_tunnel_enabled"`
+	RoamingTunMode             bool                 `json:"roaming_tun_mode"`
+	RoamingLocalProxyPort      int                  `json:"roaming_local_proxy_port"`
+	Workspaces                 []WorkspaceProfile   `json:"workspaces"`
+	SavedRouters               []SavedRouterProfile `json:"saved_routers,omitempty"`
+	UpdatedAt                  string               `json:"updated_at,omitempty"`
+}
+
+func GetHelperSettingsPath() string {
+	base := os.Getenv("LOCALAPPDATA")
+	if strings.TrimSpace(base) == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			base = filepath.Join(home, "AppData", "Local")
+		}
+	}
+	return filepath.Join(base, "Cairn", "helper_settings.json")
+}
+
+func ReadHelperSettingsAt(path string) HelperSettings {
+	out := HelperSettings{
+		TargetRegion:               DefaultTargetRegion,
+		PreferredComputeEngine:     DefaultPreferredComputeEngine,
+		ComputeGatewayEnabled:      false,
+		ComputeGatewayPort:         DefaultComputeGatewayPort,
+		ComputeGatewayDisableTools: true, // Default to pure chat mode (--tools "")
+		ComputeGatewaySessionCache: true, // Default to Claude CLI --resume session cache ON
+		ComputeGatewayKeepAwake:    true, // Default to keep system awake (display off allowed) while sharing
+		PreflightGuardEnabled:      true, // Pre-flight account guard defaults to ON
+		ProcessTelemetryEnabled:    true, // Zero-NIC process telemetry defaults to ON
+		RoamingAutoTunnelEnabled:   true, // Auto-roaming tunnel defaults to ON
+		RoamingTunMode:             true, // Original-IP TUN transparent direct defaults to ON
+		RoamingLocalProxyPort:      DefaultRoamingLocalProxyPort,
+		Workspaces:                 DefaultWorkspaceTemplates(),
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	data = stripUTF8BOM(data)
+	var parsed struct {
+		TargetRegion               string              `json:"target_region"`
+		MuteNotifications          bool                `json:"mute_notifications"`
+		ComputeShareAuthorized     bool                `json:"compute_share_authorized"`
+		ComputeShareUserToggled    bool                `json:"compute_share_user_toggled"`
+		PreferredComputeEngine     string              `json:"preferred_compute_engine"`
+		ComputeGatewayEnabled      bool                `json:"compute_gateway_enabled"`
+		ComputeGatewayPort         int                 `json:"compute_gateway_port"`
+		ComputeGatewayToken        string              `json:"compute_gateway_token"`
+		ComputeGatewayDisableTools *bool               `json:"compute_gateway_disable_tools"`
+		ComputeGatewaySessionCache *bool               `json:"compute_gateway_session_cache"`
+		ComputeGatewayKeepAwake    *bool               `json:"compute_gateway_keep_awake"`
+		PreflightGuardEnabled      *bool               `json:"preflight_guard_enabled"`
+		ProcessTelemetryEnabled    *bool               `json:"process_telemetry_enabled"`
+		AutoPurityPatrolEnabled    bool                `json:"auto_purity_patrol_enabled"`
+		RoamingAutoTunnelEnabled   *bool               `json:"roaming_auto_tunnel_enabled"`
+		RoamingTunMode             *bool               `json:"roaming_tun_mode"`
+		RoamingLocalProxyPort      int                   `json:"roaming_local_proxy_port"`
+		Workspaces                 *[]WorkspaceProfile   `json:"workspaces"`
+		SavedRouters               *[]SavedRouterProfile `json:"saved_routers"`
+		UpdatedAt                  string                `json:"updated_at"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return out
+	}
+	if norm, err := NormalizeTargetRegion(parsed.TargetRegion); err == nil {
+		out.TargetRegion = norm
+	}
+	out.MuteNotifications = parsed.MuteNotifications
+	out.ComputeShareAuthorized = parsed.ComputeShareAuthorized
+	out.ComputeShareUserToggled = parsed.ComputeShareUserToggled
+	out.PreferredComputeEngine = NormalizePreferredComputeEngine(parsed.PreferredComputeEngine)
+	out.ComputeGatewayEnabled = parsed.ComputeGatewayEnabled
+	// Unified compute share master switch alignment:
+	// If legacy config enabled only one of ComputeShareAuthorized / ComputeGatewayEnabled,
+	// automatically align both to true to eliminate split-brain states.
+	if out.ComputeShareAuthorized || out.ComputeGatewayEnabled {
+		out.ComputeShareAuthorized = true
+		out.ComputeGatewayEnabled = true
+	}
+	if parsed.ComputeGatewayPort >= 1 && parsed.ComputeGatewayPort <= 65535 {
+		out.ComputeGatewayPort = parsed.ComputeGatewayPort
+	}
+	out.ComputeGatewayToken = strings.TrimSpace(parsed.ComputeGatewayToken)
+	if parsed.ComputeGatewayDisableTools != nil {
+		out.ComputeGatewayDisableTools = *parsed.ComputeGatewayDisableTools
+	}
+	if parsed.ComputeGatewaySessionCache != nil {
+		out.ComputeGatewaySessionCache = *parsed.ComputeGatewaySessionCache
+	}
+	if parsed.ComputeGatewayKeepAwake != nil {
+		out.ComputeGatewayKeepAwake = *parsed.ComputeGatewayKeepAwake
+	}
+	if parsed.PreflightGuardEnabled != nil {
+		out.PreflightGuardEnabled = *parsed.PreflightGuardEnabled
+	}
+	if parsed.ProcessTelemetryEnabled != nil {
+		out.ProcessTelemetryEnabled = *parsed.ProcessTelemetryEnabled
+	}
+	out.AutoPurityPatrolEnabled = parsed.AutoPurityPatrolEnabled
+	if parsed.RoamingAutoTunnelEnabled != nil {
+		out.RoamingAutoTunnelEnabled = *parsed.RoamingAutoTunnelEnabled
+	}
+	if parsed.RoamingTunMode != nil {
+		out.RoamingTunMode = *parsed.RoamingTunMode
+	}
+	if parsed.RoamingLocalProxyPort >= 1 && parsed.RoamingLocalProxyPort <= 65535 {
+		out.RoamingLocalProxyPort = parsed.RoamingLocalProxyPort
+	}
+	if parsed.Workspaces != nil {
+		cleanWS := make([]WorkspaceProfile, 0, len(*parsed.Workspaces))
+		for _, ws := range *parsed.Workspaces {
+			if normWS, err := NormalizeWorkspaceProfile(ws); err == nil {
+				cleanWS = append(cleanWS, normWS)
+			}
+		}
+		out.Workspaces = cleanWS
+	}
+	if parsed.SavedRouters != nil {
+		var cleanRouters []SavedRouterProfile
+		for _, r := range *parsed.SavedRouters {
+			cleanRouters = UpsertSavedRouter(cleanRouters, r)
+		}
+		out.SavedRouters = cleanRouters
+	}
+	out.UpdatedAt = strings.TrimSpace(parsed.UpdatedAt)
+	return out
+}
+
+func SaveHelperSettingsAt(path string, s HelperSettings) error {
+	norm, err := NormalizeTargetRegion(s.TargetRegion)
+	if err != nil {
+		norm = DefaultTargetRegion
+	}
+	s.TargetRegion = norm
+	s.PreferredComputeEngine = NormalizePreferredComputeEngine(s.PreferredComputeEngine)
+	s.ComputeGatewayPort = NormalizeComputeGatewayPort(s.ComputeGatewayPort)
+	s.ComputeGatewayToken = strings.TrimSpace(s.ComputeGatewayToken)
+	s.RoamingLocalProxyPort = NormalizeRoamingLocalProxyPort(s.RoamingLocalProxyPort)
+	if s.Workspaces == nil {
+		s.Workspaces = []WorkspaceProfile{}
+	} else {
+		cleanWS := make([]WorkspaceProfile, 0, len(s.Workspaces))
+		for _, ws := range s.Workspaces {
+			if normWS, wErr := NormalizeWorkspaceProfile(ws); wErr == nil {
+				cleanWS = append(cleanWS, normWS)
+			}
+		}
+		s.Workspaces = cleanWS
+	}
+	if len(s.SavedRouters) > 0 {
+		var cleanRouters []SavedRouterProfile
+		for _, r := range s.SavedRouters {
+			cleanRouters = UpsertSavedRouter(cleanRouters, r)
+		}
+		s.SavedRouters = cleanRouters
+	}
+	s.UpdatedAt = time.Now().Format(time.RFC3339)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return os.WriteFile(path, b, 0600)
+}
+
+func RouterBaseURL(ip string, port int) string {
+	cleanIP := strings.TrimSpace(ip)
+	if cleanIP == "" {
+		cleanIP = DefaultRouterIP
+	}
+	if port <= 0 || port == 80 {
+		return "http://" + cleanIP
+	}
+	return fmt.Sprintf("http://%s:%d", cleanIP, port)
+}
+
+func McpEndpointURL(ip string, port int, pathStr string) string {
+	base := RouterBaseURL(ip, port)
+	p := strings.TrimSpace(pathStr)
+	if p == "" {
+		p = DefaultMcpPath
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return base + p
+}
+
+func BusEndpointURL(ip string, port int) string {
+	return RouterBaseURL(ip, port) + "/api/ai-butler/bus"
+}
+
+func HostDisplayName() string {
+	host := os.Getenv("COMPUTERNAME")
+	if strings.TrimSpace(host) == "" {
+		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+			host = h
+		} else {
+			host = "Windows"
+		}
+	}
+	return fmt.Sprintf("%s (%s)", AppNameCN, host)
+}
+
+var nonClientIDChars = regexp.MustCompile(`[^a-z0-9-]`)
+
+func DefaultClientID() string {
+	host := strings.ToLower(os.Getenv("COMPUTERNAME"))
+	if strings.TrimSpace(host) == "" {
+		if h, err := os.Hostname(); err == nil {
+			host = strings.ToLower(h)
+		}
+	}
+	host = nonClientIDChars.ReplaceAllString(host, "")
+	if host == "" {
+		host = "winhost"
+	}
+	return "host-" + host
+}
+
+func FormatMaskedToken(raw string) string {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return "<空>"
+	}
+	if len(t) <= 8 {
+		return fmt.Sprintf("****(len=%d)", len(t))
+	}
+	return t[:4] + "****" + t[len(t)-4:]
+}
+
+func GetPairingCachePath() string {
+	base := os.Getenv("LOCALAPPDATA")
+	if strings.TrimSpace(base) == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			base = filepath.Join(home, "AppData", "Local")
+		}
+	}
+	return filepath.Join(base, "Cairn", "pairing.json")
+}
+
+func ReadPairingCacheAt(path string) (*PairingCache, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	// Strip UTF-8 BOM if present
+	data = stripUTF8BOM(data)
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+
+	tok := firstString(raw, "mcp_token", "token")
+	if strings.TrimSpace(tok) == "" {
+		return nil, fmt.Errorf("empty mcp_token in pairing cache")
+	}
+
+	ip := firstString(raw, "router_ip")
+	if ip == "" {
+		ip = DefaultRouterIP
+	}
+	port := DefaultRouterPort
+	if v, ok := raw["router_port"]; ok {
+		if f, ok := v.(float64); ok && int(f) > 0 {
+			port = int(f)
+		}
+	}
+	mcpURL := firstString(raw, "mcp_url")
+	if mcpURL == "" {
+		mcpURL = McpEndpointURL(ip, port, DefaultMcpPath)
+	}
+	busURL := strings.TrimRight(firstString(raw, "bus_url"), "/")
+	if busURL == "" {
+		busURL = BusEndpointURL(ip, port)
+	}
+	pairedAt := firstString(raw, "paired_at")
+
+	return &PairingCache{
+		RouterIP:   ip,
+		RouterPort: port,
+		McpToken:   strings.TrimSpace(tok),
+		McpURL:     strings.TrimSpace(mcpURL),
+		BusURL:     busURL,
+		PairedAt:   pairedAt,
+	}, nil
+}
+
+func SavePairingCacheAt(path string, c PairingCache) error {
+	if c.RouterIP == "" {
+		c.RouterIP = DefaultRouterIP
+	}
+	if c.RouterPort <= 0 {
+		c.RouterPort = DefaultRouterPort
+	}
+	c.McpToken = strings.TrimSpace(c.McpToken)
+	c.McpURL = strings.TrimSpace(c.McpURL)
+	c.BusURL = strings.TrimRight(strings.TrimSpace(c.BusURL), "/")
+	if c.PairedAt == "" {
+		c.PairedAt = time.Now().Format(time.RFC3339)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return os.WriteFile(path, b, 0600)
+}
+
+func stripUTF8BOM(b []byte) []byte {
+	if len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+		return b[3:]
+	}
+	return b
+}
+
+func firstString(m map[string]any, keys ...string) string {
+	if m == nil {
+		return ""
+	}
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
