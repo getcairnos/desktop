@@ -1133,7 +1133,9 @@ func (m *SelfUpdateManager) ApplySelfUpdate(ctx context.Context) error {
 	succeeded = true
 	if exitFn != nil {
 		go func() {
-			time.Sleep(350 * time.Millisecond)
+			// Give the HTTP 200 response a brief window to flush over loopback, then exit
+			// promptly so the newly launched process can inherit 127.0.0.1:18618 cleanly.
+			time.Sleep(180 * time.Millisecond)
 			exitFn()
 		}()
 	}

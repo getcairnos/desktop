@@ -368,7 +368,7 @@ func TestWebPanelV1217UIElementsAndAPIs(t *testing.T) {
 		`/api/lan/devices`,
 		`/api/tools/launch-rdp`,
 		`state.updatePhase === 'ready'`,
-		`更新完成，正在自动重启...`,
+		`更新已就绪，正在平滑重启到新版...`,
 	} {
 		if !strings.Contains(html, must) {
 			t.Fatalf("v1.2.17 panel HTML/JS missing %q", must)

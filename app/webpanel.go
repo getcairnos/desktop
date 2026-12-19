@@ -20,7 +20,52 @@ var embeddedBrandLogoPNG []byte
 //go:embed assets/cairn.ico
 var embeddedBrandIconICO []byte
 
-const DefaultWebPanelPort = 18618
+const (
+	DefaultWebPanelPort              = 18618
+	defaultWebPanelListenRetryWindow = 3 * time.Second
+	defaultWebPanelListenRetryStep   = 100 * time.Millisecond
+)
+
+var (
+	webPanelListenRetryTimeout  = defaultWebPanelListenRetryWindow
+	webPanelListenRetryInterval = defaultWebPanelListenRetryStep
+)
+
+// listenPreferredPanelAddr tries to bind 127.0.0.1:<port> with bounded retries so
+// a newly started process after self-update can seamlessly inherit the fixed port
+// as soon as the exiting old process releases it. If the preferred port stays
+// occupied past retryTimeout, it falls back to 127.0.0.1:0.
+func listenPreferredPanelAddr(port int, retryTimeout, retryInterval time.Duration) (net.Listener, error) {
+	if port <= 0 {
+		return net.Listen("tcp", "127.0.0.1:0")
+	}
+	if retryInterval <= 0 {
+		retryInterval = defaultWebPanelListenRetryStep
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err == nil {
+		return ln, nil
+	}
+	if retryTimeout > 0 {
+		deadline := time.Now().Add(retryTimeout)
+		for time.Now().Before(deadline) {
+			remaining := time.Until(deadline)
+			sleepFor := retryInterval
+			if remaining < sleepFor {
+				sleepFor = remaining
+			}
+			if sleepFor > 0 {
+				time.Sleep(sleepFor)
+			}
+			ln, err = net.Listen("tcp", addr)
+			if err == nil {
+				return ln, nil
+			}
+		}
+	}
+	return net.Listen("tcp", "127.0.0.1:0")
+}
 
 type WebPanelServer struct {
 	app              *AppController
@@ -31,12 +76,9 @@ type WebPanelServer struct {
 }
 
 func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", DefaultWebPanelPort))
+	ln, err := listenPreferredPanelAddr(DefaultWebPanelPort, webPanelListenRetryTimeout, webPanelListenRetryInterval)
 	if err != nil {
-		ln, err = net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	wp := &WebPanelServer{
 		app:      app,

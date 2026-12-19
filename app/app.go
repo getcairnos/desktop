@@ -474,9 +474,14 @@ func (a *AppController) releaseSingleInstance() {
 }
 
 func (a *AppController) RequestAppExit() {
-	a.mu.RLock()
+	a.mu.Lock()
 	tray := a.tray
-	a.mu.RUnlock()
+	panel := a.panel
+	a.panel = nil
+	a.mu.Unlock()
+	if panel != nil {
+		panel.Close()
+	}
 	if tray != nil {
 		tray.RequestQuit()
 		return
@@ -2444,7 +2449,12 @@ func (a *AppController) Shutdown() {
 		a.pairCancel()
 	}
 	panel := a.panel
+	a.panel = nil
 	a.mu.Unlock()
+
+	if panel != nil {
+		panel.Close()
+	}
 
 	a.sentinel.Stop()
 	a.feed.Stop()
@@ -2478,9 +2488,6 @@ func (a *AppController) Shutdown() {
 		a.remoteLan.Stop()
 	}
 	a.workspaces.Shutdown()
-	if panel != nil {
-		panel.Close()
-	}
 }
 
 func (a *AppController) GetRemoteLanStatus() RemoteLanStatusSnapshot {

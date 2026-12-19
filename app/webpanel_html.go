@@ -148,6 +148,26 @@ const panelBodyHTML = `<body>
           </label>
         </div>
 
+        <div class="roaming-whitebox-bar" id="roamingWhiteboxStatus">
+          <div class="roaming-wb-row">
+            <span class="roaming-wb-key">护航三态</span>
+            <span class="pill" id="roamingGuardStatePill" title="LAN_GUARD / ROAMING_CONNECTED / ROAMING_FAIL_CLOSED">局域网守护</span>
+          </div>
+          <div class="roaming-wb-row" id="roamingWfpStatusRow">
+            <span class="roaming-wb-key">WFP 出站锁</span>
+            <span class="roaming-wb-val" id="roamingWfpStatusText" title="动态会话与规则状态">未激活（零规则）</span>
+            <span class="pill" id="roamingWfpHealthPill">正常</span>
+          </div>
+        </div>
+
+        <div class="roaming-block-logs hidden" id="roamingBlockLogsWrap">
+          <div class="roaming-wb-row">
+            <span class="roaming-wb-key">近期熔断拦截日志</span>
+            <span class="pill err" id="roamingBlockLogsCount">0 条</span>
+          </div>
+          <div class="roaming-block-list" id="roamingBlockLogsList"></div>
+        </div>
+
         <div class="repair-bar hidden" id="roamingGuardAlert">
           <span class="repair-bar-text" id="roamingGuardAlertText"></span>
         </div>
@@ -356,7 +376,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill">v1.3.7</span>
+        <span class="brand-ver" id="helperVersionPill">v1.3.8</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

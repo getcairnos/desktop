@@ -52,9 +52,9 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 		}
 	}
 
-	// 2. ADR-016 / v1.3.7 Crisp DirectWrite Light + Dark CSS tokens & 3-tier typography
+	// 2. ADR-016 / v1.3.8 Cairn Family Neutral Carbon Light + Dark CSS tokens & 3-tier typography
 	for _, tok := range []string{
-		`--font-sans: "Segoe UI", "Microsoft YaHei UI"`,
+		`--font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC"`,
 		`text-rendering: optimizeLegibility;`,
 		`--text-title: 14px;`,
 		`--text-action: 13px;`,
@@ -64,16 +64,16 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 		`--h-btn: 34px;`,
 		`--radius: 10px;`,
 		`--radius-md: 7px;`,
-		`--bg: #edf1f7;`,
-		`--topbar-bg: rgba(248, 250, 252, 0.96);`,
+		`--bg: #f1f5f9;`,
+		`--topbar-bg: rgba(255, 255, 255, 0.96);`,
 		`--card: #ffffff;`,
 		`--card-alt: #f8fafc;`,
-		`--border: rgba(15, 23, 42, 0.09);`,
-		`--border-strong: rgba(15, 23, 42, 0.16);`,
-		`--divider: rgba(15, 23, 42, 0.08);`,
-		`--text: #0f172a;`,
-		`--text-2: #334155;`,
-		`--muted: #64748b;`,
+		`--border: #e2e8f0;`,
+		`--border-strong: #cbd5e1;`,
+		`--divider: #e2e8f0;`,
+		`--text: #0f172b;`,
+		`--text-2: #2d384d;`,
+		`--muted: #526075;`,
 		`--primary: #2563eb;`,
 		`--primary-btn: #2563eb;`,
 		`--primary-hover: #1d4ed8;`,
@@ -83,35 +83,41 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 		`--amber-text: #b45309;`,
 		`--red: #e5484d;`,
 		`--red-text: #b91c1c;`,
-		`--btn-sec-bg: #ffffff;`,
+		`--btn-sec-bg: #f8fafc;`,
 		`--input-bg: #ffffff;`,
 		`html[data-theme="dark"]`,
 		`html:not([data-theme="light"])`,
-		`--bg: #0b0f17;`,
-		`--topbar-bg: rgba(15, 20, 30, 0.96);`,
-		`--card: #131a26;`,
-		`--card-alt: #182030;`,
-		`--border: rgba(148, 163, 184, 0.16);`,
-		`--border-strong: rgba(148, 163, 184, 0.28);`,
-		`--divider: rgba(148, 163, 184, 0.12);`,
-		`--text: #f3f6fb;`,
-		`--text-2: #cbd5e1;`,
-		`--muted: #94a3b8;`,
-		`--primary: #5b9bff;`,
-		`--primary-btn: #2f71e3;`,
-		`--primary-hover: #4b8ff8;`,
+		`--bg: #09090b;`,
+		`--topbar-bg: rgba(17, 17, 20, 0.96);`,
+		`--card: #111114;`,
+		`--card-alt: #18181b;`,
+		`--border: rgba(255, 255, 255, 0.09);`,
+		`--border-strong: rgba(255, 255, 255, 0.14);`,
+		`--divider: rgba(255, 255, 255, 0.08);`,
+		`--text: #f4f4f5;`,
+		`--text-2: #d4d4d8;`,
+		`--muted: #a1a1aa;`,
+		`--primary: #4d8eff;`,
+		`--primary-btn: #2563eb;`,
+		`--primary-hover: #1d4ed8;`,
 		`--green-text: #57c26c;`,
 		`--amber-text: #ffc53d;`,
-		`--red-text: #ff6b70;`,
-		`--btn-sec-bg: #1c2536;`,
-		`--input-bg: #0d131d;`,
+		`--red-text: #ff6369;`,
+		`--btn-sec-bg: #18181b;`,
+		`--input-bg: #09090b;`,
 	} {
 		if !strings.Contains(html, tok) {
-			t.Fatalf("P0-3 CSS missing required ADR-016/v1.3.7 token %q", tok)
+			t.Fatalf("P0-3 CSS missing required ADR-016/v1.3.8 token %q", tok)
 		}
 	}
 	if strings.Contains(html, `-webkit-font-smoothing: antialiased`) {
-		t.Fatalf("v1.3.7 CSS must not set -webkit-font-smoothing: antialiased (causes thin/blurry CJK text on Windows ClearType)")
+		t.Fatalf("v1.3.8 CSS must not set -webkit-font-smoothing: antialiased (causes thin/blurry CJK text on Windows ClearType)")
+	}
+	if strings.Contains(html, `#0b0f17`) || strings.Contains(html, `#131a26`) || strings.Contains(html, `linear-gradient(180deg, #3b82f6`) {
+		t.Fatalf("v1.3.8 CSS must not retain legacy blue-tinted dark surfaces or gradient primary button")
+	}
+	if got := strings.Count(html, `--tab-active-bg: #18181b;`); got != 2 {
+		t.Fatalf("v1.3.8 CSS must define --tab-active-bg: #18181b; in both explicit and prefers-color-scheme dark blocks, got %d", got)
 	}
 
 	// 3. First-paint Zero-CLS / Anti-FOUC synchronous script in <head>

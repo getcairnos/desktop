@@ -1613,6 +1613,71 @@ const panelScriptHTML = `<script>
         ? '全部海外流量经加密通道回连自家路由，国内流量直连'
         : '默认仅 AI 客户端与高风控生态回连自家路由，国内与普通流量直连省家宽；开启可切全海外回连') + wfpTag;
     }
+
+    // White-box three-state badge (LAN_GUARD / ROAMING_CONNECTED / ROAMING_FAIL_CLOSED)
+    var gsPill = $('roamingGuardStatePill');
+    if (gsPill) {
+      var gs = String(g.guard_state || 'UNPAIRED');
+      var gsCls = '';
+      if (gs === 'LAN_GUARD') gsCls = 'ok';
+      else if (gs === 'ROAMING_CONNECTED') gsCls = 'primary';
+      else if (gs === 'ROAMING_FAIL_CLOSED') gsCls = 'err';
+      setPill(gsPill, g.guard_state_label || gs, gsCls);
+      gsPill.title = '当前三态状态码：' + gs + (g.slot_pin_tripped ? ' · 槽位锁定熔断(PinTripped)' : '');
+    }
+
+    // White-box WFP outbound lock status (dynamic session, rule count, health)
+    var wfpText = $('roamingWfpStatusText');
+    var wfpHealth = $('roamingWfpHealthPill');
+    var ws = g.wfp_status || {};
+    if (wfpText) {
+      var sessTag = ws.dynamic_session ? '动态会话' : '待连接服务';
+      if (ws.armed) {
+        wfpText.textContent = sessTag + ' · 已挂锁 ' + (ws.rule_count || 0) + ' 条规则';
+      } else {
+        wfpText.textContent = sessTag + ' · 未挂锁（0 条规则）';
+      }
+      wfpText.title = (ws.backend_name || 'windows_wfp_dynamic') + (ws.last_error ? (' · ' + ws.last_error) : '');
+    }
+    if (wfpHealth) {
+      if (ws.last_error) {
+        setPill(wfpHealth, '异常', 'err');
+        wfpHealth.title = ws.last_error;
+      } else if (ws.armed) {
+        setPill(wfpHealth, '护航中', 'ok');
+        wfpHealth.title = 'WFP 0ms 防抢跑动态会话健康';
+      } else {
+        setPill(wfpHealth, '零规则待命', '');
+        wfpHealth.title = '局域网或未激活状态保持零 WFP 阻断规则';
+      }
+    }
+
+    // White-box recent Fail-Closed block audit log (time, app, domain, reason)
+    var logsWrap = $('roamingBlockLogsWrap');
+    var logsCount = $('roamingBlockLogsCount');
+    var logsList = $('roamingBlockLogsList');
+    var blocks = Array.isArray(g.recent_blocks) ? g.recent_blocks : [];
+    if (logsWrap && logsList) {
+      if (blocks.length > 0) {
+        logsWrap.classList.remove('hidden');
+        if (logsCount) setPill(logsCount, '累计 ' + (g.fail_closed_blocked_count || blocks.length) + ' 次', 'err');
+        var recent = blocks.slice(-10).reverse();
+        logsList.innerHTML = recent.map(function (ev) {
+          var appLbl = ev.app_id || ev.process || '受保护进程';
+          var domLbl = ev.domain || ev.dest_ip || '-';
+          var fullTip = (ev.time || '') + ' | ' + appLbl + ' | ' + domLbl + ' | ' + (ev.reason || '');
+          return '<div class="roaming-block-item" title="' + escHTML(fullTip) + '">'
+            + '<span class="roaming-block-time">' + escHTML(ev.time || '--:--:--') + '</span>'
+            + '<span class="roaming-block-target">' + escHTML(appLbl + ' → ' + domLbl) + '</span>'
+            + '<span class="roaming-block-reason">' + escHTML(ev.reason || 'Fail-Closed 熔断') + '</span>'
+            + '</div>';
+        }).join('');
+      } else {
+        logsWrap.classList.add('hidden');
+        logsList.innerHTML = '';
+      }
+    }
+
     var alertBar = $('roamingGuardAlert');
     var alertText = $('roamingGuardAlertText');
     if (alertBar && alertText) {
@@ -1984,6 +2049,97 @@ const panelScriptHTML = `<script>
   });
 
   var updateBarHideTimer = null;
+  var updateReloadTimer = null;
+  var updateReloadSeq = 0;
+
+  function stopUpdateReloadPolling() {
+    updateReloadSeq++;
+    if (updateReloadTimer) {
+      clearTimeout(updateReloadTimer);
+      updateReloadTimer = null;
+    }
+  }
+
+  function currentHelperVersionRaw() {
+    if (state.statusSnap && state.statusSnap.version) {
+      return String(state.statusSnap.version).trim();
+    }
+    var pill = $('helperVersionPill');
+    if (pill && pill.textContent) {
+      return String(pill.textContent).trim().split(/\s+/)[0].replace(/^v/i, '');
+    }
+    return '';
+  }
+
+  function waitForNewHelperAndReload(prevVersion, initialDisconnected) {
+    stopUpdateReloadPolling();
+    var mySeq = updateReloadSeq;
+    var sawDisconnect = !!initialDisconnected;
+    var startedAt = Date.now();
+    var maxWaitMs = 20000;
+    var pollIntervalMs = 400;
+    var probeTimeoutMs = 1500;
+
+    showGlobalUpdateBar({
+      tone: 'is-ok',
+      text: '更新已就绪，正在平滑重启到新版...',
+      hideClose: true
+    });
+
+    async function probeOnce() {
+      if (mySeq !== updateReloadSeq) return;
+      var ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+      var abortTimer = ctrl ? setTimeout(function () {
+        try { ctrl.abort(); } catch (_) {}
+      }, probeTimeoutMs) : null;
+      try {
+        var fetchOpts = { cache: 'no-store' };
+        if (ctrl) fetchOpts.signal = ctrl.signal;
+        var resp = await fetch('/api/status?t=' + Date.now(), fetchOpts);
+        if (abortTimer) clearTimeout(abortTimer);
+        if (mySeq !== updateReloadSeq) return;
+        if (resp && resp.ok) {
+          var data = null;
+          try { data = await resp.json(); } catch (_) {}
+          var nextVer = (data && data.version) ? String(data.version).trim() : '';
+          var verChanged = !!(prevVersion && nextVer && nextVer !== prevVersion);
+          if (sawDisconnect || verChanged) {
+            stopUpdateReloadPolling();
+            window.location.reload();
+            return;
+          }
+        } else {
+          sawDisconnect = true;
+        }
+      } catch (_) {
+        if (abortTimer) clearTimeout(abortTimer);
+        if (mySeq !== updateReloadSeq) return;
+        sawDisconnect = true;
+      }
+
+      if (Date.now() - startedAt >= maxWaitMs) {
+        stopUpdateReloadPolling();
+        state.updatePhase = 'idle';
+        var btn = $('btnCheckUpdate');
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '检查更新';
+        }
+        showGlobalUpdateBar({
+          tone: 'is-available',
+          text: '重启等待超时，请点击刷新页面或从托盘重新打开',
+          actionLabel: '刷新页面',
+          actionType: 'reload',
+          actionPrimary: true
+        });
+        return;
+      }
+
+      updateReloadTimer = setTimeout(probeOnce, pollIntervalMs);
+    }
+
+    updateReloadTimer = setTimeout(probeOnce, pollIntervalMs);
+  }
 
   function hideGlobalUpdateBar() {
     if (updateBarHideTimer) {
@@ -2055,16 +2211,28 @@ const panelScriptHTML = `<script>
       text: '正在下载并校验更新，完成后自动重启...',
       hideClose: true
     });
+    var prevVersion = currentHelperVersionRaw();
     try {
       var applyRes = await apiJSON('/api/update/apply', { method: 'POST' });
       if (applyRes.ok) {
-        if (btn) btn.textContent = '更新完成，正在自动重启...';
-        showGlobalUpdateBar({
-          tone: 'is-ok',
-          text: '更新完成，正在自动重启...',
-          hideClose: true
-        });
-        setTimeout(function () { window.location.reload(); }, 3500);
+        var updSt = (applyRes.data && applyRes.data.status) ? applyRes.data.status : null;
+        if (!updSt || updSt.restart_scheduled !== false) {
+          if (btn) btn.textContent = '正在平滑重启到新版...';
+          waitForNewHelperAndReload(prevVersion, false);
+        } else {
+          state.updatePhase = 'idle';
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = '检查更新';
+          }
+          showGlobalUpdateBar({
+            tone: 'is-ok',
+            text: '更新已就绪，请稍候或手动刷新页面',
+            actionLabel: '刷新页面',
+            actionType: 'reload',
+            actionPrimary: true
+          });
+        }
       } else {
         var errMsg = (applyRes.data && applyRes.data.error) ? applyRes.data.error : ('HTTP ' + applyRes.status);
         state.updatePhase = 'ready';
@@ -2083,13 +2251,8 @@ const panelScriptHTML = `<script>
       }
     } catch (_) {
       // Process may already be restarting after atomic replace.
-      if (btn) btn.textContent = '正在重启新版，请稍候...';
-      showGlobalUpdateBar({
-        tone: 'is-ok',
-        text: '正在重启新版，请稍候...',
-        hideClose: true
-      });
-      setTimeout(function () { window.location.reload(); }, 3500);
+      if (btn) btn.textContent = '正在平滑重启到新版...';
+      waitForNewHelperAndReload(prevVersion, true);
     }
   }
 
@@ -2193,6 +2356,8 @@ const panelScriptHTML = `<script>
       var act = this.getAttribute('data-action') || 'apply';
       if (act === 'check') {
         await triggerSelfUpdateCheck();
+      } else if (act === 'reload') {
+        window.location.reload();
       } else {
         await triggerSelfUpdateApply();
       }
