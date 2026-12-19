@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -169,6 +170,10 @@ func TestRoamingGuardPreProbeTeardownAndHomeLANWakeup(t *testing.T) {
 	var probeSawTunStopped atomic.Bool
 	var homeLANEnteredCount atomic.Int32
 	var profileSyncHits atomic.Int32
+	cancelProfile := make(chan struct{})
+	var cancelOnce sync.Once
+	stopProfile := func() { cancelOnce.Do(func() { close(cancelProfile) }) }
+	defer stopProfile()
 
 	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -181,6 +186,9 @@ func TestRoamingGuardPreProbeTeardownAndHomeLANWakeup(t *testing.T) {
 			// Simulate a slow profile endpoint to verify CheckOnce does not block on it when prevProf exists.
 			select {
 			case <-time.After(800 * time.Millisecond):
+			case <-cancelProfile:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
 			case <-r.Context().Done():
 				return
 			}
@@ -246,8 +254,9 @@ func TestRoamingGuardPreProbeTeardownAndHomeLANWakeup(t *testing.T) {
 		t.Fatalf("expected CheckOnce not to block on 800ms profile sync, took %v", elapsed)
 	}
 	// Cancel any in-flight async profile sync before t.TempDir() cleanup to avoid Windows RemoveAll race.
-	routerSrv.CloseClientConnections()
-	time.Sleep(20 * time.Millisecond)
+	stopProfile()
+	routerSrv.Close()
+	time.Sleep(30 * time.Millisecond)
 }
 
 func TestDefaultProbeLoopbackPortRequiresRealHTTPResponse(t *testing.T) {
