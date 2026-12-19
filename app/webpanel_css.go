@@ -266,6 +266,25 @@ html, body {
   gap: 6px;
   flex-shrink: 0;
 }
+.header-status-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+@media (max-width: 540px) {
+  .popover-header {
+    height: 40px;
+    padding: 6px 14px;
+  }
+  .popover-header .brand-row {
+    display: none;
+  }
+  .popover-header .header-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+}
 .brand-dot {
   width: 6px;
   height: 6px;
@@ -825,15 +844,6 @@ input[type="text"]:focus {
   color: #ffffff;
 }
 .btn-warn:hover { background: #b45309; border-color: #b45309; }
-.btn-ghost-danger {
-  color: var(--red-text);
-  border-color: rgba(229, 72, 77, 0.35);
-  background: var(--red-soft);
-}
-.btn-ghost-danger:hover {
-  background: rgba(229, 72, 77, 0.2);
-  border-color: rgba(229, 72, 77, 0.5);
-}
 /* Toggles */
 .toggle-row {
   display: flex;
@@ -989,17 +999,6 @@ input[type="text"]:focus {
   color: var(--text-2);
   white-space: nowrap;
   flex-shrink: 0;
-}
-.roaming-svc-right {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-.roaming-svc-right .btn-xs {
-  height: 24px;
-  padding: 0 7px;
-  font-size: 11.5px;
 }
 .repair-bar-text {
   min-width: 0;
@@ -1641,11 +1640,104 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
   background: var(--card-alt);
 }
 .roaming-collapse-link.hidden { display: none; }
-.roaming-svc-title {
+/* v1.3.6 Restrained 2-tier Roaming Service Row (restrained palette, zero truncation) */
+.roaming-svc-block {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.roaming-svc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.roaming-svc-desc {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.roaming-svc-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+.btn-subtle-danger {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--muted);
+}
+.btn-subtle-danger:hover:not(:disabled) {
+  background: var(--red-soft);
+  border-color: rgba(229, 72, 77, 0.42);
+  color: var(--red-text);
+}
+/* v1.3.6 Global Shell-Level Update Feedback Bar */
+.global-update-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--card-alt);
+  font-size: var(--text-body);
+  color: var(--text-2);
+}
+.global-update-bar.hidden { display: none; }
+.global-update-bar.is-available {
+  background: var(--primary-soft);
+  border-top-color: rgba(37, 99, 235, 0.28);
+}
+.global-update-bar.is-ok {
+  background: var(--green-soft);
+  border-top-color: rgba(48, 164, 108, 0.28);
+}
+.global-update-bar.is-err {
+  background: var(--red-soft);
+  border-top-color: rgba(229, 72, 77, 0.30);
+}
+.global-update-left {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.global-update-text {
+  font-size: var(--text-body);
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.global-update-bar.is-ok .global-update-text { color: var(--green-text); }
+.global-update-bar.is-err .global-update-text { color: var(--red-text); }
+.global-update-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.global-update-close {
+  width: 22px;
+  height: 22px;
+  font-size: 14px;
+  line-height: 1;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.global-update-close:hover {
+  background: rgba(148, 163, 184, 0.18);
+  border-color: transparent;
+  color: var(--text);
 }
 </style>
 </head>

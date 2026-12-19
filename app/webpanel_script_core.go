@@ -808,47 +808,43 @@ const panelScriptHTML = `<script>
     if (sub) sub.title = sub.textContent;
 
     var svcRow = $('roamingServiceActionRow');
-    var svcDot = $('roamingSvcStatusDot');
     var svcBadge = $('roamingSvcStatusBadge');
     var btnInstallSvc = $('btnInstallRoamingSvc');
     var btnUninstallSvc = $('btnUninstallRoamingSvc');
     var svcHealthy = !!(st.service_installed && st.service_running && !st.service_needs_repair);
     state.roamingSvcInstalled = !!st.service_installed;
     state.roamingSvcRunning = svcHealthy;
-    if (svcDot && svcBadge) {
+    if (svcBadge) {
       if (svcHealthy) {
-        svcDot.className = 'row-dot on';
         setPill(svcBadge, '运行中', 'ok');
         if (svcRow) svcRow.title = '出差防抢跑护航服务（CairnRoamingSvc）已在后台静默守护，离家连热点或休眠唤醒将自动保护 AI 账号';
       } else if (st.service_installed) {
-        svcDot.className = 'row-dot warn';
         setPill(svcBadge, '待恢复', 'warn');
         var repairTip = st.service_path_mismatch
-          ? '程序位置有变动，点击修复即可更新服务路径'
+          ? '程序位置有变动，点击「重新启动」即可更新服务路径'
           : (st.service_scm_state === 'stopped'
-            ? '护航服务已停止，点击修复即可自动拉起'
-            : '护航服务已安装但尚未就绪，点击右侧修复即可恢复，或停用清理');
+            ? '护航服务已停止，点击「重新启动」即可恢复'
+            : '护航服务已安装但尚未就绪，可点击「重新启动」或「卸载服务」');
         if (svcRow) svcRow.title = repairTip;
         if (btnInstallSvc) btnInstallSvc.title = repairTip;
       } else {
-        svcDot.className = 'row-dot';
         setPill(svcBadge, '未开启', '');
-        if (svcRow) svcRow.title = '尚未开启防抢跑护航服务（CairnRoamingSvc），点击右侧「开启」并在系统授权框点「是」即可';
+        if (svcRow) svcRow.title = '仅笔记本出差或休眠唤醒时需要，固定台式机无需开启';
         if (btnInstallSvc) btnInstallSvc.title = '点击后在系统管理员授权弹窗中点「是」即可开启';
       }
     }
     if (btnInstallSvc) {
-      btnInstallSvc.className = svcHealthy ? 'btn btn-xs btn-primary hidden' : 'btn btn-xs btn-primary';
+      btnInstallSvc.className = svcHealthy ? 'btn btn-xs hidden' : 'btn btn-xs';
       if (!state.roamingSvcBusy) {
         btnInstallSvc.disabled = false;
-        btnInstallSvc.textContent = st.service_installed ? '修复' : '开启';
+        btnInstallSvc.textContent = st.service_installed ? '重新启动' : '按需开启';
       }
     }
     if (btnUninstallSvc) {
-      btnUninstallSvc.className = st.service_installed ? 'btn btn-xs btn-ghost-danger' : 'btn btn-xs btn-ghost-danger hidden';
+      btnUninstallSvc.className = st.service_installed ? 'btn btn-xs btn-subtle-danger' : 'btn btn-xs btn-subtle-danger hidden';
       if (!state.roamingSvcBusy) {
         btnUninstallSvc.disabled = false;
-        btnUninstallSvc.textContent = '停用并卸载';
+        btnUninstallSvc.textContent = '卸载服务';
       }
     }
 
@@ -1737,13 +1733,13 @@ const panelScriptHTML = `<script>
 
   if ($('btnInstallRoamingSvc')) {
     $('btnInstallRoamingSvc').addEventListener('click', function () {
-      runRoamingServiceAction('install', this, '授权中...', state.roamingSvcInstalled ? '修复' : '开启');
+      runRoamingServiceAction('install', this, '授权中...', state.roamingSvcInstalled ? '重新启动' : '按需开启');
     });
   }
 
   if ($('btnUninstallRoamingSvc')) {
     $('btnUninstallRoamingSvc').addEventListener('click', function () {
-      runRoamingServiceAction('uninstall', this, '卸载中...', '停用并卸载');
+      runRoamingServiceAction('uninstall', this, '卸载中...', '卸载服务');
     });
   }
 
@@ -1987,74 +1983,227 @@ const panelScriptHTML = `<script>
     window.open(target, '_blank', 'noopener');
   });
 
-  $('btnCheckUpdate').addEventListener('click', async function () {
-    var btn = this;
+  var updateBarHideTimer = null;
+
+  function hideGlobalUpdateBar() {
+    if (updateBarHideTimer) {
+      clearTimeout(updateBarHideTimer);
+      updateBarHideTimer = null;
+    }
+    var bar = $('globalUpdateBar');
+    if (bar) bar.className = 'global-update-bar hidden';
+  }
+
+  function showGlobalUpdateBar(opts) {
+    if (updateBarHideTimer) {
+      clearTimeout(updateBarHideTimer);
+      updateBarHideTimer = null;
+    }
+    var bar = $('globalUpdateBar');
+    var dot = $('globalUpdateDot');
+    var txt = $('globalUpdateText');
+    var actBtn = $('btnGlobalUpdateAction');
+    var closeBtn = $('btnGlobalUpdateClose');
+    if (!bar || !txt) return;
+
+    var tone = (opts && opts.tone) || '';
+    bar.className = 'global-update-bar' + (tone ? (' ' + tone) : '');
+    if (dot) {
+      var dotCls = 'brand-dot';
+      if (tone === 'is-ok') dotCls = 'brand-dot online';
+      else if (tone === 'is-err') dotCls = 'brand-dot err';
+      else if (tone === 'is-available') dotCls = 'brand-dot warn';
+      dot.className = dotCls;
+    }
+    var text = (opts && opts.text) || '';
+    txt.textContent = text;
+    txt.title = (opts && opts.title) || text;
+
+    if (actBtn) {
+      if (opts && opts.actionLabel) {
+        actBtn.textContent = opts.actionLabel;
+        actBtn.disabled = !!opts.actionDisabled;
+        actBtn.setAttribute('data-action', opts.actionType || 'apply');
+        actBtn.className = opts.actionPrimary === false ? 'btn btn-xs' : 'btn btn-xs btn-primary';
+      } else {
+        actBtn.className = 'btn btn-xs btn-primary hidden';
+        actBtn.disabled = false;
+      }
+    }
+    if (closeBtn) {
+      closeBtn.className = (opts && opts.hideClose) ? 'icon-btn global-update-close hidden' : 'icon-btn global-update-close';
+    }
+    if (opts && opts.autoHideMs > 0) {
+      updateBarHideTimer = setTimeout(function () {
+        if (state.updatePhase === 'idle') hideGlobalUpdateBar();
+      }, opts.autoHideMs);
+    }
+  }
+
+  async function triggerSelfUpdateApply() {
+    var btn = $('btnCheckUpdate');
     if (state.updatePhase === 'checking' || state.updatePhase === 'applying') {
       return;
     }
-    if (state.updatePhase === 'ready') {
-      state.updatePhase = 'applying';
+    state.updatePhase = 'applying';
+    if (btn) {
       btn.disabled = true;
-      btn.textContent = '正在下载并更新，请稍候...';
-      try {
-        var applyRes = await apiJSON('/api/update/apply', { method: 'POST' });
-        if (applyRes.ok) {
-          btn.textContent = '更新完成，正在自动重启...';
-          setTimeout(function () { window.location.reload(); }, 3500);
-        } else {
-          var errMsg = (applyRes.data && applyRes.data.error) ? applyRes.data.error : ('HTTP ' + applyRes.status);
-          state.updatePhase = 'ready';
-          btn.disabled = false;
-          btn.textContent = '更新失败（' + errMsg + '），点此重试';
-        }
-      } catch (_) {
-        // Process may already be restarting after atomic replace.
-        btn.textContent = '正在重启新版，请稍候...';
+      btn.textContent = '更新中...';
+    }
+    showGlobalUpdateBar({
+      tone: 'is-available',
+      text: '正在下载并校验更新，完成后自动重启...',
+      hideClose: true
+    });
+    try {
+      var applyRes = await apiJSON('/api/update/apply', { method: 'POST' });
+      if (applyRes.ok) {
+        if (btn) btn.textContent = '更新完成，正在自动重启...';
+        showGlobalUpdateBar({
+          tone: 'is-ok',
+          text: '更新完成，正在自动重启...',
+          hideClose: true
+        });
         setTimeout(function () { window.location.reload(); }, 3500);
+      } else {
+        var errMsg = (applyRes.data && applyRes.data.error) ? applyRes.data.error : ('HTTP ' + applyRes.status);
+        state.updatePhase = 'ready';
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '点此重试升级';
+        }
+        showGlobalUpdateBar({
+          tone: 'is-err',
+          text: '更新失败：' + errMsg,
+          title: '更新失败：' + errMsg,
+          actionLabel: '重试',
+          actionType: 'apply',
+          actionPrimary: false
+        });
       }
+    } catch (_) {
+      // Process may already be restarting after atomic replace.
+      if (btn) btn.textContent = '正在重启新版，请稍候...';
+      showGlobalUpdateBar({
+        tone: 'is-ok',
+        text: '正在重启新版，请稍候...',
+        hideClose: true
+      });
+      setTimeout(function () { window.location.reload(); }, 3500);
+    }
+  }
+
+  async function triggerSelfUpdateCheck() {
+    var btn = $('btnCheckUpdate');
+    if (state.updatePhase === 'checking' || state.updatePhase === 'applying') {
       return;
     }
-
     state.updatePhase = 'checking';
-    btn.disabled = true;
-    btn.textContent = '检查中...';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '检查中...';
+    }
+    showGlobalUpdateBar({
+      tone: '',
+      text: '正在检查更新...',
+      hideClose: true
+    });
     try {
       var res = await apiJSON('/api/update/check', { method: 'POST' });
       var upd = (res.data && res.data.status) ? res.data.status : (res.data || {});
       var hasUpdate = !!(upd.update_available || (res.data && res.data.has_update));
       var latestVer = upd.remote_version || (res.data && res.data.latest_version) || '';
+      var curVer = upd.current_version ? ('v' + upd.current_version.replace(/^v/i, '')) : ($('helperVersionPill') ? $('helperVersionPill').textContent.trim() : '');
       if (!res.ok) {
         var checkErr = (res.data && res.data.error) ? res.data.error : '检查失败';
         state.updatePhase = 'idle';
-        btn.disabled = false;
-        btn.textContent = '检查失败：' + checkErr;
-        setTimeout(function () {
-          if (state.updatePhase === 'idle') btn.textContent = '检查更新';
-        }, 4000);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '检查更新';
+        }
+        showGlobalUpdateBar({
+          tone: 'is-err',
+          text: '检查更新失败：' + checkErr,
+          title: '检查更新失败：' + checkErr,
+          actionLabel: '重试',
+          actionType: 'check',
+          actionPrimary: false
+        });
       } else if (hasUpdate) {
         state.updatePhase = 'ready';
         state.updateLatestVer = latestVer;
         var shortVer = (latestVer.split(' ')[0] || '新版').trim();
-        btn.disabled = false;
-        btn.textContent = '点此升级 ' + shortVer;
-        btn.title = '发现新版本 ' + latestVer + '，点击立即原地更新并重启';
+        if (shortVer && shortVer !== '新版' && shortVer.charAt(0) !== 'v' && shortVer.charAt(0) !== 'V') {
+          shortVer = 'v' + shortVer;
+        }
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '点此升级 ' + shortVer;
+          btn.title = '发现新版本 ' + latestVer + '，点击立即原地更新并重启';
+        }
+        showGlobalUpdateBar({
+          tone: 'is-available',
+          text: '发现新版本 ' + shortVer,
+          title: '发现新版本 ' + latestVer + '，点击右侧立即更新并重启',
+          actionLabel: '立即更新',
+          actionType: 'apply',
+          actionPrimary: true
+        });
       } else {
         state.updatePhase = 'idle';
-        btn.disabled = false;
-        btn.textContent = '已是最新版本';
-        setTimeout(function () {
-          if (state.updatePhase === 'idle') btn.textContent = '检查更新';
-        }, 3000);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '检查更新';
+        }
+        showGlobalUpdateBar({
+          tone: 'is-ok',
+          text: '当前已是最新版本' + (curVer ? (' (' + curVer + ')') : ''),
+          autoHideMs: 3500
+        });
       }
     } catch (_) {
       state.updatePhase = 'idle';
-      btn.disabled = false;
-      btn.textContent = '检查失败，请重试';
-      setTimeout(function () {
-        if (state.updatePhase === 'idle') btn.textContent = '检查更新';
-      }, 3000);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '检查更新';
+      }
+      showGlobalUpdateBar({
+        tone: 'is-err',
+        text: '检查更新失败，请检查网络后重试',
+        actionLabel: '重试',
+        actionType: 'check',
+        actionPrimary: false
+      });
     }
+  }
+
+  $('btnCheckUpdate').addEventListener('click', async function () {
+    if (state.updatePhase === 'checking' || state.updatePhase === 'applying') {
+      return;
+    }
+    if (state.updatePhase === 'ready') {
+      await triggerSelfUpdateApply();
+      return;
+    }
+    await triggerSelfUpdateCheck();
   });
+
+  if ($('btnGlobalUpdateAction')) {
+    $('btnGlobalUpdateAction').addEventListener('click', async function () {
+      var act = this.getAttribute('data-action') || 'apply';
+      if (act === 'check') {
+        await triggerSelfUpdateCheck();
+      } else {
+        await triggerSelfUpdateApply();
+      }
+    });
+  }
+
+  if ($('btnGlobalUpdateClose')) {
+    $('btnGlobalUpdateClose').addEventListener('click', function () {
+      hideGlobalUpdateBar();
+    });
+  }
 
   var tabNav = $('popoverTabNav');
   if (tabNav) {

@@ -164,8 +164,8 @@ func TestAwayAIPromptDismissEndpointAndPersistence(t *testing.T) {
 	defer app.Shutdown()
 
 	snap := app.StatusSnapshot()
-	if snap.Version != "1.3.5" {
-		t.Fatalf("expected AppVersion 1.3.5, got %q", snap.Version)
+	if snap.Version != "1.3.6" {
+		t.Fatalf("expected AppVersion 1.3.6, got %q", snap.Version)
 	}
 	if snap.OnCairnLAN {
 		t.Fatalf("expected on_cairn_lan=false when disconnected")
@@ -275,11 +275,11 @@ func TestWebPanelV134NoviceUXAndSingleSourceOfTruth(t *testing.T) {
 	// Tab 3 (Settings) MUST be the Single Source of Truth for CairnRoamingSvc maintenance controls.
 	for _, requiredInSettings := range []string{
 		`id="roamingServiceActionRow"`,
-		`id="roamingSvcStatusDot"`,
+		`roaming-svc-block`,
 		`id="roamingSvcStatusBadge"`,
 		`id="btnInstallRoamingSvc"`,
 		`id="btnUninstallRoamingSvc"`,
-		`停用并卸载`,
+		`卸载服务`,
 	} {
 		if !strings.Contains(settingsPane, requiredInSettings) {
 			t.Fatalf("Tab 3 (#paneSettings) missing required single-source-of-truth element %q", requiredInSettings)

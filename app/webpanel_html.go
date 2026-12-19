@@ -9,11 +9,13 @@ const panelBodyHTML = `<body>
         <span class="brand-title">成蹊电脑助手</span>
       </div>
       <div class="header-right">
-        <span class="pill conn-pill" id="headerConnPill" title="正在检测路由器连接状态">
-          <span class="brand-dot" id="headerOnlineDot"></span>
-          <span id="headerConnText">检测中</span>
-        </span>
-        <span class="pill role-pill" id="headerRolePill" title="当前设备配对权限">待配对</span>
+        <div class="header-status-pills">
+          <span class="pill conn-pill" id="headerConnPill" title="正在检测路由器连接状态">
+            <span class="brand-dot" id="headerOnlineDot"></span>
+            <span id="headerConnText">检测中</span>
+          </span>
+          <span class="pill role-pill" id="headerRolePill" title="当前设备配对权限">待配对</span>
+        </div>
         <button type="button" class="icon-btn" id="btnQuickTheme" title="切换外观主题（当前：跟随系统）" aria-label="切换外观主题">
           <svg id="quickThemeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"></circle>
@@ -308,18 +310,15 @@ const panelBodyHTML = `<body>
           </div>
           <span class="pill" id="busStatePill">未连接</span>
         </div>
-        <div class="toggle-row" id="roamingServiceActionRow" title="Windows 后台防抢跑护航服务（CairnRoamingSvc）：离家出差或电脑休眠唤醒时自动保护 AI 账号不直连泄露">
-          <div style="min-width:0;flex:1">
-            <div class="toggle-label roaming-svc-title">
-              <span class="row-dot" id="roamingSvcStatusDot"></span>
-              <span>出差防抢跑系统服务</span>
-              <span class="pill" id="roamingSvcStatusBadge">未开启</span>
-            </div>
-            <div class="toggle-desc" id="roamingSvcSettingsDesc">离家出差或休眠唤醒时自动保护 AI 账号不直连泄露</div>
+        <div class="toggle-row roaming-svc-block" id="roamingServiceActionRow" title="Windows 后台防抢跑护航服务（CairnRoamingSvc）：仅笔记本出差或休眠唤醒时需要，固定台式机无需开启">
+          <div class="roaming-svc-head">
+            <div class="toggle-label">出差防抢跑系统服务</div>
+            <span class="pill" id="roamingSvcStatusBadge">未开启</span>
           </div>
-          <div class="roaming-svc-right">
-            <button type="button" class="btn btn-xs btn-primary" id="btnInstallRoamingSvc" title="点击后在系统管理员授权弹窗中点「是」即可开启">开启</button>
-            <button type="button" class="btn btn-xs btn-ghost-danger hidden" id="btnUninstallRoamingSvc" title="停用并彻底清理 CairnRoamingSvc 系统服务与防火墙规则">停用并卸载</button>
+          <div class="toggle-desc roaming-svc-desc" id="roamingSvcSettingsDesc">仅笔记本出差或休眠唤醒时需要，固定台式机无需开启</div>
+          <div class="roaming-svc-actions">
+            <button type="button" class="btn btn-xs" id="btnInstallRoamingSvc" title="点击后在系统管理员授权弹窗中点「是」即可开启">按需开启</button>
+            <button type="button" class="btn btn-xs btn-subtle-danger hidden" id="btnUninstallRoamingSvc" title="停用并彻底清理 CairnRoamingSvc 系统服务与防火墙规则">卸载服务</button>
           </div>
         </div>
         <div class="toggle-row">
@@ -342,12 +341,22 @@ const panelBodyHTML = `<body>
       </section>
       </div>
     </div>
+    <div class="global-update-bar hidden" id="globalUpdateBar" role="status" aria-live="polite">
+      <div class="global-update-left">
+        <span class="brand-dot" id="globalUpdateDot"></span>
+        <span class="global-update-text" id="globalUpdateText">正在检查更新...</span>
+      </div>
+      <div class="global-update-actions">
+        <button type="button" class="btn btn-xs btn-primary hidden" id="btnGlobalUpdateAction">立即更新</button>
+        <button type="button" class="icon-btn global-update-close" id="btnGlobalUpdateClose" title="关闭提示" aria-label="关闭更新提示">×</button>
+      </div>
+    </div>
     <footer class="popover-footer" id="popoverFooter">
       <div class="footer-left">
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill">v1.3.5</span>
+        <span class="brand-ver" id="helperVersionPill">v1.3.6</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

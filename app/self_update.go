@@ -14,7 +14,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,18 +29,25 @@ const (
 	defaultSelfUpdateMinBytes      = int64(1 << 20) // 1 MB sanity floor to prevent corrupt/HTML downloads
 	defaultSelfUpdateMaxBytes      = int64(128 << 20)
 	defaultSelfUpdateZipPath       = "/api/client-downloads/CairnHelper-Windows-%E5%AE%8C%E6%95%B4%E7%BB%BF%E8%89%B2%E5%8C%85.zip"
+	DefaultGitHubLatestJSONURL     = "https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json"
 )
 
-// RouterHelperMeta mirrors GET /api/client-downloads/helper-meta on the router.
+// RouterHelperMeta mirrors GET /api/client-downloads/helper-meta on the router
+// as well as GitHub official latest.json manifest.
 type RouterHelperMeta struct {
-	OK          bool   `json:"ok"`
-	Available   bool   `json:"available"`
-	Filename    string `json:"filename,omitempty"`
-	Version     string `json:"version,omitempty"`
-	SHA256      string `json:"sha256,omitempty"`
-	SizeBytes   int64  `json:"size_bytes,omitempty"`
-	UpdatedAt   string `json:"updated_at,omitempty"`
-	DownloadURL string `json:"download_url,omitempty"`
+	OK             bool   `json:"ok"`
+	Available      bool   `json:"available"`
+	Filename       string `json:"filename,omitempty"`
+	Version        string `json:"version,omitempty"`
+	VersionDisplay string `json:"version_display,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	SizeBytes      int64  `json:"size_bytes,omitempty"`
+	ZipFilename    string `json:"zip_filename,omitempty"`
+	ZipSHA256      string `json:"zip_sha256,omitempty"`
+	ZipSizeBytes   int64  `json:"zip_size_bytes,omitempty"`
+	ZipDownloadURL string `json:"zip_download_url,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+	DownloadURL    string `json:"download_url,omitempty"`
 }
 
 // SelfUpdateStatus is the white-box status snapshot returned to the Web panel.
@@ -76,6 +85,8 @@ type SelfUpdateManager struct {
 	// Testable hooks
 	exePathFn          func() (string, error)
 	baseURLOvr         string
+	githubMetaURLOvr   string
+	currentVersionOvr  string
 	httpClient         *http.Client
 	minBinaryBytes     int64
 	verifyBinaryFn     func(ctx context.Context, binPath string) error
@@ -91,6 +102,7 @@ type SelfUpdateManager struct {
 	remoteAvailable  bool
 	remoteVersion    string
 	remoteSHA        string
+	remoteZipSHA     string
 	remoteSize       int64
 	remoteUpdatedAt  string
 	remoteDownload   string
@@ -118,6 +130,7 @@ func NewSelfUpdateManager(
 		getRoamingPort:     getRoamingPort,
 		onBalloon:          onBalloon,
 		exePathFn:          os.Executable,
+		githubMetaURLOvr:   strings.TrimSpace(os.Getenv("CAIRN_HELPER_UPDATE_URL")),
 		minBinaryBytes:     defaultSelfUpdateMinBytes,
 		verifyBinaryFn:     defaultVerifyHelperBinary,
 		launchBinaryFn:     defaultLaunchUpdatedHelper,
@@ -301,6 +314,158 @@ func CompareHelperSHA256(localSHA, remoteSHA string) bool {
 	return l != r
 }
 
+// parseSemver parses a semantic version string such as "v1.3.6", "1.3.6", or "v1.3.6 (1219-1318)".
+func parseSemver(raw string) ([3]int, bool) {
+	var out [3]int
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return out, false
+	}
+	if fields := strings.Fields(s); len(fields) > 0 {
+		s = fields[0]
+	}
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
+		s = s[:idx]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return out, false
+	}
+	for i, p := range parts {
+		if p == "" {
+			return out, false
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+// compareSemver compares two semantic versions.
+// Returns (1, true) if a > b, (-1, true) if a < b, (0, true) if a == b,
+// or (0, false) if either version cannot be parsed as semver.
+func compareSemver(a, b string) (int, bool) {
+	va, okA := parseSemver(a)
+	vb, okB := parseSemver(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	for i := 0; i < 3; i++ {
+		if va[i] > vb[i] {
+			return 1, true
+		}
+		if va[i] < vb[i] {
+			return -1, true
+		}
+	}
+	return 0, true
+}
+
+func (m *SelfUpdateManager) currentVersion() string {
+	m.mu.RLock()
+	ovr := strings.TrimSpace(m.currentVersionOvr)
+	m.mu.RUnlock()
+	if ovr != "" {
+		return ovr
+	}
+	return AppVersion
+}
+
+func (m *SelfUpdateManager) githubMetaURL() string {
+	m.mu.RLock()
+	ghOvr := strings.TrimSpace(m.githubMetaURLOvr)
+	baseOvr := strings.TrimSpace(m.baseURLOvr)
+	m.mu.RUnlock()
+	if ghOvr != "" {
+		if strings.EqualFold(ghOvr, "off") || strings.EqualFold(ghOvr, "disabled") {
+			return ""
+		}
+		return ghOvr
+	}
+	// When unit tests override baseURLOvr without setting githubMetaURLOvr, stay offline deterministic.
+	if baseOvr != "" {
+		return ""
+	}
+	return DefaultGitHubLatestJSONURL
+}
+
+func (m *SelfUpdateManager) allowedTestHost() string {
+	m.mu.RLock()
+	ghOvr := strings.TrimSpace(m.githubMetaURLOvr)
+	m.mu.RUnlock()
+	if ghOvr == "" || strings.EqualFold(ghOvr, "off") || strings.EqualFold(ghOvr, "disabled") {
+		return ""
+	}
+	u, err := url.Parse(ghOvr)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Host))
+}
+
+func isTrustedGitHubHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if idx := strings.LastIndex(h, ":"); idx > 0 && !strings.Contains(h, "]") {
+		h = h[:idx]
+	}
+	switch h {
+	case "github.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+		"raw.githubusercontent.com",
+		"codeload.github.com":
+		return true
+	default:
+		return false
+	}
+}
+
+// validateUpdateDownloadURL enforces strict SSRF protection on download & redirect targets.
+func validateUpdateDownloadURL(dlURL string, cand updateEndpointCandidate, allowedTestHost string) error {
+	u, err := url.Parse(strings.TrimSpace(dlURL))
+	if err != nil || u == nil || u.Host == "" {
+		return errors.New("更新下载地址无效")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("不支持的下载协议: %s", u.Scheme)
+	}
+	hostLower := strings.ToLower(strings.TrimSpace(u.Host))
+	if cand.source == "github" {
+		if allowedTestHost != "" && hostLower == strings.ToLower(strings.TrimSpace(allowedTestHost)) {
+			return nil
+		}
+		if scheme != "https" {
+			return errors.New("官方更新源仅允许 HTTPS 下载")
+		}
+		if !isTrustedGitHubHost(hostLower) {
+			return fmt.Errorf("拒绝从非受信任主机下载更新: %s", u.Host)
+		}
+		return nil
+	}
+	// Router direct / roaming source: must stay on the same scheme & host as cand.baseURL.
+	baseU, err := url.Parse(strings.TrimSpace(cand.baseURL))
+	if err != nil || baseU == nil || baseU.Host == "" {
+		return errors.New("路由器更新源地址无效")
+	}
+	if !strings.EqualFold(u.Scheme, baseU.Scheme) || !strings.EqualFold(u.Host, baseU.Host) {
+		return fmt.Errorf("拒绝从非当前路由器主机下载更新: %s", u.Host)
+	}
+	return nil
+}
+
+func isZipDownloadURL(dlURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(dlURL))
+	if err != nil || u == nil {
+		return strings.HasSuffix(strings.ToLower(strings.TrimSpace(dlURL)), ".zip")
+	}
+	return strings.HasSuffix(strings.ToLower(u.Path), ".zip")
+}
+
 func (m *SelfUpdateManager) StatusSnapshot() SelfUpdateStatus {
 	localSHA, _ := m.LocalSHA256()
 	m.mu.RLock()
@@ -446,45 +611,213 @@ func resolveSelfUpdateDownloadURL(cand updateEndpointCandidate, rawDownloadURL s
 	return dlURL
 }
 
-func (m *SelfUpdateManager) metaHTTPClient() *http.Client {
+func (m *SelfUpdateManager) redirectGuard(cand updateEndpointCandidate) func(req *http.Request, via []*http.Request) error {
+	testHost := m.allowedTestHost()
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("更新请求重定向次数过多")
+		}
+		if err := validateUpdateDownloadURL(req.URL.String(), cand, testHost); err != nil {
+			return err
+		}
+		// Never forward router bearer tokens across host changes.
+		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}
+}
+
+func (m *SelfUpdateManager) metaHTTPClient(cand updateEndpointCandidate) *http.Client {
 	m.mu.RLock()
 	hc := m.httpClient
 	m.mu.RUnlock()
+	var transport http.RoundTripper
+	timeout := 6 * time.Second
 	if hc != nil {
-		return hc
-	}
-	return &http.Client{
-		Timeout: 6 * time.Second,
-		Transport: &http.Transport{
+		transport = hc.Transport
+		if hc.Timeout > 0 {
+			timeout = hc.Timeout
+		}
+	} else {
+		transport = &http.Transport{
 			Proxy: nil,
 			DialContext: (&net.Dialer{
 				Timeout: 3 * time.Second,
 			}).DialContext,
-		},
+		}
+	}
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     transport,
+		CheckRedirect: m.redirectGuard(cand),
 	}
 }
 
-func (m *SelfUpdateManager) downloadHTTPClient() *http.Client {
+func (m *SelfUpdateManager) githubMetaHTTPClient(cand updateEndpointCandidate) *http.Client {
 	m.mu.RLock()
 	hc := m.httpClient
 	m.mu.RUnlock()
+	var transport http.RoundTripper
+	timeout := 8 * time.Second
 	if hc != nil {
-		return hc
+		transport = hc.Transport
+		if hc.Timeout > 0 {
+			timeout = hc.Timeout
+		}
+	} else {
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout: 5 * time.Second,
+			}).DialContext,
+		}
 	}
 	return &http.Client{
-		Timeout: 120 * time.Second,
-		Transport: &http.Transport{
-			Proxy: nil,
+		Timeout:       timeout,
+		Transport:     transport,
+		CheckRedirect: m.redirectGuard(cand),
+	}
+}
+
+func (m *SelfUpdateManager) downloadHTTPClient(cand updateEndpointCandidate) *http.Client {
+	m.mu.RLock()
+	hc := m.httpClient
+	m.mu.RUnlock()
+
+	var transport http.RoundTripper
+	timeout := 120 * time.Second
+	if hc != nil {
+		transport = hc.Transport
+		if hc.Timeout > 0 {
+			timeout = hc.Timeout
+		}
+	} else {
+		proxyFn := http.ProxyFromEnvironment
+		if cand.source != "github" {
+			proxyFn = nil
+		}
+		transport = &http.Transport{
+			Proxy: proxyFn,
 			DialContext: (&net.Dialer{
 				Timeout: 8 * time.Second,
 			}).DialContext,
-		},
+		}
+	}
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     transport,
+		CheckRedirect: m.redirectGuard(cand),
+	}
+}
+
+func (m *SelfUpdateManager) fetchGitHubMeta(ctx context.Context) (RouterHelperMeta, updateEndpointCandidate, error) {
+	metaURL := m.githubMetaURL()
+	if metaURL == "" {
+		return RouterHelperMeta{}, updateEndpointCandidate{}, errors.New("GitHub 官方更新源未启用")
+	}
+	cand := updateEndpointCandidate{baseURL: "", source: "github"}
+	if err := validateUpdateDownloadURL(metaURL, cand, m.allowedTestHost()); err != nil {
+		return RouterHelperMeta{}, updateEndpointCandidate{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
+	if err != nil {
+		return RouterHelperMeta{}, updateEndpointCandidate{}, err
+	}
+	req.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, m.currentVersion()))
+	resp, err := m.githubMetaHTTPClient(cand).Do(req)
+	if err != nil {
+		return RouterHelperMeta{}, updateEndpointCandidate{}, fmt.Errorf("连接 GitHub 官方源失败: %w", err)
+	}
+	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	resp.Body.Close()
+	if rErr != nil {
+		return RouterHelperMeta{}, updateEndpointCandidate{}, fmt.Errorf("读取 GitHub 官方源响应失败: %w", rErr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return RouterHelperMeta{}, updateEndpointCandidate{}, fmt.Errorf("GitHub 官方源返回 HTTP %d", resp.StatusCode)
+	}
+	var meta RouterHelperMeta
+	if err := json.Unmarshal(body, &meta); err != nil {
+		return RouterHelperMeta{}, updateEndpointCandidate{}, fmt.Errorf("解析 GitHub 官方清单失败: %w", err)
+	}
+	if strings.TrimSpace(meta.DownloadURL) == "" && strings.TrimSpace(meta.ZipDownloadURL) != "" {
+		meta.DownloadURL = strings.TrimSpace(meta.ZipDownloadURL)
+	}
+	if !meta.Available && strings.TrimSpace(meta.Version) != "" && strings.TrimSpace(meta.DownloadURL) != "" {
+		meta.Available = true
+	}
+	if !meta.Available {
+		return RouterHelperMeta{}, updateEndpointCandidate{}, errors.New("GitHub 官方源暂无可用安装包")
+	}
+	return meta, cand, nil
+}
+
+// fetchBestUpdateMeta queries both the router LAN/roaming source and the GitHub official manifest in parallel,
+// selecting the higher semantic version (or falling back to whichever source is available).
+func (m *SelfUpdateManager) fetchBestUpdateMeta(ctx context.Context) (RouterHelperMeta, updateEndpointCandidate, error) {
+	ghEnabled := m.githubMetaURL() != ""
+
+	var (
+		routerMeta RouterHelperMeta
+		routerCand updateEndpointCandidate
+		routerErr  error
+
+		ghMeta RouterHelperMeta
+		ghCand updateEndpointCandidate
+		ghErr  error
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		routerMeta, routerCand, routerErr = m.fetchRouterMeta(ctx)
+	}()
+	if ghEnabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ghMeta, ghCand, ghErr = m.fetchGitHubMeta(ctx)
+		}()
+	} else {
+		ghErr = errors.New("GitHub 官方源未启用")
+	}
+	wg.Wait()
+
+	routerReady := routerErr == nil && routerMeta.Available
+	ghReady := ghErr == nil && ghMeta.Available
+
+	switch {
+	case routerReady && ghReady:
+		if cmp, ok := compareSemver(ghMeta.Version, routerMeta.Version); ok {
+			if cmp > 0 {
+				return ghMeta, ghCand, nil
+			}
+			return routerMeta, routerCand, nil
+		}
+		// Router version is non-semver (e.g., build timestamp); prefer GitHub if it is strictly newer than current.
+		if cmpCur, okCur := compareSemver(ghMeta.Version, m.currentVersion()); okCur && cmpCur > 0 {
+			return ghMeta, ghCand, nil
+		}
+		return routerMeta, routerCand, nil
+	case ghReady:
+		return ghMeta, ghCand, nil
+	case routerReady:
+		return routerMeta, routerCand, nil
+	case routerErr == nil:
+		// Router responded OK with Available=false and GitHub failed/disabled.
+		return routerMeta, routerCand, nil
+	default:
+		if ghEnabled && ghErr != nil {
+			return RouterHelperMeta{}, updateEndpointCandidate{}, fmt.Errorf("检查更新失败（内网源：%v；官方源：%v）", routerErr, ghErr)
+		}
+		return RouterHelperMeta{}, updateEndpointCandidate{}, routerErr
 	}
 }
 
 func (m *SelfUpdateManager) fetchRouterMeta(ctx context.Context) (RouterHelperMeta, updateEndpointCandidate, error) {
 	cands := m.candidateEndpoints()
-	client := m.metaHTTPClient()
 	var lastErr error
 	for _, cand := range cands {
 		metaURL := cand.baseURL + "/api/client-downloads/helper-meta"
@@ -496,7 +829,7 @@ func (m *SelfUpdateManager) fetchRouterMeta(ctx context.Context) (RouterHelperMe
 		if cand.token != "" {
 			req.Header.Set("Authorization", "Bearer "+cand.token)
 		}
-		resp, err := client.Do(req)
+		resp, err := m.metaHTTPClient(cand).Do(req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -528,7 +861,7 @@ func (m *SelfUpdateManager) fetchRouterMeta(ctx context.Context) (RouterHelperMe
 	return RouterHelperMeta{}, updateEndpointCandidate{}, lastErr
 }
 
-// CheckForUpdate queries the router for helper-meta and compares SHA-256 with the running binary.
+// CheckForUpdate queries both router and GitHub official manifest and determines whether an update is available.
 func (m *SelfUpdateManager) CheckForUpdate(ctx context.Context, manual bool) (SelfUpdateStatus, error) {
 	m.mu.Lock()
 	m.checking = true
@@ -544,7 +877,7 @@ func (m *SelfUpdateManager) CheckForUpdate(ctx context.Context, manual bool) (Se
 	}()
 
 	localSHA, shaErr := m.LocalSHA256()
-	meta, cand, err := m.fetchRouterMeta(ctx)
+	meta, cand, err := m.fetchBestUpdateMeta(ctx)
 	now := time.Now()
 	if err != nil {
 		m.mu.Lock()
@@ -554,8 +887,31 @@ func (m *SelfUpdateManager) CheckForUpdate(ctx context.Context, manual bool) (Se
 		return m.StatusSnapshot(), err
 	}
 
-	hasUpdate := meta.Available && shaErr == nil && CompareHelperSHA256(localSHA, meta.SHA256)
+	curVer := m.currentVersion()
 	remoteSHA := strings.ToLower(strings.TrimSpace(meta.SHA256))
+	remoteZipSHA := strings.ToLower(strings.TrimSpace(meta.ZipSHA256))
+	var hasUpdate bool
+	if meta.Available {
+		if cand.source == "github" {
+			// Strict semver comparison for GitHub official source to prevent rebuild-SHA update loops.
+			if cmp, ok := compareSemver(meta.Version, curVer); ok && cmp > 0 {
+				hasUpdate = true
+			}
+		} else {
+			if cmp, ok := compareSemver(meta.Version, curVer); ok {
+				if cmp > 0 {
+					hasUpdate = shaErr != nil || remoteSHA == "" || CompareHelperSHA256(localSHA, remoteSHA)
+				} else if cmp == 0 {
+					hasUpdate = shaErr == nil && CompareHelperSHA256(localSHA, remoteSHA)
+				} else {
+					// Never downgrade when router holds an older version.
+					hasUpdate = false
+				}
+			} else {
+				hasUpdate = shaErr == nil && CompareHelperSHA256(localSHA, remoteSHA)
+			}
+		}
+	}
 
 	var shouldNotify bool
 	var balloonFn func(string, string)
@@ -566,14 +922,19 @@ func (m *SelfUpdateManager) CheckForUpdate(ctx context.Context, manual bool) (Se
 	m.remoteAvailable = meta.Available
 	m.remoteVersion = strings.TrimSpace(meta.Version)
 	m.remoteSHA = remoteSHA
+	m.remoteZipSHA = remoteZipSHA
 	m.remoteSize = meta.SizeBytes
 	m.remoteUpdatedAt = strings.TrimSpace(meta.UpdatedAt)
 	m.remoteDownload = strings.TrimSpace(meta.DownloadURL)
 	m.remoteBaseURL = cand.baseURL
 	m.remoteSource = cand.source
 	m.updateAvailable = hasUpdate
-	if hasUpdate && remoteSHA != "" && m.notifiedSHA != remoteSHA {
-		m.notifiedSHA = remoteSHA
+	notifyKey := remoteSHA
+	if notifyKey == "" {
+		notifyKey = strings.TrimSpace(meta.Version)
+	}
+	if hasUpdate && notifyKey != "" && m.notifiedSHA != notifyKey {
+		m.notifiedSHA = notifyKey
 		shouldNotify = true
 		balloonFn = m.onBalloon
 	}
@@ -585,7 +946,8 @@ func (m *SelfUpdateManager) CheckForUpdate(ctx context.Context, manual bool) (Se
 	return m.StatusSnapshot(), nil
 }
 
-// ApplySelfUpdate downloads the router's CairnHelper.exe, verifies its size/SHA-256/--version,
+// ApplySelfUpdate downloads the latest CairnHelper (direct exe or zip bundle from router/GitHub),
+// verifies URL trust, zip SHA-256 (if applicable), ZipSlip safety, exe size/SHA-256/--version,
 // atomically swaps the running binary, releases the single-instance lock, launches the new binary,
 // and requests graceful shutdown of the old process.
 func (m *SelfUpdateManager) ApplySelfUpdate(ctx context.Context) error {
@@ -616,15 +978,26 @@ func (m *SelfUpdateManager) ApplySelfUpdate(ctx context.Context) error {
 		return m.failUpdate(fmt.Errorf("无法定位当前程序路径: %w", err))
 	}
 
-	meta, cand, err := m.fetchRouterMeta(ctx)
+	meta, cand, err := m.fetchBestUpdateMeta(ctx)
 	if err != nil {
-		return m.failUpdate(fmt.Errorf("获取路由器最新版本信息失败: %w", err))
+		return m.failUpdate(fmt.Errorf("获取最新版本信息失败: %w", err))
 	}
 	if !meta.Available || strings.TrimSpace(meta.SHA256) == "" {
-		return m.failUpdate(errors.New("路由器尚未放置可下载的 CairnHelper.exe"))
+		return m.failUpdate(errors.New("更新源尚未提供可下载的 CairnHelper.exe"))
 	}
 
-	dlURL := resolveSelfUpdateDownloadURL(cand, meta.DownloadURL)
+	var dlURL string
+	if cand.source == "github" {
+		dlURL = strings.TrimSpace(meta.DownloadURL)
+		if dlURL == "" {
+			dlURL = strings.TrimSpace(meta.ZipDownloadURL)
+		}
+	} else {
+		dlURL = resolveSelfUpdateDownloadURL(cand, meta.DownloadURL)
+	}
+	if err := validateUpdateDownloadURL(dlURL, cand, m.allowedTestHost()); err != nil {
+		return m.failUpdate(err)
+	}
 
 	newPath := exePath + ".new"
 	zipTmpPath := exePath + ".bundle.zip.tmp"
@@ -636,23 +1009,63 @@ func (m *SelfUpdateManager) ApplySelfUpdate(ctx context.Context) error {
 	var downloadedSHA string
 	usedZipBundle := false
 
-	zipURL := cand.baseURL + defaultSelfUpdateZipPath
-	if zipSize, _, zErr := m.downloadUpdateBinary(ctx, zipURL, cand.token, zipTmpPath); zErr == nil && zipSize > 0 {
-		if exeSz, exeSHA, exErr := extractExeFromBundleZip(zipTmpPath, newPath); exErr == nil {
+	if cand.source == "github" {
+		if isZipDownloadURL(dlURL) {
+			zipSize, zipSHA, zErr := m.downloadUpdateBinary(ctx, cand, dlURL, "", zipTmpPath)
+			if zErr != nil {
+				return m.failUpdate(zErr)
+			}
+			if zipSize <= 0 {
+				return m.failUpdate(errors.New("下载的更新压缩包为空"))
+			}
+			if wantZipSHA := strings.TrimSpace(meta.ZipSHA256); wantZipSHA != "" && !strings.EqualFold(zipSHA, wantZipSHA) {
+				return m.failUpdate(fmt.Errorf("更新压缩包 SHA-256 校验不匹配（期望 %s，实际 %s），已中止替换", wantZipSHA, zipSHA))
+			}
+			exeSz, exeSHA, exErr := extractExeFromBundleZip(zipTmpPath, newPath)
+			if exErr != nil {
+				_ = os.Remove(newPath)
+				return m.failUpdate(fmt.Errorf("解压更新包失败: %w", exErr))
+			}
 			downloadedSize = exeSz
 			downloadedSHA = exeSHA
 			usedZipBundle = true
 		} else {
-			_ = os.Remove(newPath)
+			var dlErr error
+			downloadedSize, downloadedSHA, dlErr = m.downloadUpdateBinary(ctx, cand, dlURL, "", newPath)
+			if dlErr != nil {
+				_ = os.Remove(newPath)
+				return m.failUpdate(dlErr)
+			}
 		}
-	}
+	} else {
+		zipURL := cand.baseURL + defaultSelfUpdateZipPath
+		if isZipDownloadURL(dlURL) {
+			zipURL = dlURL
+		}
+		if zipSize, zipSHA, zErr := m.downloadUpdateBinary(ctx, cand, zipURL, cand.token, zipTmpPath); zErr == nil && zipSize > 0 {
+			wantZipSHA := strings.TrimSpace(meta.ZipSHA256)
+			if wantZipSHA != "" && !strings.EqualFold(zipSHA, wantZipSHA) {
+				return m.failUpdate(fmt.Errorf("更新压缩包 SHA-256 校验不匹配（期望 %s，实际 %s），已中止替换", wantZipSHA, zipSHA))
+			}
+			if exeSz, exeSHA, exErr := extractExeFromBundleZip(zipTmpPath, newPath); exErr == nil {
+				downloadedSize = exeSz
+				downloadedSHA = exeSHA
+				usedZipBundle = true
+			} else {
+				_ = os.Remove(newPath)
+			}
+		}
 
-	if !usedZipBundle {
-		var dlErr error
-		downloadedSize, downloadedSHA, dlErr = m.downloadUpdateBinary(ctx, dlURL, cand.token, newPath)
-		if dlErr != nil {
-			_ = os.Remove(newPath)
-			return m.failUpdate(dlErr)
+		if !usedZipBundle {
+			if isZipDownloadURL(dlURL) {
+				return m.failUpdate(errors.New("下载或解压更新压缩包失败"))
+			}
+			var dlErr error
+			downloadedSize, downloadedSHA, dlErr = m.downloadUpdateBinary(ctx, cand, dlURL, cand.token, newPath)
+			if dlErr != nil {
+				_ = os.Remove(newPath)
+				return m.failUpdate(dlErr)
+			}
 		}
 	}
 
@@ -734,21 +1147,25 @@ func (m *SelfUpdateManager) failUpdate(err error) error {
 	return err
 }
 
-func (m *SelfUpdateManager) downloadUpdateBinary(ctx context.Context, dlURL, token, destPath string) (int64, string, error) {
+func (m *SelfUpdateManager) downloadUpdateBinary(ctx context.Context, cand updateEndpointCandidate, dlURL, token, destPath string) (int64, string, error) {
+	if err := validateUpdateDownloadURL(dlURL, cand, m.allowedTestHost()); err != nil {
+		return 0, "", err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return 0, "", fmt.Errorf("构造下载请求失败: %w", err)
 	}
-	if token != "" {
+	req.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, m.currentVersion()))
+	if token != "" && cand.source != "github" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := m.downloadHTTPClient().Do(req)
+	resp, err := m.downloadHTTPClient(cand).Do(req)
 	if err != nil {
 		return 0, "", fmt.Errorf("下载新版失败: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, "", fmt.Errorf("下载新版失败：路由器返回 HTTP %d", resp.StatusCode)
+		return 0, "", fmt.Errorf("下载新版失败：更新源返回 HTTP %d", resp.StatusCode)
 	}
 
 	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
@@ -827,8 +1244,29 @@ func defaultLaunchUpdatedHelper(exePath string) error {
 	return nil
 }
 
+// isZipEntryPathSafe guards against ZipSlip path traversal and absolute/drive paths.
+func isZipEntryPathSafe(entryName string) bool {
+	if strings.TrimSpace(entryName) == "" {
+		return false
+	}
+	if strings.Contains(entryName, ":") || strings.HasPrefix(entryName, "/") || strings.HasPrefix(entryName, "\\") {
+		return false
+	}
+	norm := strings.ReplaceAll(entryName, "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	cleaned := path.Clean(norm)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return false
+	}
+	return true
+}
+
 // extractExeFromBundleZip locates CairnHelper.exe inside the downloaded green bundle zip,
-// extracts it to destPath, and returns its byte size and lowercase SHA-256 hex digest.
+// validates ZipSlip safety, extracts it to destPath, and returns its byte size and lowercase SHA-256 hex digest.
 func extractExeFromBundleZip(zipPath, destPath string) (int64, string, error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -837,12 +1275,21 @@ func extractExeFromBundleZip(zipPath, destPath string) (int64, string, error) {
 	defer zr.Close()
 
 	for _, f := range zr.File {
+		if !isZipEntryPathSafe(f.Name) {
+			return 0, "", fmt.Errorf("zip 包含非法路径条目，已拒绝解压: %q", f.Name)
+		}
+	}
+
+	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
 		}
-		base := filepath.Base(strings.ReplaceAll(f.Name, "\\", "/"))
+		base := path.Base(strings.ReplaceAll(f.Name, "\\", "/"))
 		if !strings.EqualFold(base, "CairnHelper.exe") {
 			continue
+		}
+		if f.UncompressedSize64 > uint64(defaultSelfUpdateMaxBytes) {
+			return 0, "", errors.New("zip 内 CairnHelper.exe 声明体积超过安全上限")
 		}
 		rc, err := f.Open()
 		if err != nil {
@@ -881,10 +1328,10 @@ func syncCompanionFilesFromBundleZip(zipPath, targetDir string) error {
 	defer zr.Close()
 
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
+		if f.FileInfo().IsDir() || !isZipEntryPathSafe(f.Name) {
 			continue
 		}
-		base := filepath.Base(strings.ReplaceAll(f.Name, "\\", "/"))
+		base := path.Base(strings.ReplaceAll(f.Name, "\\", "/"))
 		var destName string
 		var overwrite bool
 		var perm os.FileMode = 0644

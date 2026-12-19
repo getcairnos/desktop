@@ -68,6 +68,7 @@ const (
 	mfGrayed    = 0x00000001
 	mfDisabled  = 0x00000002
 	mfChecked   = 0x00000008
+	mfPopup     = 0x00000010
 
 	tpmRightButton = 0x0002
 	tpmBottomAlign = 0x0020
@@ -417,68 +418,83 @@ func (t *TrayManager) showContextMenu() {
 	defer procDestroyMenu.Call(hMenu)
 
 	statusHeader := st.StatusLine
+	if !st.Connected && strings.HasPrefix(statusHeader, "○ 未连接成蹊路由器") {
+		statusHeader = "○ 未连接成蹊路由器"
+	}
 	verLabel := FormatAppVersionDisplay()
 	if verLabel != "" && !strings.Contains(statusHeader, verLabel) {
 		statusHeader = statusHeader + " · " + verLabel
 	}
 	appendMenuItem(hMenu, mfString|mfGrayed|mfDisabled, 0, statusHeader)
 	appendMenuItem(hMenu, mfSeparator, 0, "")
-	appendMenuItem(hMenu, mfString, menuIDOpenPanel, "打开成蹊电脑助手面板")
-	appendMenuItem(hMenu, mfString, menuIDOpenAIDrawer, "打开 AI 诊断")
-	appendMenuItem(hMenu, mfString, menuIDQuickDiag, "一键全链路体检")
+	appendMenuItem(hMenu, mfString, menuIDOpenPanel, "打开主面板")
+	appendMenuItem(hMenu, mfString, menuIDOpenAIDrawer, "AI 诊断")
+	appendMenuItem(hMenu, mfString, menuIDQuickDiag, "一键本机体检")
+	if !st.Connected {
+		appendMenuItem(hMenu, mfString, menuIDQuickPair, "一键连接成蹊路由器")
+	}
 
 	shownRouters := st.SavedRouters
 	if len(shownRouters) > maxTraySavedRouters {
 		shownRouters = shownRouters[:maxTraySavedRouters]
 	}
-	if len(shownRouters) > 1 {
-		appendMenuItem(hMenu, mfSeparator, 0, "")
-		for i, r := range shownRouters {
-			rFlags := uint32(mfString)
-			if r.Active {
-				rFlags |= mfChecked
-			}
-			appendMenuItem(hMenu, rFlags, uintptr(menuIDRouterBase+i), formatTrayRouterMenuLabel(r))
+
+	// Build collapsed "更多工具" submenu (DestroyMenu on parent hMenu recursively frees hMoreMenu).
+	hMoreMenu, _, _ := procCreatePopupMenu.Call()
+	if hMoreMenu != 0 {
+		splitMode := NormalizeRoamingSplitMode(st.RoamingSplitMode)
+		aiFocusFlags := uint32(mfString)
+		if splitMode == RoamingSplitModeAIFocus {
+			aiFocusFlags |= mfChecked
 		}
+		appendMenuItem(hMoreMenu, aiFocusFlags, menuIDSplitAIFocus, "AI 专注护航")
+
+		allOverseasFlags := uint32(mfString)
+		if splitMode == RoamingSplitModeAllOverseas {
+			allOverseasFlags |= mfChecked
+		}
+		appendMenuItem(hMoreMenu, allOverseasFlags, menuIDSplitAllOverseas, "全海外回连")
+
+		roamSvcFlags := uint32(mfString)
+		roamSvcLabel := "开启出差防抢跑护航服务"
+		if st.RoamingServiceRunning {
+			roamSvcFlags |= mfChecked
+			roamSvcLabel = "出差防抢跑护航服务（运行中 · 点击停用）"
+		} else if st.RoamingServiceInstalled {
+			roamSvcLabel = "重新启动出差防抢跑护航服务"
+		}
+		appendMenuItem(hMoreMenu, roamSvcFlags, menuIDRoamingSvcToggle, roamSvcLabel)
+
+		if len(shownRouters) > 1 {
+			appendMenuItem(hMoreMenu, mfSeparator, 0, "")
+			for i, r := range shownRouters {
+				rFlags := uint32(mfString)
+				if r.Active {
+					rFlags |= mfChecked
+				}
+				appendMenuItem(hMoreMenu, rFlags, uintptr(menuIDRouterBase+i), formatTrayRouterMenuLabel(r))
+			}
+		}
+
+		appendMenuItem(hMoreMenu, mfSeparator, 0, "")
+		appendMenuItem(hMoreMenu, mfString, menuIDSyncMcp, "同步本机 AI 工具 MCP")
+
+		muteFlags := uint32(mfString)
+		if st.MuteNotifications {
+			muteFlags |= mfChecked
+		}
+		appendMenuItem(hMoreMenu, muteFlags, menuIDMuteNotif, "免打扰模式")
+
+		appendMenuItem(hMoreMenu, mfSeparator, 0, "")
+		appendMenuItem(hMoreMenu, mfString, menuIDEnvDomestic, "切回国内办公环境（北京时间+中文）")
+		appendMenuItem(hMoreMenu, mfString, menuIDEnvOverseasStd, "对齐海外标准环境（同步时区·保中文）")
+		appendMenuItem(hMoreMenu, mfString, menuIDEnvOverseasDeep, "对齐海外深度环境（同步时区+系统语言）")
+
+		appendMenuItem(hMenu, mfSeparator, 0, "")
+		appendMenuItem(hMenu, mfString|mfPopup, hMoreMenu, "更多工具")
 	}
 
 	appendMenuItem(hMenu, mfSeparator, 0, "")
-	splitMode := NormalizeRoamingSplitMode(st.RoamingSplitMode)
-	aiFocusFlags := uint32(mfString)
-	if splitMode == RoamingSplitModeAIFocus {
-		aiFocusFlags |= mfChecked
-	}
-	appendMenuItem(hMenu, aiFocusFlags, menuIDSplitAIFocus, "护航模式：AI 专注护航")
-
-	allOverseasFlags := uint32(mfString)
-	if splitMode == RoamingSplitModeAllOverseas {
-		allOverseasFlags |= mfChecked
-	}
-	appendMenuItem(hMenu, allOverseasFlags, menuIDSplitAllOverseas, "护航模式：全海外回连")
-
-	roamSvcFlags := uint32(mfString)
-	roamSvcLabel := "开启出差防抢跑护航服务"
-	if st.RoamingServiceRunning {
-		roamSvcFlags |= mfChecked
-		roamSvcLabel = "防抢跑护航服务（运行中 · 点击停用）"
-	} else if st.RoamingServiceInstalled {
-		roamSvcLabel = "修复/启动出差防抢跑护航服务"
-	}
-	appendMenuItem(hMenu, roamSvcFlags, menuIDRoamingSvcToggle, roamSvcLabel)
-	appendMenuItem(hMenu, mfSeparator, 0, "")
-	appendMenuItem(hMenu, mfString, menuIDQuickPair, "一键连接成蹊路由器")
-	appendMenuItem(hMenu, mfString, menuIDSyncMcp, "同步本机 AI 工具 MCP")
-	appendMenuItem(hMenu, mfSeparator, 0, "")
-	appendMenuItem(hMenu, mfString, menuIDEnvOverseasStd, "对齐海外标准环境（同步时区·保中文）")
-	appendMenuItem(hMenu, mfString, menuIDEnvDomestic, "切回国内办公环境（北京时间+中文系统）")
-	appendMenuItem(hMenu, mfString, menuIDEnvOverseasDeep, "对齐海外深度环境（同步时区+系统语言）")
-	appendMenuItem(hMenu, mfSeparator, 0, "")
-
-	muteFlags := uint32(mfString)
-	if st.MuteNotifications {
-		muteFlags |= mfChecked
-	}
-	appendMenuItem(hMenu, muteFlags, menuIDMuteNotif, "桌面弹窗免打扰")
 
 	autoFlags := uint32(mfString)
 	if st.AutoStart {
@@ -486,12 +502,11 @@ func (t *TrayManager) showContextMenu() {
 	}
 	appendMenuItem(hMenu, autoFlags, menuIDAutoStart, "开机自动启动")
 
-	routerLabel := "打开成蹊路由器后台"
+	routerLabel := "打开路由器管理后台"
 	if st.RouterIP != "" {
-		routerLabel = "打开成蹊路由器后台 (" + st.RouterIP + ")"
+		routerLabel = "打开路由器管理后台 (" + st.RouterIP + ")"
 	}
 	appendMenuItem(hMenu, mfString, menuIDOpenRouter, routerLabel)
-	appendMenuItem(hMenu, mfSeparator, 0, "")
 	appendMenuItem(hMenu, mfString, menuIDExit, "退出")
 
 	var pt winPoint

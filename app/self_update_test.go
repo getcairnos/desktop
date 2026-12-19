@@ -367,6 +367,8 @@ func TestSelfUpdateAwayFromHomePrioritizesUnifiedEntry(t *testing.T) {
 		nil,
 	)
 	mgr.SetActiveEntryResolver(func() string { return roamSrv.URL })
+	mgr.githubMetaURLOvr = "off"
+	mgr.currentVersionOvr = "1.2.6"
 	mgr.exePathFn = func() (string, error) { return exePath, nil }
 	mgr.minBinaryBytes = 10
 	mgr.verifyBinaryFn = func(ctx context.Context, binPath string) error { return nil }
@@ -450,6 +452,8 @@ func TestSelfUpdateFallbackToRoamingPortWhenDirectFails(t *testing.T) {
 		func() int { return roamPort },
 		nil,
 	)
+	mgr.githubMetaURLOvr = "off"
+	mgr.currentVersionOvr = "1.2.6"
 	mgr.exePathFn = func() (string, error) { return exePath, nil }
 
 	st, err := mgr.CheckForUpdate(context.Background(), true)
@@ -561,5 +565,323 @@ func TestSelfUpdateSucceedsWhenLegacyOldBackupIsLocked(t *testing.T) {
 	// New CairnHelper.exe must remain intact.
 	if gotAfter, err := os.ReadFile(exePath); err != nil || string(gotAfter) != string(newContent) {
 		t.Fatalf("CairnHelper.exe should remain intact after cleanup, err=%v", err)
+	}
+}
+
+func TestCompareSemver(t *testing.T) {
+	cases := []struct {
+		a, b    string
+		wantCmp int
+		wantOK  bool
+	}{
+		{"v1.3.6", "1.3.5", 1, true},
+		{"1.3.6", "v1.3.5 (1219-1318)", 1, true},
+		{"v1.3.5", "1.3.5", 0, true},
+		{"v1.3.5 (1219-1318)", "1.3.5", 0, true},
+		{"v1.3.4", "1.3.5", -1, true},
+		{"v2.0", "1.9.9", 1, true},
+		{"20261215-2330", "1.3.5", 0, false},
+		{"", "1.3.5", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := compareSemver(tc.a, tc.b)
+		if ok != tc.wantOK || got != tc.wantCmp {
+			t.Fatalf("compareSemver(%q, %q) = (%d, %v), want (%d, %v)", tc.a, tc.b, got, ok, tc.wantCmp, tc.wantOK)
+		}
+	}
+}
+
+func TestSelfUpdateFallbackToGitHubWhenRouter404AndPreventLoop(t *testing.T) {
+	tmpDir := t.TempDir()
+	exePath := filepath.Join(tmpDir, "CairnHelper.exe")
+	if err := os.WriteFile(exePath, []byte("local-helper-1.3.5"), 0755); err != nil {
+		t.Fatalf("write exe: %v", err)
+	}
+	diffSum := sha256.Sum256([]byte("remote-helper-different-build-machine"))
+	diffSHA := hex.EncodeToString(diffSum[:])
+
+	var routerMode atomic.Int32 // 0=404, 1=older v1.3.5
+	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if routerMode.Load() == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(RouterHelperMeta{
+			OK:          true,
+			Available:   true,
+			Version:     "v1.3.5",
+			SHA256:      diffSHA,
+			DownloadURL: "/api/client-downloads/CairnHelper.exe",
+		})
+	}))
+	defer routerSrv.Close()
+
+	var ghVersion atomic.Value
+	ghVersion.Store("v1.3.6")
+	var ghSrv *httptest.Server
+	ghSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ver := ghVersion.Load().(string)
+		_ = json.NewEncoder(w).Encode(RouterHelperMeta{
+			OK:             true,
+			Available:      true,
+			Filename:       "CairnHelper.exe",
+			Version:        ver,
+			VersionDisplay: ver + " (1219-1400)",
+			SHA256:         diffSHA,
+			SizeBytes:      14346752,
+			DownloadURL:    ghSrv.URL + "/releases/CairnHelper-" + ver + "-windows-amd64.zip",
+			UpdatedAt:      "2026-12-19T14:00:00Z",
+		})
+	}))
+	defer ghSrv.Close()
+
+	mgr := NewSelfUpdateManager(nil, nil, nil)
+	mgr.exePathFn = func() (string, error) { return exePath, nil }
+	mgr.baseURLOvr = routerSrv.URL
+	mgr.githubMetaURLOvr = ghSrv.URL + "/latest.json"
+	mgr.currentVersionOvr = "1.3.5"
+
+	// 1. Router 404 -> falls back to GitHub latest.json (v1.3.6 > 1.3.5) => update available
+	st, err := mgr.CheckForUpdate(context.Background(), true)
+	if err != nil {
+		t.Fatalf("CheckForUpdate fallback to GitHub failed: %v", err)
+	}
+	if !st.UpdateAvailable || st.RemoteSource != "github" || st.RemoteVersion != "v1.3.6" {
+		t.Fatalf("expected github v1.3.6 update, got %+v", st)
+	}
+
+	// 2. Router serves older v1.3.5 while GitHub serves v1.3.6 -> picks higher GitHub source
+	routerMode.Store(1)
+	st, err = mgr.CheckForUpdate(context.Background(), true)
+	if err != nil {
+		t.Fatalf("CheckForUpdate dual-source failed: %v", err)
+	}
+	if !st.UpdateAvailable || st.RemoteSource != "github" || st.RemoteVersion != "v1.3.6" {
+		t.Fatalf("expected GitHub source to win over older router v1.3.5, got %+v", st)
+	}
+
+	// 3. Same semver v1.3.5 on GitHub with different SHA -> must NOT trigger update loop
+	routerMode.Store(0)
+	ghVersion.Store("v1.3.5")
+	st, err = mgr.CheckForUpdate(context.Background(), true)
+	if err != nil {
+		t.Fatalf("CheckForUpdate same semver failed: %v", err)
+	}
+	if st.UpdateAvailable {
+		t.Fatalf("expected UpdateAvailable=false when GitHub semver equals current version (anti-loop), got %+v", st)
+	}
+
+	// 4. Older semver v1.3.4 on GitHub -> must NOT downgrade
+	ghVersion.Store("v1.3.4")
+	st, err = mgr.CheckForUpdate(context.Background(), true)
+	if err != nil {
+		t.Fatalf("CheckForUpdate older semver failed: %v", err)
+	}
+	if st.UpdateAvailable {
+		t.Fatalf("expected UpdateAvailable=false when GitHub semver is older, got %+v", st)
+	}
+}
+
+func TestSelfUpdateGitHubZipDualSHA256AndAtomicReplace(t *testing.T) {
+	tmpDir := t.TempDir()
+	exePath := filepath.Join(tmpDir, "CairnHelper.exe")
+	origExe := []byte("old-local-helper-v1.3.5")
+	if err := os.WriteFile(exePath, origExe, 0755); err != nil {
+		t.Fatalf("write exe: %v", err)
+	}
+
+	newExe := []byte("new-github-release-helper-v1.3.6-verified-binary-payload")
+	newDoc := []byte("<html><body>v1.3.6 guide</body></html>")
+	exeSum := sha256.Sum256(newExe)
+	exeSHA := hex.EncodeToString(exeSum[:])
+	zipBytes := buildTestBundleZip(t, newExe, newDoc)
+	zipSum := sha256.Sum256(zipBytes)
+	zipSHA := hex.EncodeToString(zipSum[:])
+
+	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer routerSrv.Close()
+
+	var ghSrv *httptest.Server
+	ghSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest.json":
+			_ = json.NewEncoder(w).Encode(RouterHelperMeta{
+				OK:             true,
+				Available:      true,
+				Filename:       "CairnHelper.exe",
+				Version:        "v1.3.6",
+				SHA256:         exeSHA,
+				SizeBytes:      int64(len(newExe)),
+				ZipFilename:    "CairnHelper-v1.3.6-windows-amd64.zip",
+				ZipSHA256:      zipSHA,
+				ZipSizeBytes:   int64(len(zipBytes)),
+				DownloadURL:    ghSrv.URL + "/releases/download/v1.3.6/CairnHelper-v1.3.6-windows-amd64.zip",
+				ZipDownloadURL: ghSrv.URL + "/releases/download/v1.3.6/CairnHelper-v1.3.6-windows-amd64.zip",
+			})
+		case "/releases/download/v1.3.6/CairnHelper-v1.3.6-windows-amd64.zip":
+			_, _ = w.Write(zipBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghSrv.Close()
+
+	var releaseCalled, launchCalled, exitCalled int32
+	mgr := NewSelfUpdateManager(nil, nil, nil)
+	mgr.exePathFn = func() (string, error) { return exePath, nil }
+	mgr.baseURLOvr = routerSrv.URL
+	mgr.githubMetaURLOvr = ghSrv.URL + "/latest.json"
+	mgr.currentVersionOvr = "1.3.5"
+	mgr.minBinaryBytes = 10
+	mgr.verifyBinaryFn = func(ctx context.Context, binPath string) error { return nil }
+	mgr.reloadRoamingSvcFn = func(ctx context.Context) error { return nil }
+	mgr.launchBinaryFn = func(binPath string) error {
+		atomic.AddInt32(&launchCalled, 1)
+		return nil
+	}
+	mgr.SetLifecycleHooks(
+		func() { atomic.AddInt32(&releaseCalled, 1) },
+		func() { atomic.AddInt32(&exitCalled, 1) },
+	)
+
+	if err := mgr.ApplySelfUpdate(context.Background()); err != nil {
+		t.Fatalf("ApplySelfUpdate via GitHub zip failed: %v", err)
+	}
+	gotExe, err := os.ReadFile(exePath)
+	if err != nil || string(gotExe) != string(newExe) {
+		t.Fatalf("swapped exe mismatch: got %q err=%v", string(gotExe), err)
+	}
+	if atomic.LoadInt32(&releaseCalled) != 1 || atomic.LoadInt32(&launchCalled) != 1 {
+		t.Fatalf("expected release=1 launch=1, got %d/%d", releaseCalled, launchCalled)
+	}
+}
+
+func TestSelfUpdateGitHubZipRejectsBadSHAs(t *testing.T) {
+	tmpDir := t.TempDir()
+	exePath := filepath.Join(tmpDir, "CairnHelper.exe")
+	origExe := []byte("original-helper-payload")
+	if err := os.WriteFile(exePath, origExe, 0755); err != nil {
+		t.Fatalf("write exe: %v", err)
+	}
+
+	newExe := []byte("new-helper-inside-zip-payload")
+	exeSum := sha256.Sum256(newExe)
+	zipBytes := buildTestBundleZip(t, newExe, nil)
+	zipSum := sha256.Sum256(zipBytes)
+
+	var badMode atomic.Int32 // 1 = bad zip_sha256, 2 = bad exe_sha256
+	var ghSrv *httptest.Server
+	ghSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest.json":
+			wantZip := hex.EncodeToString(zipSum[:])
+			wantExe := hex.EncodeToString(exeSum[:])
+			if badMode.Load() == 1 {
+				wantZip = strings.Repeat("0", 64)
+			} else if badMode.Load() == 2 {
+				wantExe = strings.Repeat("f", 64)
+			}
+			_ = json.NewEncoder(w).Encode(RouterHelperMeta{
+				OK:          true,
+				Available:   true,
+				Version:     "v1.3.6",
+				SHA256:      wantExe,
+				ZipSHA256:   wantZip,
+				DownloadURL: ghSrv.URL + "/CairnHelper-v1.3.6-windows-amd64.zip",
+			})
+		case "/CairnHelper-v1.3.6-windows-amd64.zip":
+			_, _ = w.Write(zipBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghSrv.Close()
+
+	routerSrv := httptest.NewServer(http.NotFoundHandler())
+	defer routerSrv.Close()
+
+	mgr := NewSelfUpdateManager(nil, nil, nil)
+	mgr.exePathFn = func() (string, error) { return exePath, nil }
+	mgr.baseURLOvr = routerSrv.URL
+	mgr.githubMetaURLOvr = ghSrv.URL + "/latest.json"
+	mgr.minBinaryBytes = 8
+	mgr.verifyBinaryFn = func(ctx context.Context, binPath string) error { return nil }
+	mgr.launchBinaryFn = func(binPath string) error {
+		t.Fatalf("launchBinaryFn must not be called on SHA mismatch")
+		return nil
+	}
+
+	// 1. Bad zip_sha256 rejected
+	badMode.Store(1)
+	if err := mgr.ApplySelfUpdate(context.Background()); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("expected zip SHA-256 mismatch error, got: %v", err)
+	}
+
+	// 2. Bad exe_sha256 rejected
+	badMode.Store(2)
+	if err := mgr.ApplySelfUpdate(context.Background()); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("expected exe SHA-256 mismatch error, got: %v", err)
+	}
+
+	got, _ := os.ReadFile(exePath)
+	if string(got) != string(origExe) {
+		t.Fatalf("original exe must remain untouched after rejected updates")
+	}
+}
+
+func TestSelfUpdateSecuritySSRFAndZipSlip(t *testing.T) {
+	ghCand := updateEndpointCandidate{source: "github"}
+	if err := validateUpdateDownloadURL("https://github.com/getcairnos/desktop/releases/download/v1.3.6/app.zip", ghCand, ""); err != nil {
+		t.Fatalf("trusted github.com URL should pass: %v", err)
+	}
+	if err := validateUpdateDownloadURL("https://objects.githubusercontent.com/some/path/app.zip", ghCand, ""); err != nil {
+		t.Fatalf("trusted objects.githubusercontent.com URL should pass: %v", err)
+	}
+	if err := validateUpdateDownloadURL("https://evil.example.com/app.zip", ghCand, ""); err == nil {
+		t.Fatalf("untrusted external host must be rejected")
+	}
+	if err := validateUpdateDownloadURL("http://github.com/getcairnos/desktop/app.zip", ghCand, ""); err == nil {
+		t.Fatalf("plain HTTP on GitHub source must be rejected")
+	}
+
+	routerCand := updateEndpointCandidate{baseURL: "http://192.168.101.1", source: "direct"}
+	if err := validateUpdateDownloadURL("http://192.168.101.2/CairnHelper.exe", routerCand, ""); err == nil {
+		t.Fatalf("router source pointing to different host must be rejected")
+	}
+
+	// ZipSlip test
+	tmpDir := t.TempDir()
+	evilZip := filepath.Join(tmpDir, "evil.zip")
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("../CairnHelper.exe")
+	if err != nil {
+		t.Fatalf("create zip entry: %v", err)
+	}
+	_, _ = w.Write([]byte("evil-payload"))
+	_ = zw.Close()
+	if err := os.WriteFile(evilZip, buf.Bytes(), 0644); err != nil {
+		t.Fatalf("write evil zip: %v", err)
+	}
+	if _, _, err := extractExeFromBundleZip(evilZip, filepath.Join(tmpDir, "out.exe")); err == nil || !strings.Contains(err.Error(), "非法路径") {
+		t.Fatalf("expected ZipSlip rejection error, got: %v", err)
+	}
+
+	// Metadata redirect SSRF test: redirect to untrusted external host must be blocked.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example.com/latest.json", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	mgr := NewSelfUpdateManager(nil, nil, nil)
+	mgr.baseURLOvr = redirSrv.URL
+	mgr.githubMetaURLOvr = redirSrv.URL + "/latest.json"
+	if _, _, err := mgr.fetchGitHubMeta(context.Background()); err == nil || !strings.Contains(err.Error(), "非受信任主机") {
+		t.Fatalf("expected GitHub meta SSRF redirect rejection, got: %v", err)
+	}
+	if _, _, err := mgr.fetchRouterMeta(context.Background()); err == nil || !strings.Contains(err.Error(), "非当前路由器主机") {
+		t.Fatalf("expected Router meta SSRF redirect rejection, got: %v", err)
 	}
 }
