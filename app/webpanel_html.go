@@ -5,26 +5,7 @@ const panelBodyHTML = `<body>
   <main class="popover-shell" id="trayPopoverShell">
     <header class="popover-header">
       <div class="brand-row">
-        <svg class="brand-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="22" height="22" fill="none" aria-hidden="true">
-          <rect width="512" height="512" rx="112" fill="#0A0E1C"/>
-          <defs>
-            <linearGradient id="tb-fg" gradientUnits="userSpaceOnUse" x1="64.4" y1="0" x2="447.6" y2="0">
-              <stop offset="0" stop-color="#35E3D6"/>
-              <stop offset="1" stop-color="#3B82FF"/>
-            </linearGradient>
-          </defs>
-          <g stroke="url(#tb-fg)">
-            <path d="M 225.7 71.6 A 60.7 60.7 0 0 1 286.3 71.6 L 400.5 137.6 A 60.7 60.7 0 0 1 430.8 190.1 L 430.8 321.9 A 60.7 60.7 0 0 1 400.5 374.4 L 286.3 440.4 A 60.7 60.7 0 0 1 225.7 440.4 L 111.5 374.4 A 60.7 60.7 0 0 1 81.2 321.9 L 81.2 190.1 A 60.7 60.7 0 0 1 111.5 137.5 Z" fill="none" stroke-width="35.0" stroke-linejoin="round"/>
-            <path d="M 167.4 155.1 L 228.2 181.8 L 228.2 268.4 L 167.4 295.1 Z" fill="url(#tb-fg)" stroke="none"/>
-            <path d="M 344.6 155.1 L 283.8 181.8 L 283.8 268.4 L 344.6 295.1 Z" fill="url(#tb-fg)" stroke="none"/>
-          </g>
-          <g>
-            <circle cx="256.0" cy="243.6" r="19.6" fill="url(#tb-fg)"/>
-            <circle cx="256.0" cy="361.8" r="18.5" fill="url(#tb-fg)"/>
-            <circle cx="199.3" cy="342.4" r="18.5" fill="url(#tb-fg)"/>
-            <circle cx="312.7" cy="342.4" r="18.5" fill="url(#tb-fg)"/>
-          </g>
-        </svg>
+        <img class="brand-logo" id="brandLogoImg" src="/favicon.png?v=cairn2" alt="成蹊" width="22" height="22">
         <span class="brand-title">成蹊电脑助手</span>
       </div>
       <div class="header-right">
@@ -52,19 +33,142 @@ const panelBodyHTML = `<body>
     </nav>
 
     <div class="popover-body">
-      <!-- Tab 1: 连接（防风控告警 + 核心本机状态 + 异地组网 + 当前路由器与配对 + 异地漫游） -->
+      <!-- Tab 1: 连接（防风控按需告警 + 当前连接 + 出差漫游护航，默认 2 卡一屏全览免下拉） -->
       <div class="tab-pane" id="paneConnect" data-pane="connect" role="tabpanel" aria-labelledby="btnTabConnect">
-      <!-- 0. 可交互防风控告警卡（无告警时默认 hidden 零占位） -->
-      <section class="section-card anti-risk-card hidden" id="popoverAntiRiskCard" aria-live="polite">
-        <div class="section-head">
-          <span class="section-title">防风控安全提醒</span>
-          <span class="pill err" id="antiRiskCountPill">0 项</span>
+      <!-- 0. 单行紧凑防风控告警条（无告警时默认 hidden 零占位，点击查看处理弹出壳内抽屉） -->
+      <div class="anti-risk-banner hidden" id="popoverAntiRiskCard" role="status" aria-live="polite">
+        <div class="anti-risk-banner-left">
+          <span class="brand-dot err" id="antiRiskBannerDot"></span>
+          <span class="anti-risk-banner-text" id="antiRiskBannerText">防风控提醒 · 0 项</span>
         </div>
-        <div class="anti-risk-list" id="antiRiskList"></div>
-        <div class="msg-hint" id="antiRiskHint"></div>
+        <button type="button" class="btn btn-xs anti-risk-banner-btn" id="btnOpenRiskDrawer">查看处理</button>
+      </div>
+
+      <!-- 1. 当前连接（路由器状态 + 算力共享 + 防抢跑护航） -->
+      <section class="section-card" id="popoverRouterCard">
+        <div class="section-head">
+          <div class="section-head-title">
+            <span class="section-title">当前连接</span>
+            <span class="pill" id="routerOnlinePill">检测中</span>
+          </div>
+          <button type="button" class="btn btn-xs" id="btnTogglePairBox">切换/接入</button>
+        </div>
+        <div class="router-line">
+          <div style="min-width:0;flex:1">
+            <div class="router-name" id="routerDisplayName">成蹊路由器</div>
+            <div class="router-sub" id="routerStatusSub">正在检测连接状态...</div>
+          </div>
+        </div>
+
+        <div class="roaming-svc-row" id="roamingServiceActionRow" title="算力共享状态与 Windows 后台防抢跑护航服务（CairnRoamingSvc）：离家出差或电脑休眠唤醒时自动保护 AI 账号不直连泄露">
+          <div class="roaming-svc-left">
+            <span class="rl-meta" id="rlComputeBadge" title="本机算力共享状态">算力：检测中</span>
+            <span class="status-sep">·</span>
+            <span class="row-dot" id="roamingSvcStatusDot"></span>
+            <span class="roaming-svc-label">防抢跑护航</span>
+            <span class="pill" id="roamingSvcStatusBadge">未开启</span>
+          </div>
+          <div class="roaming-svc-right">
+            <button type="button" class="btn btn-xs btn-primary" id="btnInstallRoamingSvc" title="点击后在系统管理员授权弹窗中点「是」即可开启">开启</button>
+            <button type="button" class="btn btn-xs btn-ghost-danger hidden" id="btnUninstallRoamingSvc" title="停用并彻底清理 CairnRoamingSvc 系统服务与防火墙规则">停用清理</button>
+          </div>
+        </div>
+
+        <div class="compact-list hidden" id="savedRoutersList"></div>
+
+        <div class="pair-box hidden" id="pairDrawerCard">
+          <div class="discover-row hidden" id="pairDiscoverRow"></div>
+          <div class="input-row">
+            <input type="text" id="pairRouterIpInput" placeholder="路由器地址（如 192.168.101.1 或粘贴完整配对串）">
+            <button type="button" class="btn btn-primary" id="btnPairStart">请求连接</button>
+          </div>
+          <div class="input-row">
+            <input type="text" id="pairCodeInput" placeholder="输入或粘贴配对码（如 ABCD-EFGH）" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn" id="btnPairCodeClaim">配对码绑定</button>
+          </div>
+          <div class="msg-hint" id="pairHintText"></div>
+        </div>
       </section>
 
-      <!-- 1. 核心本机状态卡（5 枚等高 22px 语义胶囊 + 点击展开紧凑处置条 + 34px 快捷操作栏） -->
+      <!-- 2. 出差漫游与异地回连（统一收口异地组网与漫游接入码） -->
+      <section class="section-card" id="popoverRoamingCard">
+        <div class="section-head">
+          <div class="section-head-title">
+            <span class="section-title">出差漫游护航</span>
+            <span class="pill" id="roamingStatePill">待命</span>
+          </div>
+          <button type="button" class="btn btn-xs" id="btnToggleUcDrawer" title="向管理员获取接入码或 6 位配对码即可接入，无需路由器后台权限">+ 粘贴接入码</button>
+        </div>
+        <div class="roaming-card-tip" title="向管理员获取接入码或 6 位配对码即可接入，无需路由器后台权限">向管理员获取接入码或配对码即可接入，无需后台权限</div>
+
+        <!-- 已绑定异地组网节点时才紧凑展示，未绑定时隐藏不占屏 -->
+        <div class="rl-bound-wrap hidden" id="popoverRemoteLanCard">
+          <div class="compact-list" id="rlRoutersList"></div>
+          <div class="rl-mode-bar" id="rlTrafficRow">
+            <span class="rl-mode-label">流量模式</span>
+            <div class="seg-group" role="group" aria-label="流量模式">
+              <button type="button" class="seg-btn active" id="btnRlModeLan" data-rl-mode="lan">仅连内网</button>
+              <button type="button" class="seg-btn" id="btnRlModeExit" data-rl-mode="exit">走该路由出口</button>
+            </div>
+          </div>
+          <div class="rl-quick-wrap hidden" id="rlQuickServicesSection">
+            <div class="rl-quick-title" id="rlQuickServicesTitle">快捷直达</div>
+            <div class="rl-quick-grid" id="rlQuickServicesList"></div>
+          </div>
+        </div>
+
+        <div class="toggle-row">
+          <div style="min-width:0;flex:1">
+            <div class="toggle-label">离家自动回家漫游</div>
+            <div class="toggle-desc" id="roamingServiceSub" title="开启后离家自动建立加密通道连回家中路由器">出差护航服务待命</div>
+          </div>
+          <label class="switch" title="开启或关闭离家自动回家漫游（未开启护航服务时将自动触发系统授权）">
+            <input type="checkbox" id="chkRoamingAuto">
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="toggle-row">
+          <div style="min-width:0;flex:1">
+            <div class="toggle-label" id="roamingSplitLabel">分流策略：AI 专注护航</div>
+            <div class="toggle-desc" id="roamingSplitDesc" title="默认仅 AI 客户端与高风控生态回连自家路由，国内与普通流量直连省家宽；开启可切全海外回连">仅 AI 与高风控生态回连自家路由，国内直连省家宽</div>
+          </div>
+          <label class="switch" title="切换 AI 专注护航（默认）或全海外回连">
+            <input type="checkbox" id="chkRoamingAllOverseas">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="repair-bar hidden" id="roamingGuardAlert">
+          <span class="repair-bar-text" id="roamingGuardAlertText"></span>
+        </div>
+        <div class="pair-box hidden" id="ucCodeDrawer">
+          <div class="input-row">
+            <input type="text" id="ucCodeInput" placeholder="粘贴 cairn-roam:// 回家漫游接入码">
+            <button type="button" class="btn btn-primary" id="btnApplyUniversalCode">快速连入</button>
+          </div>
+          <div class="rl-pair-toggle-row">
+            <span class="pill hidden" id="rlStatusPill">未绑定</span>
+            <button type="button" class="footer-link" id="btnToggleRlPair">或使用 6 位组网配对码绑定 ▾</button>
+          </div>
+          <div class="pair-box hidden" id="rlPairDrawer">
+            <div class="discover-row hidden" id="rlDiscoverRow"></div>
+            <div class="input-row">
+              <input type="text" id="rlPairRouterUrlInput" placeholder="路由器地址（如 http://192.168.101.1）" value="http://192.168.101.1">
+            </div>
+            <div class="input-row">
+              <input type="text" id="rlPairCodeInput" placeholder="输入或粘贴 6 位配对码 / 配对串">
+              <button type="button" class="btn btn-primary" id="btnRlPairSubmit">绑定</button>
+            </div>
+          </div>
+        </div>
+        <div class="msg-hint" id="ucHintText"></div>
+        <div class="msg-hint" id="rlHintText"></div>
+      </section>
+      </div>
+
+      <!-- Tab 2: 设备与引擎（本机运行状态 + 在线设备 + 本机 AI 引擎） -->
+      <div class="tab-pane" id="paneDevices" data-pane="devices" role="tabpanel" aria-labelledby="btnTabDevices">
+      <!-- 2.0 核心本机状态卡（5 枚等高 22px 语义胶囊 + 点击展开紧凑处置条 + 34px 快捷操作栏） -->
       <section class="section-card" id="popoverLocalStatusCard">
         <div class="section-head">
           <span class="section-title">本机运行状态</span>
@@ -100,136 +204,6 @@ const panelBodyHTML = `<body>
         <div class="msg-hint" id="localStatusHint"></div>
       </section>
 
-      <!-- 2. 异地组网（多路由单点切换 + 流量模式 + 快捷直达） -->
-      <section class="section-card" id="popoverRemoteLanCard">
-        <div class="section-head">
-          <span class="section-title">异地组网</span>
-          <span class="pill" id="rlStatusPill">未绑定</span>
-        </div>
-
-        <div class="compact-list" id="rlRoutersList">
-          <div class="router-sub">点击下方「+ 绑定新路由器」输入 6 位配对码即可接入</div>
-        </div>
-
-        <div class="rl-mode-bar" id="rlTrafficRow">
-          <span class="rl-mode-label">流量模式</span>
-          <div class="seg-group" role="group" aria-label="流量模式">
-            <button type="button" class="seg-btn active" id="btnRlModeLan" data-rl-mode="lan">仅连内网</button>
-            <button type="button" class="seg-btn" id="btnRlModeExit" data-rl-mode="exit">走该路由出口</button>
-          </div>
-        </div>
-
-        <div class="rl-quick-wrap hidden" id="rlQuickServicesSection">
-          <div class="rl-quick-title" id="rlQuickServicesTitle">快捷直达</div>
-          <div class="rl-quick-grid" id="rlQuickServicesList"></div>
-        </div>
-
-        <div class="rl-foot-row">
-          <button type="button" class="btn btn-xs" id="btnToggleRlPair">+ 绑定新路由器</button>
-          <span class="rl-meta" id="rlComputeBadge">算力共享：检测中</span>
-        </div>
-
-        <div class="pair-box hidden" id="rlPairDrawer">
-          <div class="input-row">
-            <input type="text" id="rlPairRouterUrlInput" placeholder="路由器地址（如 http://192.168.101.1）" value="http://192.168.101.1">
-          </div>
-          <div class="input-row">
-            <input type="text" id="rlPairCodeInput" maxlength="8" placeholder="输入 6 位组网配对码">
-            <button type="button" class="btn btn-primary" id="btnRlPairSubmit">绑定</button>
-          </div>
-        </div>
-        <div class="msg-hint" id="rlHintText"></div>
-      </section>
-
-      <!-- 3. 当前路由器与配对状态 -->
-      <section class="section-card" id="popoverRouterCard">
-        <div class="section-head">
-          <span class="section-title">当前路由器与配对</span>
-          <span class="pill" id="routerOnlinePill">检测中</span>
-        </div>
-        <div class="router-line">
-          <div style="min-width:0">
-            <div class="router-name" id="routerDisplayName">成蹊路由器</div>
-            <div class="router-sub" id="routerStatusSub">正在检测连接状态...</div>
-          </div>
-          <button type="button" class="btn btn-sm" id="btnTogglePairBox">+ 添加路由器</button>
-        </div>
-
-        <div class="compact-list hidden" id="savedRoutersList"></div>
-
-        <div class="pair-box hidden" id="pairDrawerCard">
-          <div class="input-row">
-            <input type="text" id="pairRouterIpInput" placeholder="路由器地址（如 192.168.101.1）">
-            <button type="button" class="btn btn-primary" id="btnPairStart">一键请求连接</button>
-          </div>
-          <div class="input-row">
-            <input type="text" id="pairCodeInput" maxlength="9" placeholder="输入 8 位配对码，如 ABCD-EFGH" autocomplete="off" spellcheck="false">
-            <button type="button" class="btn" id="btnPairCodeClaim">配对码绑定</button>
-          </div>
-          <div class="msg-hint" id="pairHintText"></div>
-        </div>
-      </section>
-
-      <!-- 4. 异地漫游与统一接入码 -->
-      <section class="section-card" id="popoverRoamingCard">
-        <div class="section-head">
-          <span class="section-title">异地漫游与接入码</span>
-          <div class="section-head-actions">
-            <span class="pill" id="roamingStatePill">待命</span>
-            <button type="button" class="btn btn-xs" id="btnToggleUcDrawer">+ 粘贴接入码</button>
-          </div>
-        </div>
-        <div class="toggle-row">
-          <div style="min-width:0">
-            <div class="toggle-label">离家自动回家漫游</div>
-            <div class="toggle-desc" id="roamingServiceSub">出差护航服务待命</div>
-          </div>
-          <label class="switch" title="开启或关闭离家自动回家漫游">
-            <input type="checkbox" id="chkRoamingAuto">
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="toggle-row">
-          <div style="min-width:0">
-            <div class="toggle-label" id="roamingSplitLabel">分流策略：AI 专注护航</div>
-            <div class="toggle-desc" id="roamingSplitDesc">默认仅 AI 客户端与高风控生态回连自家路由，国内与普通流量直连省家宽；开启可切全海外回连</div>
-          </div>
-          <label class="switch" title="切换 AI 专注护航（默认）或全海外回连">
-            <input type="checkbox" id="chkRoamingAllOverseas">
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="roaming-svc-box" id="roamingServiceActionRow" title="Windows 后台护航服务：CairnRoamingSvc">
-          <div class="roaming-svc-head">
-            <span class="row-dot" id="roamingSvcStatusDot"></span>
-            <span class="roaming-svc-title">出差防抢跑护航服务</span>
-            <span class="pill" id="roamingSvcStatusBadge">未开启</span>
-          </div>
-          <div class="toggle-desc" id="roamingSvcActionDesc">无需输入任何命令，点一下并在系统弹窗点「是」即可自动开启</div>
-          <div class="roaming-svc-actions">
-            <button type="button" class="btn btn-sm btn-primary" id="btnInstallRoamingSvc">开启护航服务（点一下并允许授权）</button>
-            <button type="button" class="btn btn-sm btn-ghost-danger hidden" id="btnUninstallRoamingSvc">停用并清理护航服务</button>
-          </div>
-        </div>
-        <div class="repair-bar hidden" id="roamingGuardAlert">
-          <span class="repair-bar-text" id="roamingGuardAlertText"></span>
-        </div>
-        <div class="repair-bar hidden" id="roamingRepairBar">
-          <span class="repair-bar-text" id="roamingRepairText">护航服务待恢复，点一下即可自动拉起</span>
-          <button type="button" class="btn btn-xs btn-warn" id="btnRepairRoamingSvc">一键启动/修复服务</button>
-        </div>
-        <div class="pair-box hidden" id="ucCodeDrawer">
-          <div class="input-row">
-            <input type="text" id="ucCodeInput" placeholder="粘贴 cairn-roam:// 回家漫游接入码">
-            <button type="button" class="btn btn-primary" id="btnApplyUniversalCode">快速连入</button>
-          </div>
-        </div>
-        <div class="msg-hint" id="ucHintText"></div>
-      </section>
-      </div>
-
-      <!-- Tab 2: 设备与引擎（在线设备 + 本机 AI 引擎） -->
-      <div class="tab-pane" id="paneDevices" data-pane="devices" role="tabpanel" aria-labelledby="btnTabDevices">
       <!-- 2.5 在线设备（统一节点 + 按能力渲染操作） -->
       <section class="section-card" id="popoverLanDevicesCard">
         <div class="section-head">
@@ -329,18 +303,30 @@ const panelBodyHTML = `<body>
       <div class="footer-meta">
         <span id="hostIdentityText">本机静默桥接</span>
         <div class="footer-right">
-          <span class="brand-ver" id="helperVersionPill">v1.0.0</span>
+          <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
+          <span class="status-sep" id="adminLinkSep">·</span>
+          <span class="brand-ver" id="helperVersionPill">v1.3.0</span>
           <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
         </div>
       </div>
       </div>
     </div>
-
-    <!-- 常驻吸底主按钮：打开路由器管理后台 -->
-    <footer class="popover-sticky-footer" id="popoverStickyFooter">
-      <button type="button" class="btn btn-cta" id="btnOpenRouterAdmin">打开路由器管理后台 ↗</button>
-    </footer>
-
+    <!-- 防风控安全提醒处理抽屉（壳内覆盖层，默认 hidden，点击顶部单行告警条“查看处理”展开） -->
+    <section class="ai-drawer risk-drawer hidden" id="riskAlertDrawer" role="dialog" aria-modal="true" aria-labelledby="riskDrawerTitle">
+      <header class="ai-drawer-head">
+        <div class="ai-drawer-title-row">
+          <span class="section-title" id="riskDrawerTitle">防风控安全提醒（0 项）</span>
+          <span class="pill err" id="antiRiskCountPill">0 项</span>
+        </div>
+        <div class="section-head-actions">
+          <button type="button" class="icon-btn" id="btnCloseRiskDrawer" title="关闭（Esc）" aria-label="关闭防风控安全提醒">×</button>
+        </div>
+      </header>
+      <div class="risk-drawer-body">
+        <div class="anti-risk-list" id="antiRiskList"></div>
+        <div class="msg-hint" id="antiRiskHint"></div>
+      </div>
+    </section>
     <!-- P1-2: 成蹊 AI 助手多模态流式诊断抽屉（默认 hidden，不撑爆主屏） -->
     <section class="ai-drawer hidden" id="aiDiagDrawer" aria-label="成蹊 AI 诊断助手">
       <header class="ai-drawer-head">

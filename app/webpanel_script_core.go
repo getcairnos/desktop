@@ -26,6 +26,7 @@ const panelScriptHTML = `<script>
     statusSnap: null,
     repairSnap: null,
     antiRiskSnap: null,
+    riskDrawerOpen: false,
     feedSnap: null,
     selectedStatusPill: '',
     lastDoctorLatencyMs: 0,
@@ -36,7 +37,9 @@ const panelScriptHTML = `<script>
     aiSending: false,
     aiAttachments: [],
     aiMessages: [],
-    roamingSvcBusy: false
+    roamingSvcBusy: false,
+    roamingSvcInstalled: false,
+    roamingSvcRunning: false
   };
 
   var THEME_ICONS = {
@@ -120,6 +123,8 @@ const panelScriptHTML = `<script>
   function handleSafeJump(url) {
     if (!url) return;
     if (url.charAt(0) === '#') {
+      if (state.riskDrawerOpen) closeRiskDrawer();
+      if (state.aiOpen) closeAIDrawer();
       setActiveTab('connect', true);
       var target = document.getElementById(url.slice(1));
       if (target && target.scrollIntoView) {
@@ -296,9 +301,10 @@ const panelScriptHTML = `<script>
     if (busSt === 'connected') {
       subText = snap.bus_detail || '已安全连接至成蹊路由器';
     } else {
-      subText = snap.pair_message || snap.bus_detail || (state.paired ? '已配对，等待链路就绪' : '请先与路由器完成配对');
+      subText = snap.pair_message || snap.bus_detail || (state.paired ? '已配对，等待链路就绪' : '输入管理员提供的 6 位配对码或接入码即可接入');
     }
     $('routerStatusSub').textContent = subText;
+    $('routerStatusSub').title = subText;
 
     var busDetail = $('busDetailText');
     if (busDetail) {
@@ -314,13 +320,17 @@ const panelScriptHTML = `<script>
     renderSavedRouters(snap.saved_routers || []);
 
     var pairBox = $('pairDrawerCard');
-    var showPair = !state.paired || busSt === 'auth_expired' || state.pairExpandedManual;
+    var showPair = (!state.paired && !snap.pairing && busSt !== 'connecting') || busSt === 'auth_expired' || state.pairExpandedManual;
     if (pairBox) {
+      var wasHidden = pairBox.classList.contains('hidden');
       pairBox.className = showPair ? 'pair-box' : 'pair-box hidden';
+      if (showPair && wasHidden) {
+        discoverLanRoutersInto($('pairDiscoverRow'), $('pairRouterIpInput'), false);
+      }
     }
     var toggleBtn = $('btnTogglePairBox');
     if (toggleBtn) {
-      toggleBtn.textContent = showPair ? '收起' : '+ 添加路由器';
+      toggleBtn.textContent = showPair ? '收起' : '切换/接入';
     }
 
     var chkAuto = $('chkAutoStart');
@@ -328,27 +338,72 @@ const panelScriptHTML = `<script>
     var chkMute = $('chkMuteNotif');
     if (chkMute) chkMute.checked = !!snap.mute_notifications;
 
+    var adminBtn = $('btnOpenRouterAdmin');
+    var adminSep = $('adminLinkSep');
+    var curRole = String(snap.role || snap.user_role || '').toLowerCase();
+    var hideAdmin = curRole === 'member';
+    if (adminBtn) adminBtn.className = hideAdmin ? 'footer-link hidden' : 'footer-link';
+    if (adminSep) adminSep.className = hideAdmin ? 'status-sep hidden' : 'status-sep';
+
     renderLocalStatusPills();
   }
 
+  function openRiskDrawer() {
+    var drawer = $('riskAlertDrawer');
+    if (!drawer) return;
+    var alerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
+    if (alerts.length === 0) return;
+    state.riskDrawerOpen = true;
+    setHint($('antiRiskHint'), '', '');
+    drawer.className = 'ai-drawer risk-drawer';
+    var closeBtn = $('btnCloseRiskDrawer');
+    if (closeBtn) closeBtn.focus();
+  }
+
+  function closeRiskDrawer() {
+    var drawer = $('riskAlertDrawer');
+    if (!drawer) return;
+    state.riskDrawerOpen = false;
+    drawer.className = 'ai-drawer risk-drawer hidden';
+  }
+
   function renderAntiRiskAlerts(resp) {
-    var card = $('popoverAntiRiskCard');
+    var banner = $('popoverAntiRiskCard');
+    var bannerDot = $('antiRiskBannerDot');
+    var bannerText = $('antiRiskBannerText');
+    var drawerTitle = $('riskDrawerTitle');
     var listEl = $('antiRiskList');
     var cntPill = $('antiRiskCountPill');
-    if (!card || !listEl) return;
+    if (!banner || !listEl) return;
     state.antiRiskSnap = resp || null;
     var alerts = (resp && Array.isArray(resp.alerts)) ? resp.alerts : [];
     if (alerts.length === 0) {
-      card.className = 'section-card anti-risk-card hidden';
+      banner.className = 'anti-risk-banner hidden';
+      if (bannerText) {
+        bannerText.textContent = '防风控提醒 · 0 项';
+        bannerText.title = '';
+      }
+      if (drawerTitle) drawerTitle.textContent = '防风控安全提醒（0 项）';
       listEl.innerHTML = '';
       if (cntPill) setPill(cntPill, '0 项', '');
+      setHint($('antiRiskHint'), '', '');
+      if (state.riskDrawerOpen) closeRiskDrawer();
       return;
     }
     var hasCritical = alerts.some(function (a) { return a && a.severity === 'critical'; });
-    card.className = 'section-card anti-risk-card' + (hasCritical ? '' : ' sev-warn');
-    if (cntPill) setPill(cntPill, alerts.length + ' 项', hasCritical ? 'err' : 'warn');
+    banner.className = 'anti-risk-banner' + (hasCritical ? '' : ' sev-warn');
+    if (bannerDot) bannerDot.className = 'brand-dot ' + (hasCritical ? 'err' : 'warn');
+    var firstTitle = (alerts[0] && alerts[0].title) ? String(alerts[0].title) : '检测到安全风控风险';
+    var summaryText = '防风控提醒 · ' + alerts.length + ' 项（' + firstTitle + '）';
+    if (bannerText) {
+      bannerText.textContent = summaryText;
+      bannerText.title = summaryText;
+    }
+    if (drawerTitle) drawerTitle.textContent = '防风控安全提醒（' + alerts.length + ' 项）';
+    if (cntPill) setPill(cntPill, hasCritical ? '严重' : '提醒', hasCritical ? 'err' : 'warn');
 
     listEl.innerHTML = alerts.map(function (a) {
+      if (!a) return '';
       var id = escHTML(a.id);
       var sev = String(a.severity || 'warn');
       var sevLabel = sev === 'critical' ? '严重' : (sev === 'info' ? '提示' : '提醒');
@@ -380,7 +435,7 @@ const panelScriptHTML = `<script>
         + '</div>'
         + appsHtml
         + (a.risk_explanation ? '<div class="anti-risk-desc">' + escHTML(a.risk_explanation) + '</div>' : '')
-        + (a.guidance ? '<div class="router-sub">' + escHTML(a.guidance) + '</div>' : '')
+        + (a.guidance ? '<div class="anti-risk-guidance">' + escHTML(a.guidance) + '</div>' : '')
         + '<div class="anti-risk-actions">' + btns.join('') + '</div>'
         + '</div>';
     }).join('');
@@ -613,7 +668,7 @@ const panelScriptHTML = `<script>
       setPill(pill, '仅后台隧道已通', 'warn');
       sub.textContent = st.tun_fallback_error
         ? ('原 IP 透传 / 远程桌面暂不可用（' + st.tun_fallback_error + '）')
-        : '原 IP 透传 / 远程桌面暂不可用，正在等待服务恢复或可重开开关恢复';
+        : '原 IP 透传 / 远程桌面暂不可用，可点修复恢复';
     } else if (isConnecting) {
       setPill(pill, '连接中', 'warn');
       sub.textContent = st.service_status_text || '正在建立异地安全隧道...';
@@ -624,61 +679,56 @@ const panelScriptHTML = `<script>
       setPill(pill, st.tun_mode_enabled ? '待命' : '已关闭', '');
       sub.textContent = st.service_status_text || st.status_text || '出差护航服务已安装待命';
     } else {
-      setPill(pill, '未启用', '');
+      setPill(pill, '未配置接入码', '');
       sub.textContent = '开启后离家自动建立加密通道连回家中路由器';
     }
+    if (sub) sub.title = sub.textContent;
 
+    var svcRow = $('roamingServiceActionRow');
     var svcDot = $('roamingSvcStatusDot');
     var svcBadge = $('roamingSvcStatusBadge');
-    var svcDesc = $('roamingSvcActionDesc');
     var btnInstallSvc = $('btnInstallRoamingSvc');
     var btnUninstallSvc = $('btnUninstallRoamingSvc');
     var svcHealthy = !!(st.service_installed && st.service_running && !st.service_needs_repair);
-    if (svcDot && svcBadge && svcDesc) {
+    state.roamingSvcInstalled = !!st.service_installed;
+    state.roamingSvcRunning = svcHealthy;
+    if (svcDot && svcBadge) {
       if (svcHealthy) {
         svcDot.className = 'row-dot on';
-        setPill(svcBadge, '护航运行中', 'ok');
-        svcDesc.textContent = '出差防抢跑护航已在后台静默守护，离家连热点将自动接管。';
+        setPill(svcBadge, '运行中', 'ok');
+        if (svcRow) svcRow.title = '出差防抢跑护航服务（CairnRoamingSvc）已在后台静默守护，离家连热点或休眠唤醒将自动保护 AI 账号';
       } else if (st.service_installed) {
         svcDot.className = 'row-dot warn';
         setPill(svcBadge, '待恢复', 'warn');
-        svcDesc.textContent = '护航服务已安装但尚未就绪，可点下方修复按钮自动拉起，或停用清理。';
+        var repairTip = st.service_path_mismatch
+          ? '程序位置有变动，点击修复即可更新服务路径'
+          : (st.service_scm_state === 'stopped'
+            ? '护航服务已停止，点击修复即可自动拉起'
+            : '护航服务已安装但尚未就绪，点击右侧修复即可恢复，或停用清理');
+        if (svcRow) svcRow.title = repairTip;
+        if (btnInstallSvc) btnInstallSvc.title = repairTip;
       } else {
         svcDot.className = 'row-dot';
         setPill(svcBadge, '未开启', '');
-        svcDesc.textContent = '无需输入任何命令，点一下并在系统弹窗点「是」即可自动开启。';
+        if (svcRow) svcRow.title = '尚未开启防抢跑护航服务（CairnRoamingSvc），点击右侧「开启」并在系统授权框点「是」即可';
+        if (btnInstallSvc) btnInstallSvc.title = '点击后在系统管理员授权弹窗中点「是」即可开启';
       }
     }
     if (btnInstallSvc) {
-      btnInstallSvc.className = st.service_installed ? 'btn btn-sm btn-primary hidden' : 'btn btn-sm btn-primary';
+      btnInstallSvc.className = svcHealthy ? 'btn btn-xs btn-primary hidden' : 'btn btn-xs btn-primary';
       if (!state.roamingSvcBusy) {
         btnInstallSvc.disabled = false;
-        btnInstallSvc.textContent = '开启护航服务（点一下并允许授权）';
+        btnInstallSvc.textContent = st.service_installed ? '修复' : '开启';
       }
     }
     if (btnUninstallSvc) {
-      btnUninstallSvc.className = st.service_installed ? 'btn btn-sm btn-ghost-danger' : 'btn btn-sm btn-ghost-danger hidden';
+      btnUninstallSvc.className = st.service_installed ? 'btn btn-xs btn-ghost-danger' : 'btn btn-xs btn-ghost-danger hidden';
       if (!state.roamingSvcBusy) {
         btnUninstallSvc.disabled = false;
-        btnUninstallSvc.textContent = '停用并清理护航服务';
+        btnUninstallSvc.textContent = '停用清理';
       }
     }
 
-    var repairBar = $('roamingRepairBar');
-    var repairText = $('roamingRepairText');
-    var showRepair = !isFullTun && (isDegradedNoTun || !!st.service_needs_repair || (!!st.service_installed && !st.service_running && st.service_scm_state !== 'start_pending'));
-    if (repairBar) {
-      repairBar.className = showRepair ? 'repair-bar' : 'repair-bar hidden';
-      if (repairText && showRepair) {
-        if (st.service_path_mismatch) {
-          repairText.textContent = '程序位置有变动，点一下自动修复护航服务';
-        } else if (st.service_scm_state === 'stopped') {
-          repairText.textContent = '护航服务已停止，点一下自动拉起';
-        } else {
-          repairText.textContent = '护航服务待恢复，点一下自动启动/修复';
-        }
-      }
-    }
     if (prevDegraded !== state.tunDegraded && (state.lanDevices.length > 0 || state.otherDevices.length > 0)) {
       renderLanDevices(state.lanDevices, state.otherDevices, '', state.lanDevicesHintText);
     }
@@ -865,20 +915,27 @@ const panelScriptHTML = `<script>
     var active = snap.active_router || null;
     var pill = $('rlStatusPill');
 
-    if (active) {
-      var modeLabel = active.link_mode === 'relay' ? '中继' : 'P2P';
-      var msLabel = active.latency_ms ? (active.latency_ms + 'ms ') : '';
-      setPill(pill, '已连接 · ' + msLabel + modeLabel, 'ok');
-    } else if (routers.length > 0) {
-      setPill(pill, routers.length + ' 台已绑定', '');
-    } else {
-      setPill(pill, '未绑定', '');
+    var rlCard = $('popoverRemoteLanCard');
+    if (rlCard) {
+      rlCard.className = routers.length > 0 ? 'rl-bound-wrap' : 'rl-bound-wrap hidden';
+    }
+    if (pill) {
+      if (active) {
+        var modeLabel = active.link_mode === 'relay' ? '中继' : 'P2P';
+        var msLabel = active.latency_ms ? (active.latency_ms + 'ms ') : '';
+        setPill(pill, '已连接 · ' + msLabel + modeLabel, 'ok');
+      } else if (routers.length > 0) {
+        setPill(pill, routers.length + ' 台已绑定', '');
+      } else {
+        setPill(pill, '未绑定', '');
+      }
+      if (routers.length === 0) pill.classList.add('hidden');
     }
 
     var listEl = $('rlRoutersList');
     if (listEl) {
       if (routers.length === 0) {
-        listEl.innerHTML = '<div class="router-sub">点击下方「+ 绑定新路由器」输入 6 位配对码即可接入</div>';
+        listEl.innerHTML = '';
       } else {
         listEl.innerHTML = routers.map(function (r) {
           var id = escHTML(r.router_id);
@@ -974,10 +1031,12 @@ const panelScriptHTML = `<script>
     var el = $('rlComputeBadge');
     if (!el || !st) return;
     if (st.authorized || st.running) {
-      el.textContent = '算力共享：已就绪';
+      el.textContent = '算力：已就绪';
+      el.title = '算力共享：已就绪';
       el.className = 'rl-meta ok';
     } else {
-      el.textContent = '算力共享：待开启';
+      el.textContent = '算力：待开启';
+      el.title = '算力共享：待开启';
       el.className = 'rl-meta';
     }
   }
@@ -1029,14 +1088,138 @@ const panelScriptHTML = `<script>
     refreshComputeEngines(false);
   }
 
+  function isPrivateLanIPv4(ip) {
+    var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(ip || '').trim());
+    if (!m) return false;
+    var a = parseInt(m[1], 10), b = parseInt(m[2], 10), c = parseInt(m[3], 10), d = parseInt(m[4], 10);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+
+  function normalizeSmartPairCode(raw) {
+    var s = String(raw || '').trim();
+    if (!s || !/^[A-Za-z0-9-]+$/.test(s)) return '';
+    var clean = s.replace(/-/g, '').toUpperCase();
+    if (clean.length === 6) return clean;
+    if (clean.length === 8) return s.indexOf('-') >= 0 ? (clean.slice(0, 4) + '-' + clean.slice(4)) : clean;
+    return '';
+  }
+
+  function isValidPortStr(p) {
+    if (!/^\d{1,5}$/.test(String(p || ''))) return false;
+    var n = parseInt(p, 10);
+    return n >= 1 && n <= 65535;
+  }
+
+  function parseSmartPairInput(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return null;
+    var low = s.toLowerCase();
+    if (low.indexOf('http://') === 0 || low.indexOf('https://') === 0 || low.indexOf('cairn-pair://') === 0) {
+      try {
+        var normUrl = low.indexOf('cairn-pair://') === 0 ? ('http://' + s.slice(13)) : s;
+        var u = new URL(normUrl);
+        if (!isPrivateLanIPv4(u.hostname)) return null;
+        if (u.port && !isValidPortStr(u.port)) return null;
+        var qCode = (u.searchParams.get('code') || u.searchParams.get('pair_code') || '').trim();
+        if (!qCode) {
+          var segs = u.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+          if (segs.length > 0) qCode = segs[segs.length - 1];
+        }
+        var c1 = normalizeSmartPairCode(qCode);
+        if (c1) return { ip: u.hostname, code: c1 };
+      } catch (_) {}
+      return null;
+    }
+    var parts = s.split(/\s+/);
+    if (parts.length >= 2) {
+      var hostTok = parts[0];
+      var hostPart = hostTok;
+      if (hostTok.indexOf(':') >= 0) {
+        var hp = hostTok.split(':');
+        if (hp.length !== 2 || !isValidPortStr(hp[1])) return null;
+        hostPart = hp[0];
+      }
+      if (!isPrivateLanIPv4(hostPart)) return null;
+      var c2 = normalizeSmartPairCode(parts[1]);
+      if (c2) return { ip: hostPart, code: c2 };
+    }
+    if (s.indexOf('?code=') > 0 || s.indexOf('?pair_code=') > 0) {
+      return parseSmartPairInput('http://' + s);
+    }
+    return null;
+  }
+
+  function bindSmartPairInputs(ipInput, codeInput, hintEl, useHttpPrefix) {
+    function trySplit(raw) {
+      var parsed = parseSmartPairInput(raw);
+      if (!parsed) return false;
+      if (ipInput) ipInput.value = useHttpPrefix ? ('http://' + parsed.ip) : parsed.ip;
+      if (codeInput) codeInput.value = parsed.code;
+      if (hintEl) setHint(hintEl, '已自动识别并填入路由器地址 (' + parsed.ip + ') 与配对码', 'ok');
+      return true;
+    }
+    [ipInput, codeInput].forEach(function (el) {
+      if (!el) return;
+      el.addEventListener('paste', function (ev) {
+        var text = (ev.clipboardData && ev.clipboardData.getData('text')) || '';
+        if (trySplit(text)) {
+          ev.preventDefault();
+        }
+      });
+      el.addEventListener('input', function () {
+        if ((el.value || '').length > 10) {
+          trySplit(el.value);
+        }
+      });
+    });
+  }
+
+  async function discoverLanRoutersInto(rowEl, targetInput, useHttpPrefix) {
+    if (!rowEl) return;
+    try {
+      var res = await apiJSON('/api/routers/discover');
+      var list = (res.ok && res.data && Array.isArray(res.data.routers)) ? res.data.routers : [];
+      if (list.length === 0) {
+        rowEl.className = 'discover-row hidden';
+        rowEl.innerHTML = '';
+        return;
+      }
+      var html = '<span class="discover-label">发现本网成蹊路由：</span>';
+      list.forEach(function (r) {
+        var label = (r.model ? (r.model + ' · ') : '') + r.ip + ' · ' + (r.latency_ms || 1) + 'ms';
+        html += '<button type="button" class="discover-pill" data-discover-ip="' + escHTML(r.ip) + '" title="点击一键填入路由器地址">' + escHTML(label) + '</button>';
+      });
+      rowEl.innerHTML = html;
+      rowEl.className = 'discover-row';
+      if (targetInput && !(targetInput.value || '').trim()) {
+        targetInput.value = useHttpPrefix ? ('http://' + list[0].ip) : list[0].ip;
+      }
+      rowEl.onclick = function (ev) {
+        var btn = ev.target.closest('[data-discover-ip]');
+        if (!btn || !targetInput) return;
+        var ip = btn.getAttribute('data-discover-ip') || '';
+        if (ip) {
+          targetInput.value = useHttpPrefix ? ('http://' + ip) : ip;
+        }
+      };
+    } catch (_) {}
+  }
+
+  bindSmartPairInputs($('pairRouterIpInput'), $('pairCodeInput'), $('pairHintText'), false);
+  bindSmartPairInputs($('rlPairRouterUrlInput'), $('rlPairCodeInput'), $('rlHintText'), true);
+
   $('btnToggleRlPair').addEventListener('click', function () {
     state.rlPairExpanded = !state.rlPairExpanded;
     var box = $('rlPairDrawer');
     if (box) box.className = state.rlPairExpanded ? 'pair-box' : 'pair-box hidden';
-    this.textContent = state.rlPairExpanded ? '收起绑定' : '+ 绑定新路由器';
+    this.textContent = state.rlPairExpanded ? '收起 6 位配对码 ▴' : '或使用 6 位组网配对码绑定 ▾';
     var urlIn = $('rlPairRouterUrlInput');
-    if (state.rlPairExpanded && urlIn && !urlIn.value) {
-      urlIn.value = state.routerUrl || 'http://192.168.101.1';
+    if (state.rlPairExpanded) {
+      if (urlIn && !urlIn.value) {
+        urlIn.value = state.routerUrl || 'http://192.168.101.1';
+      }
+      discoverLanRoutersInto($('rlDiscoverRow'), urlIn, true);
     }
   });
 
@@ -1045,7 +1228,7 @@ const panelScriptHTML = `<script>
     var rUrl = ($('rlPairRouterUrlInput').value || '').trim() || 'http://192.168.101.1';
     var code = ($('rlPairCodeInput').value || '').trim();
     if (!code) {
-      setHint($('rlHintText'), '请输入路由器生成的 6 位配对码', 'err');
+      setHint($('rlHintText'), '请输入管理员提供的 6 位配对码', 'err');
       return;
     }
     btn.disabled = true;
@@ -1061,7 +1244,7 @@ const panelScriptHTML = `<script>
         $('rlPairCodeInput').value = '';
         state.rlPairExpanded = false;
         $('rlPairDrawer').className = 'pair-box hidden';
-        $('btnToggleRlPair').textContent = '+ 绑定新路由器';
+        $('btnToggleRlPair').textContent = '或使用 6 位组网配对码绑定 ▾';
         setHint($('rlHintText'), '绑定成功，已自动连接并同步快捷直达服务！', 'ok');
       } else {
         setHint($('rlHintText'), (res.data && res.data.error) || '配对失败', 'err');
@@ -1177,7 +1360,10 @@ const panelScriptHTML = `<script>
     var box = $('pairDrawerCard');
     var hidden = box.classList.contains('hidden');
     box.className = hidden ? 'pair-box' : 'pair-box hidden';
-    this.textContent = hidden ? '收起' : '+ 添加路由器';
+    this.textContent = hidden ? '收起' : '切换/接入';
+    if (hidden) {
+      discoverLanRoutersInto($('pairDiscoverRow'), $('pairRouterIpInput'), false);
+    }
   });
 
   $('savedRoutersList').addEventListener('click', async function (ev) {
@@ -1231,7 +1417,7 @@ const panelScriptHTML = `<script>
     var btn = this;
     var ip = ($('pairRouterIpInput').value || '').trim();
     btn.disabled = true;
-    setHint($('pairHintText'), '已向路由器发送配对请求，请在路由器后台确认...', '');
+    setHint($('pairHintText'), '已向路由器发送连接请求，请联系管理员在路由器端确认...', '');
     try {
       var res = await apiJSON('/api/pair/start', {
         method: 'POST',
@@ -1239,7 +1425,7 @@ const panelScriptHTML = `<script>
         body: JSON.stringify({ router_ip: ip })
       });
       if (res.ok) {
-        setHint($('pairHintText'), '配对请求已发起，请前往路由器「异地组网 → 设备配对」批准。', 'ok');
+        setHint($('pairHintText'), '连接请求已发起，请联系管理员在路由器端批准。', 'ok');
         if (res.data.status) renderStatus(res.data.status);
       } else {
         setHint($('pairHintText'), res.data.error || '发起配对失败', 'err');
@@ -1256,7 +1442,7 @@ const panelScriptHTML = `<script>
     var ip = ($('pairRouterIpInput').value || '').trim();
     var code = ($('pairCodeInput').value || '').trim();
     if (!code) {
-      setHint($('pairHintText'), '请输入路由器后台显示的 8 位配对码（如 ABCD-EFGH）', 'err');
+      setHint($('pairHintText'), '请输入管理员提供的配对码（如 ABCD-EFGH）', 'err');
       return;
     }
     btn.disabled = true;
@@ -1292,10 +1478,14 @@ const panelScriptHTML = `<script>
     if (chkSplit) chkSplit.checked = isAll;
     if (lbl) lbl.textContent = '分流策略：' + (g.split_mode_label || (isAll ? '全海外回连' : 'AI 专注护航'));
     if (desc) {
-      var wfpTag = g.wfp_status && g.wfp_status.armed ? (' · WFP 0ms 防抢跑已激活(' + g.wfp_status.rule_count + '条)') : '';
-      desc.textContent = (isAll
+      var wfpTag = g.wfp_status && g.wfp_status.armed ? (' · WFP 0ms 防抢跑(' + g.wfp_status.rule_count + '条)') : '';
+      var shortDesc = (isAll
         ? '全部海外流量经加密通道回连自家路由（国内直连）'
-        : '仅 AI 客户端与高风控生态回连自家路由，国内与普通流量直连省家宽') + wfpTag;
+        : '仅 AI 与高风控生态回连自家路由，国内直连省家宽') + wfpTag;
+      desc.textContent = shortDesc;
+      desc.title = (isAll
+        ? '全部海外流量经加密通道回连自家路由，国内流量直连'
+        : '默认仅 AI 客户端与高风控生态回连自家路由，国内与普通流量直连省家宽；开启可切全海外回连') + wfpTag;
     }
     var alertBar = $('roamingGuardAlert');
     var alertText = $('roamingGuardAlertText');
@@ -1312,6 +1502,17 @@ const panelScriptHTML = `<script>
 
   $('chkRoamingAuto').addEventListener('change', async function () {
     var enabled = !!this.checked;
+    if (state.roamingSvcBusy) {
+      this.checked = !enabled;
+      return;
+    }
+    if (enabled && !state.roamingSvcRunning) {
+      var ok = await runRoamingServiceAction('install', $('btnInstallRoamingSvc'), '授权中...', state.roamingSvcInstalled ? '修复' : '开启');
+      if (!ok) {
+        this.checked = false;
+      }
+      return;
+    }
     try {
       var res = await apiJSON('/api/roaming-service/toggle', {
         method: 'POST',
@@ -1355,9 +1556,9 @@ const panelScriptHTML = `<script>
   }
 
   async function runRoamingServiceAction(action, triggerBtn, busyLabel, restoreLabel) {
-    if (state.roamingSvcBusy) return;
+    if (state.roamingSvcBusy) return false;
     state.roamingSvcBusy = true;
-    var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('btnRepairRoamingSvc')];
+    var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('chkRoamingAuto')];
     for (var i = 0; i < allBtns.length; i++) {
       if (allBtns[i]) allBtns[i].disabled = true;
     }
@@ -1368,6 +1569,7 @@ const panelScriptHTML = `<script>
       : '请在系统管理员授权弹窗中点「是」，正在自动开启护航服务...';
     setHint($('ucHintText'), waitHint, '');
     var scheduledRefresh = false;
+    var succeeded = false;
     try {
       var res = await apiJSON(endpoint, { method: 'POST' });
       if (res.data && res.data.status) {
@@ -1377,6 +1579,7 @@ const panelScriptHTML = `<script>
         renderRoamingGuard(res.data.guard);
       }
       if (res.ok) {
+        succeeded = true;
         var okMsg = (res.data && res.data.message) || (action === 'uninstall' ? '已停用并清理护航服务。' : '护航服务已开启！');
         setHint($('ucHintText'), okMsg, 'ok');
         scheduledRefresh = true;
@@ -1398,23 +1601,20 @@ const panelScriptHTML = `<script>
         refreshAll();
       }
     }
+    return succeeded;
   }
 
   if ($('btnInstallRoamingSvc')) {
     $('btnInstallRoamingSvc').addEventListener('click', function () {
-      runRoamingServiceAction('install', this, '请在系统弹窗点「是」...', '开启护航服务（点一下并允许授权）');
+      runRoamingServiceAction('install', this, '授权中...', state.roamingSvcInstalled ? '修复' : '开启');
     });
   }
 
   if ($('btnUninstallRoamingSvc')) {
     $('btnUninstallRoamingSvc').addEventListener('click', function () {
-      runRoamingServiceAction('uninstall', this, '正在停用并清理...', '停用并清理护航服务');
+      runRoamingServiceAction('uninstall', this, '清理中...', '停用清理');
     });
   }
-
-  $('btnRepairRoamingSvc').addEventListener('click', function () {
-    runRoamingServiceAction('install', this, '正在启动/修复...', '一键启动/修复服务');
-  });
 
   $('btnApplyUniversalCode').addEventListener('click', async function () {
     var btn = this;
@@ -1706,7 +1906,34 @@ const panelScriptHTML = `<script>
     });
   }
 
-  // Interactive Anti-Risk Alert Card actions
+  // Interactive Anti-Risk Banner + Drawer actions
+  var riskBanner = $('popoverAntiRiskCard');
+  if (riskBanner) {
+    riskBanner.addEventListener('click', function () {
+      openRiskDrawer();
+    });
+  }
+  var openRiskBtn = $('btnOpenRiskDrawer');
+  if (openRiskBtn) {
+    openRiskBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      openRiskDrawer();
+    });
+  }
+  var closeRiskBtn = $('btnCloseRiskDrawer');
+  if (closeRiskBtn) {
+    closeRiskBtn.addEventListener('click', closeRiskDrawer);
+  }
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') {
+      if (state.riskDrawerOpen) {
+        closeRiskDrawer();
+      } else if (state.aiOpen) {
+        closeAIDrawer();
+      }
+    }
+  });
+
   var antiRiskList = $('antiRiskList');
   if (antiRiskList) {
     antiRiskList.addEventListener('click', async function (ev) {
@@ -2706,6 +2933,17 @@ const panelScriptHTML = `<script>
 
   refreshAll();
   setInterval(refreshAll, 5000);
+
+  try {
+    var qs = new URLSearchParams(window.location.search || '');
+    if (qs.get('open') === 'ai') {
+      setActiveTab('connect', false);
+      openAIDrawer('');
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', window.location.pathname || '/');
+      }
+    }
+  } catch (_) {}
 })();
 </script>
 </body>

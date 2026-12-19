@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -66,9 +67,10 @@ type AppController struct {
 	purity     *SlotPurityManager
 	roaming       *RoamingGuardManager
 	roamingTunnel *RoamingTunnelManager
-	aiGuard          *RoamingAIGuardEngine
-	wfpPushMu        sync.Mutex
-	roamingSvcOpBusy atomic.Bool
+	aiGuard                *RoamingAIGuardEngine
+	wfpPushMu              sync.Mutex
+	roamingSvcOpBusy       atomic.Bool
+	startupRoamingPrompted atomic.Bool
 	remoteLan     *RemoteLanManager
 	selfUpdate    *SelfUpdateManager
 	clientSync    *ClientConfigSyncManager
@@ -631,9 +633,23 @@ func (a *AppController) VisualState() TrayVisualState {
 	ip := a.routerIP
 	pairMsg := a.pairMessage
 	mute := a.muteNotif
+	splitMode := NormalizeRoamingSplitMode(a.roamingSplitMode)
 	a.mu.RUnlock()
 
 	autoOn, _ := IsAutoStartEnabled()
+	savedList := a.ListSavedRouters()
+	trayRouters := make([]TrayRouterItem, 0, len(savedList))
+	for _, r := range savedList {
+		if len(trayRouters) >= maxTraySavedRouters {
+			break
+		}
+		trayRouters = append(trayRouters, TrayRouterItem{
+			ID:       r.ID,
+			Name:     r.Name,
+			RouterIP: r.RouterIP,
+			Active:   r.Active,
+		})
+	}
 
 	in := TrayVisualStateInput{
 		BusState:          st,
@@ -642,6 +658,8 @@ func (a *AppController) VisualState() TrayVisualState {
 		RouterIP:          ip,
 		AutoStart:         autoOn,
 		MuteNotifications: mute,
+		SavedRouters:      trayRouters,
+		RoamingSplitMode:  splitMode,
 	}
 	if a.roamingTunnel != nil {
 		q := a.roamingTunnel.QuickState()
@@ -655,6 +673,11 @@ func (a *AppController) VisualState() TrayVisualState {
 	if a.aiGuard != nil {
 		gs := a.aiGuard.Status()
 		in.RoamingFailClosed = gs.FailClosedEnabled && gs.GuardState == GuardStateRoamingFailClosed
+	}
+	if queryRoamingServiceSCMStatusFn != nil {
+		scm := queryRoamingServiceSCMStatusFn()
+		in.RoamingServiceInstalled = scm.Installed
+		in.RoamingServiceRunning = scm.Installed && (scm.State == "running" || scm.State == "start_pending") && scm.BinaryMatches
 	}
 
 	return ComputeTrayVisualState(in)
@@ -886,6 +909,35 @@ func (a *AppController) OpenPanel() {
 	if u != "" {
 		OpenURLInBrowser(strings.TrimRight(u, "/") + "/")
 	}
+}
+
+func (a *AppController) OpenAIDrawer() {
+	a.mu.RLock()
+	u := strings.TrimSpace(a.panelURL)
+	a.mu.RUnlock()
+	if u != "" {
+		OpenURLInBrowser(strings.TrimRight(u, "/") + "/?open=ai")
+	}
+}
+
+// FormatQuickDiagBalloon produces a concise notification summary for tray quick-diag.
+func FormatQuickDiagBalloon(rep FullDiagReport) string {
+	statusLabel := "正常"
+	switch strings.ToLower(strings.TrimSpace(rep.OverallStatus)) {
+	case "err":
+		statusLabel = "存在异常"
+	case "warn":
+		statusLabel = "存在提醒"
+	}
+	summary := strings.TrimSpace(rep.Summary)
+	if summary == "" {
+		summary = "全链路体检已完成"
+	}
+	msg := fmt.Sprintf("体检结论：%s · %s", statusLabel, summary)
+	if code := strings.TrimSpace(rep.RouterDiagCode); code != "" {
+		msg += " · 诊断码 " + code
+	}
+	return msg
 }
 
 func (a *AppController) OpenRouterAdmin() {
@@ -1479,15 +1531,6 @@ func (a *AppController) LaunchWorkspace(ctx context.Context, id string) (Workspa
 	return item, a.workspaces.Status(ctx, false), err
 }
 
-func (a *AppController) RunVisualDiagnose(ctx context.Context, in VisualDiagnoseInput) VisualDiagnoseResult {
-	ip, port, creds := a.getRouterConnSnapshot()
-	defaultWS := ""
-	if list := a.getWorkspacesSnapshot(); len(list) > 0 {
-		defaultWS = list[0].ID
-	}
-	return RunVisualDiagnose(ctx, in, ip, port, creds, nil, defaultWS)
-}
-
 func (a *AppController) IsProcessTelemetryEnabled() bool {
 	a.mu.RLock()
 	on := a.procTelEnabled
@@ -1764,6 +1807,49 @@ func (a *AppController) probeRoamingLiveAndReevaluate() {
 			a.roamingTunnel.ReevaluateCurrentState()
 		}
 	}
+}
+
+func (a *AppController) isRoamingServiceReadyForStartup() bool {
+	if queryRoamingServiceSCMStatusFn != nil {
+		scm := queryRoamingServiceSCMStatusFn()
+		if scm.Installed && (scm.State == "running" || scm.State == "start_pending") && scm.BinaryMatches {
+			return true
+		}
+	}
+	return false
+}
+
+// MaybePromptStartupRoamingInstall displays a one-shot native Windows confirmation dialog
+// on manual double-click launch when CairnRoamingSvc is not installed or not running.
+// Silent launches (--silent), already-running services, and repeated invocations never prompt.
+func (a *AppController) MaybePromptStartupRoamingInstall(silent bool) StartupRoamingPromptOutcome {
+	if silent {
+		return StartupPromptSkippedSilent
+	}
+	if a.isRoamingServiceReadyForStartup() {
+		return StartupPromptSkippedRunning
+	}
+	if !a.startupRoamingPrompted.CompareAndSwap(false, true) {
+		return StartupPromptSkippedAlready
+	}
+	promptFn := promptStartupRoamingInstallFn
+	if promptFn == nil || !promptFn(StartupRoamingPromptTitle, StartupRoamingPromptBody) {
+		return StartupPromptDeclined
+	}
+	_, err := a.InstallRoamingService()
+	if err == nil {
+		a.mu.RLock()
+		tray := a.tray
+		a.mu.RUnlock()
+		if tray != nil {
+			tray.RequestUpdate(AppNameCN, "已开启出差防抢跑护航服务，离家或休眠唤醒将自动保护 AI 账号。")
+		}
+		return StartupPromptInstallSucceeded
+	}
+	if errors.Is(err, ErrRoamingServiceElevationCancelled) {
+		return StartupPromptInstallCancelled
+	}
+	return StartupPromptInstallFailed
 }
 
 func (a *AppController) InstallRoamingService() (RoamingTunnelStatus, error) {

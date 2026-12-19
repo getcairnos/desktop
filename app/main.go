@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -112,9 +114,38 @@ func main() {
 	}
 	app.SetPanel(panel)
 
-	tray := NewTrayManager(TrayCallbacks{
+	var tray *TrayManager
+	var quickDiagBusy atomic.Bool
+	tray = NewTrayManager(TrayCallbacks{
 		GetVisualState: app.VisualState,
 		OnOpenPanel:    app.OpenPanel,
+		OnOpenAIDrawer: app.OpenAIDrawer,
+		OnQuickDiag: func() {
+			if !quickDiagBusy.CompareAndSwap(false, true) {
+				return
+			}
+			defer quickDiagBusy.Store(false)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			rep := app.BuildFullDiagReport(ctx)
+			tray.RequestUpdate(AppNameCN+" · 全链路体检", FormatQuickDiagBalloon(rep))
+		},
+		OnSwitchRouter: func(routerID string) {
+			snap, err := app.SwitchSavedRouter(routerID)
+			if err != nil {
+				tray.RequestUpdate(AppNameCN, "切换路由器失败："+err.Error())
+				return
+			}
+			tray.RequestUpdate(AppNameCN, fmt.Sprintf("已切换至成蹊路由器 (%s)", snap.RouterIP))
+		},
+		OnSetSplitMode: func(mode string) {
+			norm := NormalizeRoamingSplitMode(mode)
+			if _, err := app.SetRoamingGuardConfig(&norm, nil); err != nil {
+				tray.RequestUpdate(AppNameCN, "切换护航模式失败："+err.Error())
+				return
+			}
+			tray.RequestUpdate(AppNameCN, "已切换护航模式："+RoamingSplitModeLabel(norm))
+		},
 		OnQuickPair: func() {
 			go func() {
 				if err := app.StartWebApprovalPairing(""); err == nil {
@@ -136,6 +167,21 @@ func main() {
 		OnToggleAuto: func() {
 			_, _ = app.ToggleAutoStart()
 		},
+		OnToggleRoamingService: func(running bool) {
+			if running {
+				if _, err := app.UninstallRoamingService(); err == nil {
+					tray.RequestUpdate(AppNameCN, "已停用并清理出差防抢跑护航服务。")
+				} else if !errors.Is(err, ErrRoamingServiceElevationCancelled) && !errors.Is(err, ErrRoamingServiceOpInProgress) {
+					tray.RequestUpdate(AppNameCN, "停用护航服务失败："+err.Error())
+				}
+				return
+			}
+			if _, err := app.InstallRoamingService(); err == nil {
+				tray.RequestUpdate(AppNameCN, "已开启出差防抢跑护航服务，离家或休眠唤醒将自动保护 AI 账号。")
+			} else if !errors.Is(err, ErrRoamingServiceElevationCancelled) && !errors.Is(err, ErrRoamingServiceOpInProgress) {
+				tray.RequestUpdate(AppNameCN, "开启护航服务失败："+err.Error())
+			}
+		},
 		OnOpenRouter:  app.OpenRouterAdmin,
 		OnPowerResume: app.OnPowerResume,
 		OnExit:        app.Shutdown,
@@ -144,12 +190,13 @@ func main() {
 
 	hasCached := app.LoadCacheAndConnect()
 	if !*silent {
-		// Manual launch (double-click): always open control panel once tray is ready, regardless of pairing cache.
+		// Manual launch (double-click): prompt to enable CairnRoamingSvc if not running, then open control panel.
 		go func() {
 			time.Sleep(350 * time.Millisecond)
 			if !hasCached {
 				tray.RequestUpdate(AppNameCN, "已驻留系统托盘，点击「一键连接成蹊路由器」即可完成配对。")
 			}
+			_ = app.MaybePromptStartupRoamingInstall(false)
 			app.OpenPanel()
 		}()
 	}

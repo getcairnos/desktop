@@ -203,12 +203,18 @@ func TestWebPanelThreeTabLayoutAndStickyFooter(t *testing.T) {
 		`id="paneSettings"`,
 		`id="btnToggleUcDrawer"`,
 		`id="ucCodeDrawer"`,
-		`id="popoverStickyFooter"`,
 		`id="brandFaviconLink"`,
-		`/favicon.svg?v=cairn1`,
+		`/favicon.png?v=cairn2`,
 		`id="headerOnlineDot"`,
 		`max-width: 450px`,
-		`height: min(680px, calc(100vh - 36px))`,
+		`height: min(508px, calc(100vh - 24px))`,
+		`id="btnOpenRiskDrawer"`,
+		`id="riskAlertDrawer"`,
+		`id="btnCloseRiskDrawer"`,
+		`id="riskDrawerTitle"`,
+		`openRiskDrawer()`,
+		`closeRiskDrawer()`,
+		`ev.key === 'Escape'`,
 		`--primary: #2563eb;`,
 		`--bg: #070708;`,
 		`--primary: #4d8eff;`,
@@ -219,61 +225,77 @@ func TestWebPanelThreeTabLayoutAndStickyFooter(t *testing.T) {
 		`scrollbar-gutter: stable`,
 		`data-active-tab`,
 		`setActiveTab(`,
+		`curRole === 'member'`,
 	} {
 		if !strings.Contains(html, must) {
 			t.Fatalf("3-tab webpanel HTML missing required token %s", must)
 		}
 	}
 
-	// Verify card placement inside each tab pane and sticky footer outside all panes.
+	if strings.Contains(html, `id="popoverStickyFooter"`) {
+		t.Fatalf("giant #popoverStickyFooter CTA must be removed from Connect tab")
+	}
+
+	// Verify card placement inside each tab pane: Connect has 2 cards (Current Connection + Roaming/RemoteLAN),
+	// and #btnOpenRouterAdmin is tucked inside Settings tab.
 	idxPaneConnect := strings.Index(html, `id="paneConnect"`)
 	idxPaneDevices := strings.Index(html, `id="paneDevices"`)
 	idxPaneSettings := strings.Index(html, `id="paneSettings"`)
-	idxStickyFooter := strings.Index(html, `id="popoverStickyFooter"`)
-	if !(idxPaneConnect > 0 && idxPaneConnect < idxPaneDevices && idxPaneDevices < idxPaneSettings && idxPaneSettings < idxStickyFooter) {
-		t.Fatalf("unexpected 3-tab section ordering: connect=%d devices=%d settings=%d footer=%d",
-			idxPaneConnect, idxPaneDevices, idxPaneSettings, idxStickyFooter)
+	if !(idxPaneConnect > 0 && idxPaneConnect < idxPaneDevices && idxPaneDevices < idxPaneSettings) {
+		t.Fatalf("unexpected 3-tab section ordering: connect=%d devices=%d settings=%d",
+			idxPaneConnect, idxPaneDevices, idxPaneSettings)
 	}
 
-	idxRemoteLan := strings.Index(html, `id="popoverRemoteLanCard"`)
 	idxRouter := strings.Index(html, `id="popoverRouterCard"`)
 	idxRoaming := strings.Index(html, `id="popoverRoamingCard"`)
+	idxRemoteLan := strings.Index(html, `id="popoverRemoteLanCard"`)
 	idxLanDevices := strings.Index(html, `id="popoverLanDevicesCard"`)
 	idxCompute := strings.Index(html, `id="popoverComputeEnginesCard"`)
 	idxPrefs := strings.Index(html, `id="popoverPrefsCard"`)
-	idxCheckUpdate := strings.Index(html, `id="btnCheckUpdate"`)
 	idxOpenAdmin := strings.Index(html, `id="btnOpenRouterAdmin"`)
+	idxCheckUpdate := strings.Index(html, `id="btnCheckUpdate"`)
 
-	if !(idxPaneConnect < idxRemoteLan && idxRemoteLan < idxRouter && idxRouter < idxRoaming && idxRoaming < idxPaneDevices) {
-		t.Fatalf("Tab 1 (connect) cards misplaced")
+	if !(idxPaneConnect < idxRouter && idxRouter < idxRoaming && idxRoaming < idxRemoteLan && idxRemoteLan < idxPaneDevices) {
+		t.Fatalf("Tab 1 (connect) cards misplaced: connect=%d router=%d roaming=%d remotelan=%d devices=%d",
+			idxPaneConnect, idxRouter, idxRoaming, idxRemoteLan, idxPaneDevices)
 	}
 	if !(idxPaneDevices < idxLanDevices && idxLanDevices < idxCompute && idxCompute < idxPaneSettings) {
 		t.Fatalf("Tab 2 (devices) cards misplaced")
 	}
-	if !(idxPaneSettings < idxPrefs && idxPrefs < idxCheckUpdate && idxCheckUpdate < idxStickyFooter) {
-		t.Fatalf("Tab 3 (settings) cards misplaced")
-	}
-	if !(idxStickyFooter < idxOpenAdmin) {
-		t.Fatalf("#btnOpenRouterAdmin must live inside #popoverStickyFooter")
+	if !(idxPaneSettings < idxPrefs && idxPrefs < idxOpenAdmin && idxOpenAdmin < idxCheckUpdate) {
+		t.Fatalf("Tab 3 (settings) cards or secondary #btnOpenRouterAdmin misplaced")
 	}
 
-	// Verify /favicon.svg and /favicon.ico serve the official Cairn logo SVG.
-	for _, favPath := range []string{"/favicon.svg", "/favicon.ico"} {
-		fResp, err := http.Get(wp.URL() + favPath)
-		if err != nil {
-			t.Fatalf("GET %s failed: %v", favPath, err)
-		}
-		fBody, _ := io.ReadAll(fResp.Body)
-		fResp.Body.Close()
-		if fResp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s expected 200, got %d", favPath, fResp.StatusCode)
-		}
-		if ct := fResp.Header.Get("Content-Type"); !strings.Contains(ct, "image/svg+xml") {
-			t.Fatalf("GET %s expected image/svg+xml Content-Type, got %q", favPath, ct)
-		}
-		fSVG := string(fBody)
-		if !strings.Contains(fSVG, "#35E3D6") || !strings.Contains(fSVG, "#3B82FF") || !strings.Contains(fSVG, `viewBox="0 0 512 512"`) {
-			t.Fatalf("GET %s did not return official Cairn logo SVG", favPath)
-		}
+	// Verify /favicon.png serves PNG (图 2 official icon128.png) and /favicon.ico serves multi-res ICO.
+	fResp, err := http.Get(wp.URL() + "/favicon.png")
+	if err != nil {
+		t.Fatalf("GET /favicon.png failed: %v", err)
+	}
+	fBody, _ := io.ReadAll(fResp.Body)
+	fResp.Body.Close()
+	if fResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /favicon.png expected 200, got %d", fResp.StatusCode)
+	}
+	if ct := fResp.Header.Get("Content-Type"); !strings.Contains(ct, "image/png") {
+		t.Fatalf("GET /favicon.png expected image/png Content-Type, got %q", ct)
+	}
+	if len(fBody) < 8 || string(fBody[:4]) != "\x89PNG" {
+		t.Fatalf("GET /favicon.png did not return valid PNG bytes")
+	}
+
+	icoResp, err := http.Get(wp.URL() + "/favicon.ico")
+	if err != nil {
+		t.Fatalf("GET /favicon.ico failed: %v", err)
+	}
+	icoBody, _ := io.ReadAll(icoResp.Body)
+	icoResp.Body.Close()
+	if icoResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /favicon.ico expected 200, got %d", icoResp.StatusCode)
+	}
+	if ct := icoResp.Header.Get("Content-Type"); !strings.Contains(ct, "image/x-icon") {
+		t.Fatalf("GET /favicon.ico expected image/x-icon Content-Type, got %q", ct)
+	}
+	if len(icoBody) < 6 || icoBody[0] != 0 || icoBody[1] != 0 || icoBody[2] != 1 || icoBody[3] != 0 || icoBody[4] != 6 {
+		t.Fatalf("GET /favicon.ico expected 6-layer ICO (16/32/48/64/128/256), got header %x", icoBody[:min(6, len(icoBody))])
 	}
 }

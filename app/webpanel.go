@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,12 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+//go:embed assets/icon128.png
+var embeddedBrandLogoPNG []byte
+
+//go:embed assets/cairn.ico
+var embeddedBrandIconICO []byte
 
 const DefaultWebPanelPort = 18618
 
@@ -39,8 +46,8 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", wp.handleIndex)
 	mux.HandleFunc("/manual", wp.handleManual)
-	mux.HandleFunc("/favicon.svg", wp.handleFavicon)
-	mux.HandleFunc("/favicon.ico", wp.handleFavicon)
+	mux.HandleFunc("/favicon.png", wp.handleFaviconPNG)
+	mux.HandleFunc("/favicon.ico", wp.handleFaviconICO)
 	mux.HandleFunc("/api/status", wp.handleStatus)
 	mux.HandleFunc("/api/pair/start", wp.handlePairStart)
 	mux.HandleFunc("/api/pair/code", wp.handlePairCode)
@@ -70,7 +77,6 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/workspaces/save", wp.handleWorkspacesSave)
 	mux.HandleFunc("/api/workspaces/delete", wp.handleWorkspacesDelete)
 	mux.HandleFunc("/api/workspaces/launch", wp.handleWorkspacesLaunch)
-	mux.HandleFunc("/api/diag/visual", wp.handleVisualDiagnose)
 	mux.HandleFunc("/api/processes/status", wp.handleProcessesStatus)
 	mux.HandleFunc("/api/processes/config", wp.handleProcessesConfig)
 	mux.HandleFunc("/api/purity/status", wp.handlePurityStatus)
@@ -104,6 +110,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/client-sync/pair-poll", wp.handleClientSyncPairPoll)
 	mux.HandleFunc("/api/client-sync/pair-complete", wp.handleClientSyncPairComplete)
 	mux.HandleFunc("/api/routers", wp.handleSavedRoutersList)
+	mux.HandleFunc("/api/routers/discover", wp.handleRoutersDiscover)
 	mux.HandleFunc("/api/routers/switch", wp.handleSavedRouterSwitch)
 	mux.HandleFunc("/api/routers/delete", wp.handleSavedRouterDelete)
 	mux.HandleFunc("/api/lan/devices", wp.handleLanDevices)
@@ -139,7 +146,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 			}
 		}
 		// Track local Web panel foreground/recent activity for X-Cairn-Foreground dedup header.
-		if r.URL.Path != "/favicon.svg" && r.URL.Path != "/favicon.ico" {
+		if r.URL.Path != "/favicon.png" && r.URL.Path != "/favicon.ico" {
 			wp.lastActivityUnix.Store(time.Now().Unix())
 		}
 		mux.ServeHTTP(w, r)
@@ -184,38 +191,18 @@ func (wp *WebPanelServer) Close() {
 	}
 }
 
-// cairnBrandFaviconSVG is the official Cairn router brand favicon SVG.
-const cairnBrandFaviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
-<rect width="512" height="512" rx="112" fill="#0A0E1C"/>
-<defs>
-  <linearGradient id="fg" gradientUnits="userSpaceOnUse" x1="64.4" y1="0" x2="447.6" y2="0">
-    <stop offset="0" stop-color="#35E3D6"/>
-    <stop offset="1" stop-color="#3B82FF"/>
-  </linearGradient>
-  <radialGradient id="fg-halo" gradientUnits="userSpaceOnUse" cx="256.0" cy="256.0" r="263.7">
-    <stop offset="0" stop-color="#35E3D6" stop-opacity="0.34"/>
-    <stop offset="0.55" stop-color="#3B82FF" stop-opacity="0.13"/>
-    <stop offset="1" stop-color="#3B82FF" stop-opacity="0"/>
-  </radialGradient>
-</defs>
-<g stroke="url(#fg)">
-  <path d="M 225.7 71.6 A 60.7 60.7 0 0 1 286.3 71.6 L 400.5 137.6 A 60.7 60.7 0 0 1 430.8 190.1 L 430.8 321.9 A 60.7 60.7 0 0 1 400.5 374.4 L 286.3 440.4 A 60.7 60.7 0 0 1 225.7 440.4 L 111.5 374.4 A 60.7 60.7 0 0 1 81.2 321.9 L 81.2 190.1 A 60.7 60.7 0 0 1 111.5 137.5 Z" fill="none" stroke-width="35.0" stroke-linejoin="round"/>
-  <path d="M 167.4 155.1 L 228.2 181.8 L 228.2 268.4 L 167.4 295.1 Z" fill="url(#fg)" stroke="none"/>
-  <path d="M 344.6 155.1 L 283.8 181.8 L 283.8 268.4 L 344.6 295.1 Z" fill="url(#fg)" stroke="none"/>
-</g>
-<g>
-  <circle cx="256.0" cy="243.6" r="19.6" fill="url(#fg)"/>
-  <circle cx="256.0" cy="361.8" r="18.5" fill="url(#fg)"/>
-  <circle cx="199.3" cy="342.4" r="18.5" fill="url(#fg)"/>
-  <circle cx="312.7" cy="342.4" r="18.5" fill="url(#fg)"/>
-</g>
-</svg>`
-
-func (wp *WebPanelServer) handleFavicon(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+func (wp *WebPanelServer) handleFaviconPNG(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(cairnBrandFaviconSVG))
+	_, _ = w.Write(embeddedBrandLogoPNG)
+}
+
+func (wp *WebPanelServer) handleFaviconICO(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/x-icon")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(embeddedBrandIconICO)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -697,27 +684,18 @@ func (wp *WebPanelServer) handleWorkspacesLaunch(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "launched": item, "status": st})
 }
 
-func (wp *WebPanelServer) handleVisualDiagnose(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
+func (wp *WebPanelServer) handleRoutersDiscover(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 8*1024*1024)
-	var req VisualDiagnoseInput
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "解析排障请求失败：" + err.Error()})
-		return
-	}
-	if strings.TrimSpace(req.ImageBase64) == "" &&
-		strings.TrimSpace(req.TargetURLOrDomain) == "" &&
-		strings.TrimSpace(req.ErrorHint) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请粘贴/上传一张报错截图，或输入故障网址与报错提示"})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	res := wp.app.RunVisualDiagnose(ctx, req)
-	writeJSON(w, http.StatusOK, res)
+	routers := DiscoverLanRouters(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"routers": routers,
+	})
 }
 
 func (wp *WebPanelServer) handleProcessesStatus(w http.ResponseWriter, r *http.Request) {

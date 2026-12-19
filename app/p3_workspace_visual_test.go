@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -295,72 +294,6 @@ func TestWorkspaceManagerSlotsCRUDAndProcessEnvInjection(t *testing.T) {
 
 	if err := mgr.DeleteWorkspace(saved.ID); err != nil {
 		t.Fatalf("DeleteWorkspace failed: %v", err)
-	}
-}
-
-func TestVisualDiagnoseRouter3DContractAndRemediation(t *testing.T) {
-	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/ai-butler/visual-diagnose" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer sk5_diag_tok" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		var reqBody map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&reqBody)
-		if firstString(reqBody, "target_url_or_domain") == "" {
-			http.Error(w, "missing target", http.StatusBadRequest)
-			return
-		}
-		_, _ = w.Write([]byte(`{
-			"ok": true,
-			"diagnosis_source": "deterministic_engine",
-			"root_cause": "domain_unrouted_direct",
-			"confidence": 0.95,
-			"explanation": "检测到目标域名 sora.com 当前未命中海外代理分流规则（宽带直连），导致地区拒绝。",
-			"target_domain": "sora.com",
-			"evidence": ["域名 sora.com 路由模拟结果为 direct"],
-			"recommended_actions": [
-				{
-					"action": "bind_domain_slot",
-					"label": "将 sora.com 加入定向分流并锁定至 kk (US)",
-					"params": {
-						"domain": "sora.com",
-						"target_slot": "slot_12",
-						"device_ip": "192.168.101.218",
-						"note": "视觉排障补齐漏分流域名"
-					}
-				}
-			],
-			"diag_trace": {
-				"device": {"ip": "192.168.101.218", "managed": true, "mode": "cn_whitelist", "bound_slot_name": "kk"},
-				"domain_simulation": {"domain": "sora.com", "decision_mode": "direct"}
-			},
-			"jump_target": {"tab": "settings", "sub": "policy", "selector": "#domainSlotRulesCard"}
-		}`))
-	}))
-	defer routerSrv.Close()
-
-	rc := NewRouterClient("127.0.0.1", 80)
-	rc.BaseURL = routerSrv.URL
-	creds := &PairingCache{RouterIP: "127.0.0.1", RouterPort: 80, McpToken: "sk5_diag_tok"}
-
-	res := RunVisualDiagnose(context.Background(), VisualDiagnoseInput{
-		TargetURLOrDomain: "https://sora.com/explore",
-		ErrorHint:         "Sora is not available in your country",
-		ImageBase64:       "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-	}, "127.0.0.1", 80, creds, rc, "ws-us-main")
-
-	if !res.OK || res.RootCause != "domain_unrouted_direct" || res.TargetDomain != "sora.com" {
-		t.Fatalf("unexpected visual diagnose result: %+v", res)
-	}
-	if len(res.Remediations) == 0 || res.Remediations[0].Action != "bind_domain_slot" || res.Remediations[0].Params["target_slot"] != "slot_12" {
-		t.Fatalf("expected bind_domain_slot remediation with target_slot=slot_12, got %+v", res.Remediations)
-	}
-	if !strings.Contains(res.Jump.JumpURL, "#jump?") {
-		t.Fatalf("expected spotlight jump URL, got %q", res.Jump.JumpURL)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -744,4 +745,28 @@ func l7SignalToPurityPenalty(sigCode string, rawStatus int) (score int, grade st
 	default:
 		return 55, "degraded", false, httpStatus
 	}
+}
+
+func ExtractCleanDomain(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return ""
+	}
+	if strings.Contains(val, "://") {
+		if u, err := url.Parse(val); err == nil && u.Host != "" {
+			val = u.Host
+		}
+	} else if idx := strings.IndexByte(val, '/'); idx > 0 {
+		val = val[:idx]
+	}
+	if h, _, err := net.SplitHostPort(val); err == nil && h != "" {
+		val = h
+	}
+	val = strings.ToLower(strings.TrimSpace(val))
+	val = strings.TrimPrefix(val, "*.")
+	val = strings.Trim(val, ".")
+	if !strings.Contains(val, ".") || strings.ContainsAny(val, " \t\r\n") {
+		return ""
+	}
+	return val
 }

@@ -73,16 +73,24 @@ const (
 	tpmBottomAlign = 0x0020
 	tpmReturnCmd   = 0x0100
 
-	menuIDOpenPanel       = 1001
-	menuIDQuickPair       = 1002
-	menuIDSyncMcp         = 1003
-	menuIDAutoStart       = 1004
-	menuIDOpenRouter      = 1005
-	menuIDExit            = 1006
-	menuIDEnvDomestic     = 1007
-	menuIDEnvOverseasStd  = 1008
-	menuIDEnvOverseasDeep = 1009
-	menuIDMuteNotif       = 1010
+	menuIDOpenPanel        = 1001
+	menuIDQuickPair        = 1002
+	menuIDSyncMcp          = 1003
+	menuIDAutoStart        = 1004
+	menuIDOpenRouter       = 1005
+	menuIDExit             = 1006
+	menuIDEnvDomestic      = 1007
+	menuIDEnvOverseasStd   = 1008
+	menuIDEnvOverseasDeep  = 1009
+	menuIDMuteNotif        = 1010
+	menuIDRoamingSvcToggle = 1011
+	menuIDSplitAIFocus     = 1012
+	menuIDSplitAllOverseas = 1013
+	menuIDQuickDiag        = 1014
+	menuIDOpenAIDrawer     = 1015
+
+	menuIDRouterBase = 1100
+	menuIDRouterMax  = 1109
 )
 
 type wndClassExW struct {
@@ -133,34 +141,45 @@ type notifyIconDataW struct {
 }
 
 type TrayVisualState struct {
-	Connected         bool
-	Pairing           bool
-	StatusLine        string
-	Tooltip           string
-	RouterIP          string
-	AutoStart         bool
-	MuteNotifications bool
-	BalloonTitle      string
-	BalloonBody       string
+	Connected               bool
+	Alert                   bool
+	Pairing                 bool
+	StatusLine              string
+	Tooltip                 string
+	RouterIP                string
+	AutoStart               bool
+	MuteNotifications       bool
+	SavedRouters            []TrayRouterItem
+	RoamingSplitMode        string
+	RoamingServiceInstalled bool
+	RoamingServiceRunning   bool
+	BalloonTitle            string
+	BalloonBody             string
 }
 
 type TrayCallbacks struct {
-	GetVisualState func() TrayVisualState
-	OnOpenPanel    func()
-	OnQuickPair    func()
-	OnSyncMcp      func()
-	OnSyncEnv      func(mode EnvSyncMode)
-	OnToggleMute   func()
-	OnToggleAuto   func()
-	OnOpenRouter   func()
-	OnPowerResume  func()
-	OnExit         func()
+	GetVisualState         func() TrayVisualState
+	OnOpenPanel            func()
+	OnOpenAIDrawer         func()
+	OnQuickDiag            func()
+	OnSwitchRouter         func(routerID string)
+	OnSetSplitMode         func(mode string)
+	OnQuickPair            func()
+	OnSyncMcp              func()
+	OnSyncEnv              func(mode EnvSyncMode)
+	OnToggleMute           func()
+	OnToggleAuto           func()
+	OnToggleRoamingService func(running bool)
+	OnOpenRouter           func()
+	OnPowerResume          func()
+	OnExit                 func()
 }
 
 type TrayManager struct {
 	mu          sync.Mutex
 	hwnd        uintptr
 	iconGreen   uintptr
+	iconRed     uintptr
 	iconGrey    uintptr
 	iconAmber   uintptr
 	taskbarMsg  uint32
@@ -209,12 +228,15 @@ func (t *TrayManager) RequestQuit() {
 func (t *TrayManager) Run() error {
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 
-	// Emerald green (connected), slate grey (disconnected), warm amber (pairing/connecting)
+	// Solid-color status orbs: emerald green (connected), alert red (Fail-Closed / link-down guard),
+	// warm amber (pairing / connecting / needs attention), slate grey (offline).
 	t.iconGreen = createStatusIcon(16, 185, 129, 5, 150, 105)
+	t.iconRed = createStatusIcon(239, 68, 68, 185, 28, 28)
 	t.iconGrey = createStatusIcon(148, 163, 184, 100, 116, 139)
 	t.iconAmber = createStatusIcon(245, 158, 11, 217, 119, 6)
 	defer func() {
 		destroyIcon(t.iconGreen)
+		destroyIcon(t.iconRed)
 		destroyIcon(t.iconGrey)
 		destroyIcon(t.iconAmber)
 	}()
@@ -268,6 +290,9 @@ func (t *TrayManager) Run() error {
 }
 
 func (t *TrayManager) pickIcon(st TrayVisualState) uintptr {
+	if st.Alert {
+		return t.iconRed
+	}
 	if st.Connected {
 		return t.iconGreen
 	}
@@ -357,6 +382,32 @@ func appendMenuItem(hMenu uintptr, flags uint32, id uintptr, text string) {
 	_, _, _ = procAppendMenuW.Call(hMenu, uintptr(flags), id, uintptr(unsafe.Pointer(ptr)))
 }
 
+func formatTrayRouterMenuLabel(item TrayRouterItem) string {
+	name := strings.TrimSpace(item.Name)
+	ip := strings.TrimSpace(item.RouterIP)
+	if name == "" {
+		name = ip
+	}
+	if name == "" {
+		name = item.ID
+	}
+	if ip != "" && !strings.Contains(name, ip) {
+		return "切换路由器：" + name + " (" + ip + ")"
+	}
+	return "切换路由器：" + name
+}
+
+func resolveTrayRouterMenuCmd(cmd uintptr, routers []TrayRouterItem) (TrayRouterItem, bool) {
+	if cmd < menuIDRouterBase || cmd > menuIDRouterMax {
+		return TrayRouterItem{}, false
+	}
+	idx := int(cmd - menuIDRouterBase)
+	if idx < 0 || idx >= len(routers) || idx >= maxTraySavedRouters {
+		return TrayRouterItem{}, false
+	}
+	return routers[idx], true
+}
+
 func (t *TrayManager) showContextMenu() {
 	st := t.cb.GetVisualState()
 	hMenu, _, _ := procCreatePopupMenu.Call()
@@ -373,6 +424,48 @@ func (t *TrayManager) showContextMenu() {
 	appendMenuItem(hMenu, mfString|mfGrayed|mfDisabled, 0, statusHeader)
 	appendMenuItem(hMenu, mfSeparator, 0, "")
 	appendMenuItem(hMenu, mfString, menuIDOpenPanel, "打开成蹊电脑助手面板")
+	appendMenuItem(hMenu, mfString, menuIDOpenAIDrawer, "打开 AI 诊断")
+	appendMenuItem(hMenu, mfString, menuIDQuickDiag, "一键全链路体检")
+
+	shownRouters := st.SavedRouters
+	if len(shownRouters) > maxTraySavedRouters {
+		shownRouters = shownRouters[:maxTraySavedRouters]
+	}
+	if len(shownRouters) > 1 {
+		appendMenuItem(hMenu, mfSeparator, 0, "")
+		for i, r := range shownRouters {
+			rFlags := uint32(mfString)
+			if r.Active {
+				rFlags |= mfChecked
+			}
+			appendMenuItem(hMenu, rFlags, uintptr(menuIDRouterBase+i), formatTrayRouterMenuLabel(r))
+		}
+	}
+
+	appendMenuItem(hMenu, mfSeparator, 0, "")
+	splitMode := NormalizeRoamingSplitMode(st.RoamingSplitMode)
+	aiFocusFlags := uint32(mfString)
+	if splitMode == RoamingSplitModeAIFocus {
+		aiFocusFlags |= mfChecked
+	}
+	appendMenuItem(hMenu, aiFocusFlags, menuIDSplitAIFocus, "护航模式：AI 专注护航")
+
+	allOverseasFlags := uint32(mfString)
+	if splitMode == RoamingSplitModeAllOverseas {
+		allOverseasFlags |= mfChecked
+	}
+	appendMenuItem(hMenu, allOverseasFlags, menuIDSplitAllOverseas, "护航模式：全海外回连")
+
+	roamSvcFlags := uint32(mfString)
+	roamSvcLabel := "开启出差防抢跑护航服务"
+	if st.RoamingServiceRunning {
+		roamSvcFlags |= mfChecked
+		roamSvcLabel = "防抢跑护航服务（运行中 · 点击停用）"
+	} else if st.RoamingServiceInstalled {
+		roamSvcLabel = "修复/启动出差防抢跑护航服务"
+	}
+	appendMenuItem(hMenu, roamSvcFlags, menuIDRoamingSvcToggle, roamSvcLabel)
+	appendMenuItem(hMenu, mfSeparator, 0, "")
 	appendMenuItem(hMenu, mfString, menuIDQuickPair, "一键连接成蹊路由器")
 	appendMenuItem(hMenu, mfString, menuIDSyncMcp, "同步本机 AI 工具 MCP")
 	appendMenuItem(hMenu, mfSeparator, 0, "")
@@ -416,10 +509,37 @@ func (t *TrayManager) showContextMenu() {
 	)
 	_, _, _ = procPostMessageW.Call(t.hwnd, wmNull, 0, 0)
 
+	if targetRouter, ok := resolveTrayRouterMenuCmd(cmd, shownRouters); ok {
+		if t.cb.OnSwitchRouter != nil {
+			go t.cb.OnSwitchRouter(targetRouter.ID)
+		}
+		return
+	}
+
 	switch cmd {
 	case menuIDOpenPanel:
 		if t.cb.OnOpenPanel != nil {
 			go t.cb.OnOpenPanel()
+		}
+	case menuIDOpenAIDrawer:
+		if t.cb.OnOpenAIDrawer != nil {
+			go t.cb.OnOpenAIDrawer()
+		}
+	case menuIDQuickDiag:
+		if t.cb.OnQuickDiag != nil {
+			go t.cb.OnQuickDiag()
+		}
+	case menuIDSplitAIFocus:
+		if t.cb.OnSetSplitMode != nil {
+			go t.cb.OnSetSplitMode(RoamingSplitModeAIFocus)
+		}
+	case menuIDSplitAllOverseas:
+		if t.cb.OnSetSplitMode != nil {
+			go t.cb.OnSetSplitMode(RoamingSplitModeAllOverseas)
+		}
+	case menuIDRoamingSvcToggle:
+		if t.cb.OnToggleRoamingService != nil {
+			go t.cb.OnToggleRoamingService(st.RoamingServiceRunning)
 		}
 	case menuIDQuickPair:
 		if t.cb.OnQuickPair != nil {

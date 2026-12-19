@@ -179,7 +179,11 @@ func TestRoamingGuardPreProbeTeardownAndHomeLANWakeup(t *testing.T) {
 		case "/api/ai-butler/roaming-profile":
 			profileSyncHits.Add(1)
 			// Simulate a slow profile endpoint to verify CheckOnce does not block on it when prevProf exists.
-			time.Sleep(800 * time.Millisecond)
+			select {
+			case <-time.After(800 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"router_name":"成蹊路由器"}`))
 		default:
@@ -241,6 +245,9 @@ func TestRoamingGuardPreProbeTeardownAndHomeLANWakeup(t *testing.T) {
 	if elapsed >= 500*time.Millisecond {
 		t.Fatalf("expected CheckOnce not to block on 800ms profile sync, took %v", elapsed)
 	}
+	// Cancel any in-flight async profile sync before t.TempDir() cleanup to avoid Windows RemoveAll race.
+	routerSrv.CloseClientConnections()
+	time.Sleep(20 * time.Millisecond)
 }
 
 func TestDefaultProbeLoopbackPortRequiresRealHTTPResponse(t *testing.T) {

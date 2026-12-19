@@ -84,11 +84,7 @@ func buildClientMcpEntry(spec McpClientSpec, mcpURL, bearerToken, helperExePath 
 
 // writeCairnBackup writes <configPath>.cairn.bak in the same directory before modifying an existing config file.
 func writeCairnBackup(configPath string, rawBytes []byte) (string, error) {
-	bakPath := configPath + ".cairn.bak"
-	if err := os.WriteFile(bakPath, rawBytes, 0600); err != nil {
-		return "", err
-	}
-	return bakPath, nil
+	return backupFileWithSuffix(configPath, ".cairn.bak", rawBytes)
 }
 
 // MergeMcpClientEntry losslessly merges root[spec.RootKey][serverName] = entry into configPath,
@@ -191,7 +187,7 @@ func MergeMcpClientEntry(clientLabel, configPath, rootKey, serverName string, en
 	}
 	outBytes = append(outBytes, '\n')
 
-	if err := os.WriteFile(configPath, outBytes, 0600); err != nil {
+	if err := writeFileAtomic(configPath, outBytes, 0600); err != nil {
 		return McpClientSyncResult{
 			Client:     clientLabel,
 			ConfigPath: configPath,
@@ -313,7 +309,7 @@ func RemoveMcpJSONConfig(clientLabel, configPath, serverName string) McpClientSy
 		}
 	}
 	outBytes = append(outBytes, '\n')
-	if err := os.WriteFile(configPath, outBytes, 0600); err != nil {
+	if err := writeFileAtomic(configPath, outBytes, 0600); err != nil {
 		return McpClientSyncResult{
 			Client:     clientLabel,
 			ConfigPath: configPath,

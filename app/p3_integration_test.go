@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -126,8 +127,8 @@ func TestAIGuardStateSyncsToOwnRoamingActiveAndFullDiagReport(t *testing.T) {
 }
 
 func TestPhase3VersionAndADR016RoamingBoxTokens(t *testing.T) {
-	if AppVersion != "1.3.0" {
-		t.Fatalf("expected AppVersion 1.3.0, got %q", AppVersion)
+	if AppVersion != "1.3.1" {
+		t.Fatalf("expected AppVersion 1.3.1, got %q", AppVersion)
 	}
 	if DBIPAttribution != "IP Geolocation by DB-IP" {
 		t.Fatalf("unexpected DB-IP attribution: %q", DBIPAttribution)
@@ -137,8 +138,20 @@ func TestPhase3VersionAndADR016RoamingBoxTokens(t *testing.T) {
 			t.Fatalf("panelHeadCSS must not reference removed pre-ADR-016 token %q", bad)
 		}
 	}
-	if !strings.Contains(panelHeadCSS, ".roaming-svc-box") || !strings.Contains(panelHeadCSS, "background: var(--card-alt);") {
-		t.Fatalf("panelHeadCSS must style .roaming-svc-box with ADR-016 --card-alt token")
+	if !strings.Contains(panelHeadCSS, ".roaming-svc-row") || !strings.Contains(panelHeadCSS, "background: var(--card-alt);") {
+		t.Fatalf("panelHeadCSS must style .roaming-svc-row with ADR-016 --card-alt token")
+	}
+	if !strings.Contains(panelHeadCSS, ".discover-pill") || !strings.Contains(panelBodyHTML, `id="pairDiscoverRow"`) {
+		t.Fatalf("expected P1-4B LAN discovery pill styles and DOM container")
+	}
+	if !strings.Contains(panelScriptHTML, "parseSmartPairInput") || !strings.Contains(panelScriptHTML, "qs.get('open') === 'ai'") {
+		t.Fatalf("expected P1-4A/B smart pair parser and ?open=ai handler in panelScriptHTML")
+	}
+	if regexp.MustCompile(`\besc\(`).MatchString(panelScriptHTML) {
+		t.Fatalf("panelScriptHTML must not call undefined esc(...); use escHTML(...)")
+	}
+	if !strings.Contains(panelScriptHTML, `data-discover-ip="' + escHTML(r.ip)`) {
+		t.Fatalf("expected .discover-pill rendering to escape via escHTML(...)")
 	}
 }
 

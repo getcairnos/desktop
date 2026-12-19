@@ -53,7 +53,7 @@ func TestIsLoopbackRemoteAddr(t *testing.T) {
 
 	badAddrs := []string{
 		"",
-		"192.168.101.203:12345",
+		"192.168.10.203:12345",
 		"10.0.0.5:8080",
 		"8.8.8.8:443",
 		"[2001:db8::1]:443",
@@ -247,23 +247,158 @@ func TestWebPanelRoamingServiceInstallUninstallEndpoints(t *testing.T) {
 func TestWebPanelZeroCLIRoamingServiceUIElements(t *testing.T) {
 	html := panelHeadCSS + panelBodyHTML + panelScriptHTML
 	mustContain := []string{
+		`id="brandLogoImg"`,
+		`/favicon.png?v=cairn2`,
 		`id="roamingServiceActionRow"`,
+		`class="roaming-svc-row"`,
 		`id="roamingSvcStatusDot"`,
 		`id="roamingSvcStatusBadge"`,
-		`id="roamingSvcActionDesc"`,
 		`id="btnInstallRoamingSvc"`,
 		`id="btnUninstallRoamingSvc"`,
-		`开启护航服务（点一下并允许授权）`,
-		`停用并清理护航服务`,
+		`防抢跑护航`,
+		`停用清理`,
 		`/api/roaming-service/install`,
 		`/api/roaming-service/uninstall`,
 		`你取消了系统管理员授权，未做任何改动`,
-		`id="roamingRepairBar"`,
-		`id="btnRepairRoamingSvc"`,
+		`程序位置有变动，点击修复即可更新服务路径`,
+		`if (enabled && !state.roamingSvcRunning)`,
+		`if (state.roamingSvcBusy)`,
 	}
 	for _, needle := range mustContain {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("expected webpanel HTML/JS to contain %q", needle)
 		}
+	}
+	// Ensure legacy bulky multi-line action box, giant button copy, and duplicate roamingRepairBar are removed (ADR-008).
+	mustNotContain := []string{
+		`id="roamingSvcActionDesc"`,
+		`id="roamingRepairBar"`,
+		`id="btnRepairRoamingSvc"`,
+		`开启护航服务（点一下并允许授权）`,
+		`>停用并清理护航服务</button>`,
+	}
+	for _, needle := range mustNotContain {
+		if strings.Contains(html, needle) {
+			t.Fatalf("expected legacy bulky element %q to be removed", needle)
+		}
+	}
+}
+
+func TestMaybePromptStartupRoamingInstallAllPaths(t *testing.T) {
+	origPrompt := promptStartupRoamingInstallFn
+	origQuery := queryRoamingServiceSCMStatusFn
+	origInstall := installRoamingServiceElevatedFn
+	defer func() {
+		promptStartupRoamingInstallFn = origPrompt
+		queryRoamingServiceSCMStatusFn = origQuery
+		installRoamingServiceElevatedFn = origInstall
+	}()
+
+	// 1. Silent mode (--silent) must NEVER prompt or install.
+	promptCalled := 0
+	installCalled := 0
+	queryRoamingServiceSCMStatusFn = func() RoamingServiceSCMStatus {
+		return RoamingServiceSCMStatus{Installed: false, State: "not_installed"}
+	}
+	promptStartupRoamingInstallFn = func(title, body string) bool {
+		promptCalled++
+		return true
+	}
+	installRoamingServiceElevatedFn = func() error {
+		installCalled++
+		return nil
+	}
+	appSilent := NewAppController("192.168.101.1", 80)
+	if got := appSilent.MaybePromptStartupRoamingInstall(true); got != StartupPromptSkippedSilent {
+		t.Fatalf("expected %q on silent launch, got %q", StartupPromptSkippedSilent, got)
+	}
+	if promptCalled != 0 || installCalled != 0 {
+		t.Fatalf("silent launch must not prompt or install, got prompt=%d install=%d", promptCalled, installCalled)
+	}
+
+	// 2. Already running service must NEVER prompt.
+	queryRoamingServiceSCMStatusFn = func() RoamingServiceSCMStatus {
+		return RoamingServiceSCMStatus{Installed: true, State: "running", BinaryMatches: true}
+	}
+	appRunning := NewAppController("192.168.101.1", 80)
+	if got := appRunning.MaybePromptStartupRoamingInstall(false); got != StartupPromptSkippedRunning {
+		t.Fatalf("expected %q when service is already running, got %q", StartupPromptSkippedRunning, got)
+	}
+	if promptCalled != 0 || installCalled != 0 {
+		t.Fatalf("running service must not prompt or install, got prompt=%d install=%d", promptCalled, installCalled)
+	}
+
+	// 3. User clicks "No" -> declined, and second call in same run does NOT re-prompt.
+	queryRoamingServiceSCMStatusFn = func() RoamingServiceSCMStatus {
+		return RoamingServiceSCMStatus{Installed: false, State: "not_installed"}
+	}
+	var gotTitle, gotBody string
+	promptStartupRoamingInstallFn = func(title, body string) bool {
+		promptCalled++
+		gotTitle = title
+		gotBody = body
+		return false
+	}
+	appDecline := NewAppController("192.168.101.1", 80)
+	if got := appDecline.MaybePromptStartupRoamingInstall(false); got != StartupPromptDeclined {
+		t.Fatalf("expected %q when user declines, got %q", StartupPromptDeclined, got)
+	}
+	if gotTitle != StartupRoamingPromptTitle || !strings.Contains(gotBody, "出差防抢跑护航服务") {
+		t.Fatalf("unexpected prompt title/body: title=%q body=%q", gotTitle, gotBody)
+	}
+	if got := appDecline.MaybePromptStartupRoamingInstall(false); got != StartupPromptSkippedAlready {
+		t.Fatalf("expected %q on second prompt attempt, got %q", StartupPromptSkippedAlready, got)
+	}
+	if promptCalled != 1 || installCalled != 0 {
+		t.Fatalf("expected promptCalled=1 installCalled=0, got prompt=%d install=%d", promptCalled, installCalled)
+	}
+
+	// 4. User clicks "Yes" and UAC succeeds.
+	promptCalled = 0
+	installCalled = 0
+	promptStartupRoamingInstallFn = func(title, body string) bool {
+		promptCalled++
+		return true
+	}
+	installRoamingServiceElevatedFn = func() error {
+		installCalled++
+		return nil
+	}
+	appOK := NewAppController("192.168.101.1", 80)
+	if got := appOK.MaybePromptStartupRoamingInstall(false); got != StartupPromptInstallSucceeded {
+		t.Fatalf("expected %q on install success, got %q", StartupPromptInstallSucceeded, got)
+	}
+	if promptCalled != 1 || installCalled != 1 {
+		t.Fatalf("expected promptCalled=1 installCalled=1, got prompt=%d install=%d", promptCalled, installCalled)
+	}
+
+	// 5. User clicks "Yes" then cancels UAC -> quiet cancel outcome.
+	installRoamingServiceElevatedFn = func() error {
+		return ErrRoamingServiceElevationCancelled
+	}
+	appCancel := NewAppController("192.168.101.1", 80)
+	if got := appCancel.MaybePromptStartupRoamingInstall(false); got != StartupPromptInstallCancelled {
+		t.Fatalf("expected %q on UAC cancel, got %q", StartupPromptInstallCancelled, got)
+	}
+
+	// 6. User clicks "Yes" and install returns unexpected error -> failed outcome.
+	installRoamingServiceElevatedFn = func() error {
+		return errors.New("mock sc.exe denied")
+	}
+	appFail := NewAppController("192.168.101.1", 80)
+	if got := appFail.MaybePromptStartupRoamingInstall(false); got != StartupPromptInstallFailed {
+		t.Fatalf("expected %q on install error, got %q", StartupPromptInstallFailed, got)
+	}
+}
+
+func TestTrayVisualStateIncludesRoamingService(t *testing.T) {
+	st := ComputeTrayVisualState(TrayVisualStateInput{
+		BusState:                BusStateConnected,
+		RouterIP:                "192.168.101.1",
+		RoamingServiceInstalled: true,
+		RoamingServiceRunning:   true,
+	})
+	if !st.RoamingServiceInstalled || !st.RoamingServiceRunning {
+		t.Fatalf("expected RoamingServiceInstalled/Running to propagate to TrayVisualState, got %+v", st)
 	}
 }

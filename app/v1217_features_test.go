@@ -358,9 +358,8 @@ func TestWebPanelV1217UIElementsAndAPIs(t *testing.T) {
 
 	for _, must := range []string{
 		`id="savedRoutersList"`,
-		`id="roamingRepairBar"`,
-		`id="btnRepairRoamingSvc"`,
-		`一键启动/修复服务`,
+		`id="roamingServiceActionRow"`,
+		`id="btnInstallRoamingSvc"`,
 		`id="popoverLanDevicesCard"`,
 		`id="lanDevicesList"`,
 		`id="btnRefreshLanDevices"`,

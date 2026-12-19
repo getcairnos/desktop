@@ -45,7 +45,8 @@ type iconInfo struct {
 	HbmColor uintptr
 }
 
-// createStatusIcon builds a crisp 32x32 32-bit ARGB HICON in memory (a glowing badge with outer ring & highlight).
+// createStatusIcon builds a crisp 32x32 32-bit ARGB HICON in memory (a glowing solid-color
+// status orb with outer ring & specular highlight so 16x16 tray states are unmistakable).
 func createStatusIcon(r, g, b byte, ringR, ringG, ringB byte) uintptr {
 	const size = 32
 	bi := bitmapInfo{
@@ -68,10 +69,13 @@ func createStatusIcon(r, g, b byte, ringR, ringG, ringB byte) uintptr {
 		0,
 		0,
 	)
-	if hColor == 0 || bits == nil {
+	if hColor == 0 {
 		return 0
 	}
 	defer procDeleteObject.Call(hColor)
+	if bits == nil {
+		return 0
+	}
 
 	pixels := unsafe.Slice((*byte)(bits), size*size*4)
 	cx, cy := float64(size-1)/2.0, float64(size-1)/2.0

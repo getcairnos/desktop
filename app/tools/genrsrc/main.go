@@ -56,17 +56,21 @@ func main() {
 	outSyso := flag.String("out", "rsrc_windows_amd64.syso", "output .syso path")
 	outIco := flag.String("ico", "assets/cairn.ico", "optional output .ico path")
 	outManifest := flag.String("manifest", "assets/CairnHelper.manifest", "optional output .manifest path")
+	pngDir := flag.String("png-dir", "assets", "directory containing official icon128.png")
 	flag.Parse()
 
-	sizes := []int{16, 32, 48, 256}
-	pngIcons := make([][]byte, 0, len(sizes))
-	for _, sz := range sizes {
-		img := renderCairnIcon(sz)
-		var buf bytes.Buffer
-		if err := png.Encode(&buf, img); err != nil {
-			fatal("encode png %d: %v", sz, err)
+	sizes, pngIcons := loadOfficialPNGIcons(*pngDir)
+	if len(pngIcons) == 0 {
+		sizes = []int{16, 32, 48, 256}
+		pngIcons = make([][]byte, 0, len(sizes))
+		for _, sz := range sizes {
+			img := renderCairnIcon(sz)
+			var buf bytes.Buffer
+			if err := png.Encode(&buf, img); err != nil {
+				fatal("encode png %d: %v", sz, err)
+			}
+			pngIcons = append(pngIcons, buf.Bytes())
 		}
-		pngIcons = append(pngIcons, buf.Bytes())
 	}
 
 	if *outIco != "" {
@@ -146,6 +150,174 @@ func writeFileCreatingDirs(path string, data []byte) error {
 		}
 	}
 	return os.WriteFile(path, data, 0644)
+}
+
+func loadOfficialPNGIcons(dir string) ([]int, [][]byte) {
+	if dir == "" {
+		return nil, nil
+	}
+	srcPath := filepath.Join(dir, "icon128.png")
+	raw128, err := os.ReadFile(srcPath)
+	if err != nil || len(raw128) == 0 {
+		return nil, nil
+	}
+	srcImg, err := png.Decode(bytes.NewReader(raw128))
+	if err != nil {
+		fatal("decode official png %s: %v", srcPath, err)
+	}
+
+	targetSizes := []int{16, 32, 48, 64, 128, 256}
+	sizes := make([]int, 0, len(targetSizes))
+	icons := make([][]byte, 0, len(targetSizes))
+	for _, sz := range targetSizes {
+		if sz == 128 {
+			sizes = append(sizes, sz)
+			icons = append(icons, raw128)
+			continue
+		}
+		var scaled *image.NRGBA
+		if sz < srcImg.Bounds().Dx() {
+			scaled = resizeImageArea(srcImg, sz, sz)
+		} else {
+			scaled = resizeImageBilinear(srcImg, sz, sz)
+		}
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, scaled); err != nil {
+			fatal("encode %dpx png: %v", sz, err)
+		}
+		sizes = append(sizes, sz)
+		icons = append(icons, buf.Bytes())
+	}
+	return sizes, icons
+}
+
+func resizeImageArea(src image.Image, dstW, dstH int) *image.NRGBA {
+	sb := src.Bounds()
+	srcW, srcH := sb.Dx(), sb.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return dst
+	}
+	nrgba := image.NewNRGBA(image.Rect(0, 0, srcW, srcH))
+	for y := 0; y < srcH; y++ {
+		for x := 0; x < srcW; x++ {
+			nrgba.Set(x, y, color.NRGBAModel.Convert(src.At(sb.Min.X+x, sb.Min.Y+y)))
+		}
+	}
+	scaleX := float64(srcW) / float64(dstW)
+	scaleY := float64(srcH) / float64(dstH)
+	for y := 0; y < dstH; y++ {
+		sy0 := float64(y) * scaleY
+		sy1 := float64(y+1) * scaleY
+		iy0 := int(math.Floor(sy0))
+		iy1 := int(math.Ceil(sy1))
+		if iy1 > srcH {
+			iy1 = srcH
+		}
+		for x := 0; x < dstW; x++ {
+			sx0 := float64(x) * scaleX
+			sx1 := float64(x+1) * scaleX
+			ix0 := int(math.Floor(sx0))
+			ix1 := int(math.Ceil(sx1))
+			if ix1 > srcW {
+				ix1 = srcW
+			}
+			var sumR, sumG, sumB, sumA, sumW float64
+			for sy := iy0; sy < iy1; sy++ {
+				wy := math.Min(float64(sy+1), sy1) - math.Max(float64(sy), sy0)
+				if wy <= 0 {
+					continue
+				}
+				for sx := ix0; sx < ix1; sx++ {
+					wx := math.Min(float64(sx+1), sx1) - math.Max(float64(sx), sx0)
+					if wx <= 0 {
+						continue
+					}
+					w := wx * wy
+					c := nrgba.NRGBAAt(sx, sy)
+					a := float64(c.A)
+					sumR += float64(c.R) * a * w
+					sumG += float64(c.G) * a * w
+					sumB += float64(c.B) * a * w
+					sumA += a * w
+					sumW += w
+				}
+			}
+			if sumW <= 1e-6 || sumA <= 1e-3 {
+				continue
+			}
+			dst.SetNRGBA(x, y, color.NRGBA{
+				R: clampU8(sumR / sumA),
+				G: clampU8(sumG / sumA),
+				B: clampU8(sumB / sumA),
+				A: clampU8(sumA / sumW),
+			})
+		}
+	}
+	return dst
+}
+
+func resizeImageBilinear(src image.Image, dstW, dstH int) *image.NRGBA {
+	sb := src.Bounds()
+	srcW, srcH := sb.Dx(), sb.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	if srcW <= 0 || srcH <= 0 {
+		return dst
+	}
+	nrgba := image.NewNRGBA(image.Rect(0, 0, srcW, srcH))
+	for y := 0; y < srcH; y++ {
+		for x := 0; x < srcW; x++ {
+			nrgba.Set(x, y, color.NRGBAModel.Convert(src.At(sb.Min.X+x, sb.Min.Y+y)))
+		}
+	}
+	for y := 0; y < dstH; y++ {
+		fy := (float64(y)+0.5)*float64(srcH)/float64(dstH) - 0.5
+		y0 := int(math.Floor(fy))
+		y1 := y0 + 1
+		wy := fy - float64(y0)
+		if y0 < 0 {
+			y0 = 0
+			wy = 0
+		}
+		if y1 >= srcH {
+			y1 = srcH - 1
+		}
+		for x := 0; x < dstW; x++ {
+			fx := (float64(x)+0.5)*float64(srcW)/float64(dstW) - 0.5
+			x0 := int(math.Floor(fx))
+			x1 := x0 + 1
+			wx := fx - float64(x0)
+			if x0 < 0 {
+				x0 = 0
+				wx = 0
+			}
+			if x1 >= srcW {
+				x1 = srcW - 1
+			}
+			c00 := nrgba.NRGBAAt(x0, y0)
+			c10 := nrgba.NRGBAAt(x1, y0)
+			c01 := nrgba.NRGBAAt(x0, y1)
+			c11 := nrgba.NRGBAAt(x1, y1)
+			w00 := (1 - wx) * (1 - wy)
+			w10 := wx * (1 - wy)
+			w01 := (1 - wx) * wy
+			w11 := wx * wy
+			a := float64(c00.A)*w00 + float64(c10.A)*w10 + float64(c01.A)*w01 + float64(c11.A)*w11
+			if a <= 1e-3 {
+				continue
+			}
+			r := (float64(c00.R)*float64(c00.A)*w00 + float64(c10.R)*float64(c10.A)*w10 + float64(c01.R)*float64(c01.A)*w01 + float64(c11.R)*float64(c11.A)*w11) / a
+			g := (float64(c00.G)*float64(c00.A)*w00 + float64(c10.G)*float64(c10.A)*w10 + float64(c01.G)*float64(c01.A)*w01 + float64(c11.G)*float64(c11.A)*w11) / a
+			b := (float64(c00.B)*float64(c00.A)*w00 + float64(c10.B)*float64(c10.A)*w10 + float64(c01.B)*float64(c01.A)*w01 + float64(c11.B)*float64(c11.A)*w11) / a
+			dst.SetNRGBA(x, y, color.NRGBA{
+				R: clampU8(r),
+				G: clampU8(g),
+				B: clampU8(b),
+				A: clampU8(a),
+			})
+		}
+	}
+	return dst
 }
 
 // --- Icon Rendering (Cairn Hex-Shield + Emerald-Cyan Core) ---

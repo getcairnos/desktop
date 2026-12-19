@@ -5,8 +5,19 @@ import (
 	"strings"
 )
 
+// TrayRouterItem represents a saved Cairn router shown in the tray quick-switch menu.
+type TrayRouterItem struct {
+	ID       string
+	Name     string
+	RouterIP string
+	Active   bool
+}
+
+const maxTraySavedRouters = 5
+
 // TrayVisualStateInput aggregates all connection channels that determine whether
-// the system tray icon should show green (online), amber (connecting/pairing), or grey (offline).
+// the system tray icon should show green (online), red (Fail-Closed alert),
+// amber (connecting/pairing/attention), or grey (offline).
 type TrayVisualStateInput struct {
 	BusState          BusState
 	Pairing           bool
@@ -15,12 +26,20 @@ type TrayVisualStateInput struct {
 	AutoStart         bool
 	MuteNotifications bool
 
+	// Saved paired routers (up to 5 shown in tray context menu for one-click switch)
+	SavedRouters []TrayRouterItem
+	// Active roaming split mode: "ai_focus" | "all_overseas"
+	RoamingSplitMode string
+
 	// Home roaming tunnel (zero-driver --no-tun or CairnRoamingSvc TUN)
 	RoamingTunnelConnected bool
 	RoamingTunnelMode      string
 	RoamingTunActive       bool
 	RoamingGuardState      string
 	RoamingFailClosed      bool
+	// CairnRoamingSvc Windows service state (for tray context menu shortcut)
+	RoamingServiceInstalled bool
+	RoamingServiceRunning   bool
 }
 
 // isRoamingTunnelOnline returns true when any home-roaming tunnel path is connected/active.
@@ -36,7 +55,7 @@ func isRoamingTunnelOnline(in TrayVisualStateInput) bool {
 	return strings.EqualFold(strings.TrimSpace(in.RoamingGuardState), RoamingStateRoamingTunnelHome)
 }
 
-// ComputeTrayVisualState is a pure function computing tray icon state (green/amber/grey),
+// ComputeTrayVisualState is a pure function computing tray icon state (green/red/amber/grey),
 // first context-menu status line, and hover tooltip from all active channels.
 //
 // Green (Connected=true) is guaranteed whenever ANY active channel is online:
@@ -53,6 +72,7 @@ func ComputeTrayVisualState(in TrayVisualStateInput) TrayVisualState {
 	busConnected := in.BusState == BusStateConnected
 
 	connected := false
+	alert := false
 	pairing := false
 	statusLine := fmt.Sprintf("○ 未连接成蹊路由器 (%s)", ip)
 	tooltip := fmt.Sprintf("%s - 未连接", AppNameCN)
@@ -67,6 +87,10 @@ func ComputeTrayVisualState(in TrayVisualStateInput) TrayVisualState {
 			tooltip = fmt.Sprintf("%s - 等待路由器网页点击允许...", AppNameCN)
 		}
 
+	case in.RoamingFailClosed:
+		alert = true
+		statusLine = "● 断链熔断保护中 · AI 已拦截防泄露"
+		tooltip = fmt.Sprintf("%s - 断链熔断保护中（已阻断受保护 AI 客户端公网直连）", AppNameCN)
 	case busConnected:
 		connected = true
 		if roamingOnline {
@@ -92,11 +116,8 @@ func ComputeTrayVisualState(in TrayVisualStateInput) TrayVisualState {
 		statusLine = fmt.Sprintf("◐ 正在建立回家漫游隧道 (%s)...", ip)
 		tooltip = fmt.Sprintf("%s - 正在建立回家漫游隧道...", AppNameCN)
 
-	case in.RoamingFailClosed:
-		statusLine = "● 断链熔断保护中 · AI 已拦截防泄露"
-		tooltip = fmt.Sprintf("%s - 断链熔断保护中（已阻断受保护 AI 客户端公网直连）", AppNameCN)
-
 	case in.BusState == BusStateAuthExpired:
+		pairing = true
 		statusLine = "○ 凭证已失效 (401)，请重新配对"
 		tooltip = fmt.Sprintf("%s - 凭证已失效，点击重新配对", AppNameCN)
 
@@ -106,13 +127,28 @@ func ComputeTrayVisualState(in TrayVisualStateInput) TrayVisualState {
 		tooltip = fmt.Sprintf("%s - 连接中...", AppNameCN)
 	}
 
+	var savedRouters []TrayRouterItem
+	if len(in.SavedRouters) > 0 {
+		limit := len(in.SavedRouters)
+		if limit > maxTraySavedRouters {
+			limit = maxTraySavedRouters
+		}
+		savedRouters = make([]TrayRouterItem, limit)
+		copy(savedRouters, in.SavedRouters[:limit])
+	}
+
 	return TrayVisualState{
-		Connected:         connected,
-		Pairing:           pairing,
-		StatusLine:        statusLine,
-		Tooltip:           tooltip,
-		RouterIP:          ip,
-		AutoStart:         in.AutoStart,
-		MuteNotifications: in.MuteNotifications,
+		Connected:               connected,
+		Alert:                   alert,
+		Pairing:                 pairing,
+		StatusLine:              statusLine,
+		Tooltip:                 tooltip,
+		RouterIP:                ip,
+		AutoStart:               in.AutoStart,
+		MuteNotifications:       in.MuteNotifications,
+		SavedRouters:            savedRouters,
+		RoamingSplitMode:        NormalizeRoamingSplitMode(in.RoamingSplitMode),
+		RoamingServiceInstalled: in.RoamingServiceInstalled,
+		RoamingServiceRunning:   in.RoamingServiceRunning,
 	}
 }

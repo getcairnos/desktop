@@ -189,10 +189,7 @@ func (m *ClientConfigSyncManager) homeDir() string {
 			return d
 		}
 	}
-	if d, err := os.UserHomeDir(); err == nil {
-		return d
-	}
-	return os.Getenv("USERPROFILE")
+	return resolveUserHomeDir()
 }
 
 func (m *ClientConfigSyncManager) runningProcs() []RunningProcessInfo {
@@ -1037,13 +1034,13 @@ func (w *workBuddyConfigAdapter) ApplyPacks(homeDir string, packs map[string]Pac
 		}
 		existing = parsed
 		// Create timestamped backup before modifying.
-		bakPath := cfgPath + ".bak_" + time.Now().Format("20060102_150405")
 		rawOrig, rErr := os.ReadFile(cfgPath)
 		if rErr != nil {
 			res.Error = fmt.Sprintf("备份原 models.json 失败: %v", rErr)
 			return res
 		}
-		if wErr := os.WriteFile(bakPath, rawOrig, 0600); wErr != nil {
+		bakPath, wErr := backupFileWithSuffix(cfgPath, ".bak_"+time.Now().Format("20060102_150405"), rawOrig)
+		if wErr != nil {
 			res.Error = fmt.Sprintf("写入备份文件失败: %v", wErr)
 			return res
 		}
@@ -1198,20 +1195,4 @@ func isRouterOrLocalGatewayURL(lowURL string) bool {
 		return false
 	}
 	return ip.IsPrivate() || ip.IsLoopback()
-}
-
-func atomicReplaceFile(tmpPath, destPath string) error {
-	if err := os.Rename(tmpPath, destPath); err == nil {
-		return nil
-	}
-	// On Windows, os.Rename may fail if destPath exists on older Go/FS combinations; remove and retry.
-	data, err := os.ReadFile(tmpPath)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(destPath, data, 0600); err != nil {
-		return err
-	}
-	_ = os.Remove(tmpPath)
-	return nil
 }

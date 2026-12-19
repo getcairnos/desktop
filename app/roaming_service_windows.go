@@ -24,9 +24,17 @@ var (
 	procQueryServiceStatus            = modAdvapi32.NewProc("QueryServiceStatus")
 	procQueryServiceConfigW           = modAdvapi32.NewProc("QueryServiceConfigW")
 	procCloseServiceHandle            = modAdvapi32.NewProc("CloseServiceHandle")
+	procMessageBoxW                   = modUser32.NewProc("MessageBoxW")
 )
 
 const (
+	mbYesNo         = 0x00000004
+	mbIconQuestion  = 0x00000020
+	mbSetForeground = 0x00010000
+	mbTopmost       = 0x00040000
+	idYes           = 6
+	idNo            = 7
+
 	winServiceOwnProcess        = 0x00000010
 	winServiceStopped           = 0x00000001
 	winServiceStartPending      = 0x00000002
@@ -527,4 +535,20 @@ func UninstallRoamingServiceElevated() error {
 		return UninstallRoamingServiceDirect()
 	}
 	return runSelfElevatedFlag(RoamingServiceUninstallFlag)
+}
+
+// PromptStartupRoamingInstallNative displays a native topmost Windows Yes/No confirmation dialog
+// asking the user whether to enable CairnRoamingSvc on manual double-click launch.
+func PromptStartupRoamingInstallNative(title, body string) bool {
+	titlePtr, err := syscall.UTF16PtrFromString(title)
+	if err != nil {
+		return false
+	}
+	bodyPtr, err := syscall.UTF16PtrFromString(body)
+	if err != nil {
+		return false
+	}
+	flags := uintptr(mbYesNo | mbIconQuestion | mbSetForeground | mbTopmost)
+	r0, _, _ := procMessageBoxW.Call(0, uintptr(unsafe.Pointer(bodyPtr)), uintptr(unsafe.Pointer(titlePtr)), flags)
+	return r0 == idYes
 }

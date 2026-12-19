@@ -16,11 +16,16 @@ type PathsEnv struct {
 	LocalAppData string
 }
 
-func DefaultPathsEnv() PathsEnv {
-	home := os.Getenv("USERPROFILE")
+func resolveUserHomeDir() string {
+	home := strings.TrimSpace(os.Getenv("USERPROFILE"))
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
+	return strings.TrimSpace(home)
+}
+
+func DefaultPathsEnv() PathsEnv {
+	home := resolveUserHomeDir()
 	appData := os.Getenv("APPDATA")
 	if appData == "" && home != "" {
 		appData = filepath.Join(home, "AppData", "Roaming")
@@ -34,6 +39,44 @@ func DefaultPathsEnv() PathsEnv {
 		AppData:      appData,
 		LocalAppData: localAppData,
 	}
+}
+
+// backupFileWithSuffix writes a backup copy next to configPath using the given suffix.
+func backupFileWithSuffix(configPath, suffix string, rawBytes []byte) (string, error) {
+	bakPath := configPath + suffix
+	if err := os.WriteFile(bakPath, rawBytes, 0600); err != nil {
+		return "", err
+	}
+	return bakPath, nil
+}
+
+// atomicReplaceFile moves tmpPath onto destPath with a Windows-safe fallback.
+func atomicReplaceFile(tmpPath, destPath string) error {
+	if err := os.Rename(tmpPath, destPath); err == nil {
+		return nil
+	}
+	data, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(destPath, data, 0600); err != nil {
+		return err
+	}
+	_ = os.Remove(tmpPath)
+	return nil
+}
+
+// writeFileAtomic writes data to a sibling .tmp file and atomically replaces destPath.
+func writeFileAtomic(destPath string, data []byte, perm os.FileMode) error {
+	tmpPath := destPath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, perm); err != nil {
+		return err
+	}
+	if err := atomicReplaceFile(tmpPath, destPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 type AIToolInfo struct {
