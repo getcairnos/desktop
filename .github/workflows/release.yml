@@ -25,9 +25,6 @@ jobs:
   release:
     name: Build, Sign & Publish Release (Windows x64)
     runs-on: windows-latest
-    env:
-      TEMP: ${{ runner.temp }}
-      TMP: ${{ runner.temp }}
     defaults:
       run:
         shell: pwsh
@@ -35,6 +32,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Normalize Windows TEMP path
+        run: |
+          "TEMP=$($env:RUNNER_TEMP)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$($env:RUNNER_TEMP)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Set up Go 1.24
         uses: actions/setup-go@v5
