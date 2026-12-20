@@ -40,7 +40,7 @@ func TestBuildEasyTierNoTunArgs(t *testing.T) {
 		"-p", "wss://38.190.226.177:8443",
 		"-p", "udp://relay2.example.com:11010",
 		"--enable-kcp-proxy",
-		"--port-forward", "tcp://127.0.0.1:28123/10.126.126.1:80",
+		"--port-forward", "tcp://127.0.0.1:28123/192.168.101.1:80",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("buildEasyTierNoTunArgs mismatch:\n got: %#v\nwant: %#v", got, want)
@@ -53,7 +53,7 @@ func TestBuildEasyTierNoTunArgs(t *testing.T) {
 		t.Fatalf("SECURITY VIOLATION: buildEasyTierNoTunArgs must not expose NetworkSecret in CLI args: %#v", got)
 	}
 
-	// Empty RouterMeshIP -> fallback to homeLANIP; empty peers -> fallback to DefaultEasyTierPublicPeers; EnableKCP=false omitted; port <=0 defaults to 80
+	// Empty homeLANIP -> fallback to RouterMeshIP; empty peers -> no dead fallback peers injected; EnableKCP=false omitted; port <=0 defaults to 80
 	cfgMinimal := EasyTierRoamingConfig{
 		Enabled:      true,
 		NetworkName:  "cairn-min",
@@ -67,11 +67,8 @@ func TestBuildEasyTierNoTunArgs(t *testing.T) {
 		"-l", easyTierP2PListenerIPv6,
 		"-d",
 		"--network-name", "cairn-min",
+		"--port-forward", "tcp://127.0.0.1:29000/10.144.0.1:80",
 	}
-	for _, p := range DefaultEasyTierPublicPeers {
-		wantMin = append(wantMin, "-p", p)
-	}
-	wantMin = append(wantMin, "--port-forward", "tcp://127.0.0.1:29000/10.144.0.1:80")
 	if !reflect.DeepEqual(gotMin, wantMin) {
 		t.Fatalf("buildEasyTierNoTunArgs minimal mismatch:\n got: %#v\nwant: %#v", gotMin, wantMin)
 	}
@@ -322,7 +319,7 @@ func TestRoamingUnifiedProxySeamlessSwitchAndSSE(t *testing.T) {
 	if len(startedArgs) == 0 || startedArgs[0] != "--no-tun" {
 		t.Fatalf("expected easytier started with --no-tun, got args=%#v", startedArgs)
 	}
-	wantFwd := fmt.Sprintf("tcp://127.0.0.1:%d/10.126.126.1:80", tunnelPort)
+	wantFwd := fmt.Sprintf("tcp://127.0.0.1:%d/192.168.101.1:80", tunnelPort)
 	argsJoined := strings.Join(startedArgs, " ")
 	if strings.Contains(argsJoined, "--no-listener") || strings.Contains(argsJoined, "--disable-ipv6") {
 		t.Fatalf("expected P2P listeners without --no-listener/--disable-ipv6, got args=%#v", startedArgs)

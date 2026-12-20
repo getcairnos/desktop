@@ -152,7 +152,8 @@ func TestV182_AutoSyncRoamingConfigOnLANThrottleAndPreserve(t *testing.T) {
 }
 
 func TestV182_BuildEasyTierNoTunArgsPriority(t *testing.T) {
-	// Priority 1: explicit RoamingForwardAddr:RoamingForwardPort beats RouterMeshIP and homeLANIP
+	// v1.8.3: homeLANIP:routerPort is ALWAYS primary for WebUI :80 management --port-forward,
+	// even when ADR-014 RoamingForwardAddr/Port and RouterMeshIP are present.
 	cfg1 := EasyTierRoamingConfig{
 		Enabled:            true,
 		NetworkName:        "net-1",
@@ -162,36 +163,33 @@ func TestV182_BuildEasyTierNoTunArgsPriority(t *testing.T) {
 		Peers:              []string{"tcp://custom.peer:11010"},
 	}
 	args1 := strings.Join(buildEasyTierNoTunArgs(cfg1, "192.168.101.1", 28001, 80), " ")
-	if !strings.Contains(args1, "--port-forward tcp://127.0.0.1:28001/100.64.0.1:10868") {
-		t.Fatalf("expected RoamingForwardAddr:Port priority, got: %s", args1)
+	if !strings.Contains(args1, "--port-forward tcp://127.0.0.1:28001/192.168.101.1:80") {
+		t.Fatalf("expected homeLANIP:80 primary target, got: %s", args1)
 	}
 
-	// Priority 2: RouterMeshIP beats homeLANIP when RoamingForwardAddr is empty
+	// Fallback to RouterMeshIP:routerPort only when homeLANIP is empty/unusable
 	cfg2 := EasyTierRoamingConfig{
 		Enabled:      true,
 		NetworkName:  "net-2",
 		RouterMeshIP: "10.144.1.1",
 		Peers:        []string{"tcp://custom.peer:11010"},
 	}
-	args2 := strings.Join(buildEasyTierNoTunArgs(cfg2, "192.168.101.1", 28002, 80), " ")
+	args2 := strings.Join(buildEasyTierNoTunArgs(cfg2, "", 28002, 80), " ")
 	if !strings.Contains(args2, "--port-forward tcp://127.0.0.1:28002/10.144.1.1:80") {
-		t.Fatalf("expected RouterMeshIP over homeLANIP, got: %s", args2)
+		t.Fatalf("expected RouterMeshIP fallback when homeLANIP empty, got: %s", args2)
 	}
 
-	// Priority 3: homeLANIP fallback only when RouterMeshIP is empty
+	// Empty peers must NOT inject dead public.easytier.top / public.easytier.cn domains
 	cfg3 := EasyTierRoamingConfig{
 		Enabled:     true,
 		NetworkName: "net-3",
 	}
 	args3 := strings.Join(buildEasyTierNoTunArgs(cfg3, "192.168.101.1", 28003, 80), " ")
 	if !strings.Contains(args3, "--port-forward tcp://127.0.0.1:28003/192.168.101.1:80") {
-		t.Fatalf("expected homeLANIP fallback when RouterMeshIP empty, got: %s", args3)
+		t.Fatalf("expected homeLANIP:80 when RouterMeshIP empty, got: %s", args3)
 	}
-	// Empty peers must inject all redundant DefaultEasyTierPublicPeers
-	for _, peer := range DefaultEasyTierPublicPeers {
-		if !strings.Contains(args3, "-p "+peer) {
-			t.Fatalf("expected fallback peer %s in args: %s", peer, args3)
-		}
+	if strings.Contains(args3, "public.easytier.top") || strings.Contains(args3, "public.easytier.cn") || strings.Contains(args3, "-p ") {
+		t.Fatalf("empty peers must not inject dead fallback peers, got: %s", args3)
 	}
 }
 
@@ -276,6 +274,7 @@ func TestV182_RelaxedProbeTimeoutsAndConnectingDiagnosticHint(t *testing.T) {
 		t.Fatalf("expected missing config diagnostic hint, got %q", stNotCfg.DiagnosticHint)
 	}
 
+	tm.probeRelayFn = func(ctx context.Context, peers []string) bool { return false }
 	tm.mu.Lock()
 	tm.lastHomeProfile = &RoamingHomeProfile{
 		HomeLANIP: "192.168.101.1",
@@ -283,6 +282,7 @@ func TestV182_RelaxedProbeTimeoutsAndConnectingDiagnosticHint(t *testing.T) {
 			Enabled:      true,
 			NetworkName:  "cairn-net",
 			RouterMeshIP: "10.144.1.1",
+			Peers:        []string{"tcp://198.51.100.10:11010"},
 		},
 	}
 	tm.activeMode = RoamingTunnelModeConnecting

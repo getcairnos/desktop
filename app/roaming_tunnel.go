@@ -25,8 +25,6 @@ import (
 )
 
 const (
-	DefaultEasyTierPublicPeer = "tcp://public.easytier.top:11010"
-
 	RoamingTunnelModeDirectLAN      = "direct_lan"
 	RoamingTunnelModeExternalTunnel = "external_tunnel"
 	RoamingTunnelModeTunnel         = "tunnel"
@@ -46,17 +44,12 @@ const (
 
 	defaultAutoPredownloadCooldown = 10 * time.Minute
 	defaultConnectingDiagThreshold = 10 * time.Second
+	defaultRelayProbeCacheTTL      = 5 * time.Second
+	defaultRelayProbeDialTimeout   = 1200 * time.Millisecond
 )
 
-// DefaultEasyTierPublicPeers provides redundant TCP/WSS/UDP fallback public EasyTier relay peers
-// for cellular hotspot / symmetric CGNAT resilience when the router does not supply custom peers.
-var DefaultEasyTierPublicPeers = []string{
-	DefaultEasyTierPublicPeer,
-	"wss://public.easytier.top:11012",
-	"udp://public.easytier.top:11010",
-	"tcp://public.easytier.cn:11010",
-}
-
+// resolveEasyTierPeers returns trimmed, deduplicated router-configured EasyTier relay peers.
+// Never falls back to dead public domains (public.easytier.top / public.easytier.cn).
 func resolveEasyTierPeers(configured []string) []string {
 	seen := make(map[string]struct{}, len(configured))
 	peers := make([]string, 0, len(configured))
@@ -71,12 +64,10 @@ func resolveEasyTierPeers(configured []string) []string {
 		seen[t] = struct{}{}
 		peers = append(peers, t)
 	}
-	if len(peers) > 0 {
-		return peers
+	if len(peers) == 0 {
+		return nil
 	}
-	out := make([]string, len(DefaultEasyTierPublicPeers))
-	copy(out, DefaultEasyTierPublicPeers)
-	return out
+	return peers
 }
 
 // RoamingTunnelStatus is the white-box status snapshot returned to the Web UI.
@@ -120,6 +111,7 @@ type RoamingTunnelStatus struct {
 	AutoDownloading     bool   `json:"auto_downloading,omitempty"`
 	ExpectedInstallPath string `json:"expected_install_path"`
 	EasyTierConfigured  bool   `json:"easytier_configured"`
+	RouterDataPlaneDown bool   `json:"router_data_plane_down,omitempty"`
 	EasyTierNetworkName string `json:"easytier_network_name,omitempty"`
 	RouterMeshIP        string `json:"router_mesh_ip,omitempty"`
 	DiagnosticHint      string `json:"diagnostic_hint,omitempty"`
@@ -253,34 +245,48 @@ func findEasyTierCoreBinaryIn(installPath, exeDir string, lookPath func(string) 
 	return ""
 }
 
+func isUsableWebUIForwardHost(raw string) bool {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return false
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	return !ip.IsUnspecified() && !ip.IsLoopback()
+}
+
+// resolveWebUIForwardHost picks the primary WebUI :80 management forward target:
+//  1. homeLANIP (e.g. 192.168.101.1) — cairn WebUI binds the router LAN IP, not 0.0.0.0 or RouterMeshIP
+//  2. routerMeshIP — fallback only when homeLANIP is empty or unusable
+// ADR-014 proxy forwarder addresses (roaming_forward_addr:roaming_forward_port) are strictly
+// excluded here so they never hijack the WebUI /api/session management tunnel.
+func resolveWebUIForwardHost(homeLANIP, routerMeshIP string) string {
+	if isUsableWebUIForwardHost(homeLANIP) {
+		return strings.TrimSpace(homeLANIP)
+	}
+	if isUsableWebUIForwardHost(routerMeshIP) {
+		return strings.TrimSpace(routerMeshIP)
+	}
+	if h := strings.TrimSpace(homeLANIP); h != "" {
+		return h
+	}
+	return strings.TrimSpace(routerMeshIP)
+}
+
 // buildEasyTierNoTunArgs constructs pure user-space zero-driver CLI arguments for easytier-core.exe.
 // No TUN adapter, no kernel driver, no UAC elevation required.
 // NetworkSecret is intentionally passed via ET_NETWORK_SECRET env var rather than CLI args.
-// Forward target priority:
-//  1. cfg.RoamingForwardAddr:cfg.RoamingForwardPort (router-advertised explicit forward endpoint)
-//  2. cfg.RouterMeshIP:<routerPort> (direct EasyTier mesh interface on router — avoids br-lan subnet hairpin issues)
-//  3. homeLANIP:<routerPort> (fallback only when RouterMeshIP is empty)
+// WebUI management --port-forward target priority:
+//  1. homeLANIP:<routerPort> (primary — cairn binds homeLANIP:80)
+//  2. cfg.RouterMeshIP:<routerPort> (fallback only when homeLANIP is empty/unusable)
 func buildEasyTierNoTunArgs(cfg EasyTierRoamingConfig, homeLANIP string, internalForwardPort int, routerPort int) []string {
 	if routerPort <= 0 {
 		routerPort = DefaultRouterPort
 	}
-	targetHost := ""
+	targetHost := resolveWebUIForwardHost(homeLANIP, cfg.RouterMeshIP)
 	targetPort := routerPort
-	if fwdAddr, inlinePort := sanitizeRoamingForwardAddr(cfg.RoamingForwardAddr); fwdAddr != "" {
-		targetHost = fwdAddr
-		if inlinePort >= 1 && inlinePort <= 65535 {
-			targetPort = inlinePort
-		}
-	}
-	if cfg.RoamingForwardPort >= 1 && cfg.RoamingForwardPort <= 65535 {
-		targetPort = cfg.RoamingForwardPort
-	}
-	if targetHost == "" {
-		targetHost = strings.TrimSpace(cfg.RouterMeshIP)
-	}
-	if targetHost == "" {
-		targetHost = strings.TrimSpace(homeLANIP)
-	}
 	args := []string{
 		"--no-tun",
 		"-l", easyTierP2PListenerIPv4,
@@ -304,27 +310,15 @@ func buildEasyTierNoTunArgs(cfg EasyTierRoamingConfig, homeLANIP string, interna
 // creates the Wintun adapter and injects the company router's LAN subnet route (e.g. 192.168.101.0/24),
 // while retaining --port-forward so 127.0.0.1:<localProxyPort> continues to work seamlessly.
 // NetworkSecret is intentionally passed via ET_NETWORK_SECRET env var rather than CLI args.
+// WebUI management --port-forward target priority:
+//  1. homeLANIP:<routerPort> (primary — cairn binds homeLANIP:80)
+//  2. cfg.RouterMeshIP:<routerPort> (fallback only when homeLANIP is empty/unusable)
 func buildEasyTierTunArgs(cfg EasyTierRoamingConfig, homeLANIP string, internalForwardPort int, routerPort int) []string {
 	if routerPort <= 0 {
 		routerPort = DefaultRouterPort
 	}
-	targetHost := ""
+	targetHost := resolveWebUIForwardHost(homeLANIP, cfg.RouterMeshIP)
 	targetPort := routerPort
-	if fwdAddr, inlinePort := sanitizeRoamingForwardAddr(cfg.RoamingForwardAddr); fwdAddr != "" {
-		targetHost = fwdAddr
-		if inlinePort >= 1 && inlinePort <= 65535 {
-			targetPort = inlinePort
-		}
-	}
-	if cfg.RoamingForwardPort >= 1 && cfg.RoamingForwardPort <= 65535 {
-		targetPort = cfg.RoamingForwardPort
-	}
-	if targetHost == "" {
-		targetHost = strings.TrimSpace(homeLANIP)
-	}
-	if targetHost == "" {
-		targetHost = strings.TrimSpace(cfg.RouterMeshIP)
-	}
 	args := []string{
 		"-l", easyTierP2PListenerIPv4,
 		"-l", easyTierP2PListenerIPv6,
@@ -389,6 +383,7 @@ type RoamingTunnelManager struct {
 	directTargetOvr    string
 	pickForwardPortFn      func() (int, error)
 	probePortFn            func(ctx context.Context, port int) (bool, int64)
+	probeRelayFn           func(ctx context.Context, peers []string) bool
 	startProcessFn         func(ctx context.Context, binPath string, args []string, extraEnv []string) (*exec.Cmd, *limitedBuffer, error)
 	roamingForwardResolver func() (string, int)
 
@@ -417,8 +412,12 @@ type RoamingTunnelManager struct {
 	tunnelDone         chan struct{}
 	tunnelCmd          *exec.Cmd
 	tunnelLogBuf       *limitedBuffer
-	connectingSince    time.Time
-	lastError          string
+	connectingSince        time.Time
+	routerDataPlaneDownMsg string
+	relayProbeAt           time.Time
+	relayProbeKey          string
+	relayProbeOK           bool
+	lastError              string
 	updatedAt          string
 	started            bool
 
@@ -481,6 +480,7 @@ func NewRoamingTunnelManager(
 	}
 	m.pickForwardPortFn = pickFreeLoopbackPort
 	m.probePortFn = defaultProbeLoopbackPort
+	m.probeRelayFn = defaultProbeEasyTierRelayReachable
 	m.startProcessFn = defaultStartEasyTierProcess
 	m.autoPredownloadCooldown = defaultAutoPredownloadCooldown
 	m.listenRetryAttempts = 8
@@ -576,6 +576,16 @@ func (m *RoamingTunnelManager) SetTunMode(enabled bool) {
 	m.mu.Lock()
 	m.tunModeEnabled = enabled
 	m.mu.Unlock()
+}
+
+// SetRouterDataPlaneDown records or clears a router-reported EasyTier data-plane down warning
+// so both manual sync and background LAN auto-sync surface it truthfully in Status().
+func (m *RoamingTunnelManager) SetRouterDataPlaneDown(msg string) {
+	m.mu.Lock()
+	m.routerDataPlaneDownMsg = strings.TrimSpace(msg)
+	m.updatedAt = time.Now().Format("15:04:05")
+	m.mu.Unlock()
+	m.notifyStateChanged()
 }
 
 // ReevaluateCurrentState re-applies the latest roaming state (e.g. after installing/uninstalling CairnRoamingSvc).
@@ -1177,6 +1187,15 @@ func (m *RoamingTunnelManager) OnRoamingStateChanged(st RoamingStatus, profWithS
 	m.lastRoamingState = st.State
 	if profWithSecret != nil {
 		m.lastHomeProfile = cloneRoamingHomeProfile(profWithSecret, false)
+		if et := profWithSecret.EasyTierRoaming; et != nil {
+			if !et.Enabled {
+				m.routerDataPlaneDownMsg = ""
+			} else if et.IsRouterDataPlaneDown() {
+				m.routerDataPlaneDownMsg = et.RouterDataPlaneDownMessage()
+			} else if et.DataPlaneReady != nil || et.ChildRunning != nil || et.MeshReady != nil {
+				m.routerDataPlaneDownMsg = ""
+			}
+		}
 	}
 	prof := cloneRoamingHomeProfile(m.lastHomeProfile, false)
 	autoEnabled := m.autoEnabled
@@ -1246,6 +1265,7 @@ func (m *RoamingTunnelManager) OnRoamingStateChanged(st RoamingStatus, profWithS
 
 		// Either our built-in tunnel (TUN or zero-driver) is connected, or an external TUN/Mesh tunnel is active
 		m.mu.Lock()
+		m.routerDataPlaneDownMsg = ""
 		if m.tunnelRunning && m.tunnelConnected && m.tunnelForwardPort > 0 {
 			if m.tunActive {
 				m.activeMode = RoamingTunnelModeEasyTierTun
@@ -1779,9 +1799,9 @@ func (m *RoamingTunnelManager) ensureServiceTunStoppedIfActive() {
 	_, _ = stopFn(ctx)
 }
 
-// SetRoamingForwardResolver attaches an optional resolver that returns router-advertised
-// roaming_forward_addr / roaming_forward_port from /api/remote-lan/client/bootstrap.
-// When empty or 0, ensureEasyTierTunnelStarted gracefully falls back to homeLANIP / routerPort.
+// SetRoamingForwardResolver attaches an optional resolver for ADR-014 proxy/exit forwarding
+// metadata from /api/remote-lan/client/bootstrap. WebUI :80 management --port-forward strictly
+// uses homeLANIP:routerPort (falling back to RouterMeshIP:routerPort) and is never overridden here.
 func (m *RoamingTunnelManager) SetRoamingForwardResolver(fn func() (string, int)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1801,23 +1821,9 @@ func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg E
 	}
 	startTunFn := m.svcStartTunFn
 	probeFn := m.probePortFn
-	fwdResolver := m.roamingForwardResolver
 	m.mu.Unlock()
 
 	effectiveCfg := cfg
-	if fwdResolver != nil {
-		if ovrAddr, ovrPort := fwdResolver(); strings.TrimSpace(ovrAddr) != "" || (ovrPort >= 1 && ovrPort <= 65535) {
-			if cleanAddr, inlinePort := sanitizeRoamingForwardAddr(ovrAddr); cleanAddr != "" {
-				effectiveCfg.RoamingForwardAddr = cleanAddr
-				if inlinePort >= 1 && inlinePort <= 65535 && ovrPort == 0 {
-					effectiveCfg.RoamingForwardPort = inlinePort
-				}
-			}
-			if ovrPort >= 1 && ovrPort <= 65535 {
-				effectiveCfg.RoamingForwardPort = ovrPort
-			}
-		}
-	}
 
 	fwdPort, err := pickFn()
 	if err != nil {
@@ -1858,12 +1864,6 @@ func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg E
 					HomeLANIP:        homeLANIP,
 					HomeRouterPort:   routerPort,
 					LocalForwardPort: fwdPort,
-				}
-				if effectiveCfg.RoamingForwardAddr != "" {
-					svcReq.HomeLANIP = effectiveCfg.RoamingForwardAddr
-				}
-				if effectiveCfg.RoamingForwardPort >= 1 && effectiveCfg.RoamingForwardPort <= 65535 {
-					svcReq.HomeRouterPort = effectiveCfg.RoamingForwardPort
 				}
 				startCtx, startCancel := context.WithTimeout(context.Background(), 4*time.Second)
 				svcResp, svcErr := startTunFn(startCtx, svcReq)
@@ -2068,6 +2068,7 @@ func (m *RoamingTunnelManager) monitorServiceTunTunnel(
 					m.tunnelConnected = true
 					m.tunnelLatencyMs = lat
 					m.connectingSince = time.Time{}
+					m.routerDataPlaneDownMsg = ""
 					m.activeMode = RoamingTunnelModeEasyTierTun
 					m.activeTargetURL = fmt.Sprintf("http://127.0.0.1:%d", fwdPort)
 					m.lastError = ""
@@ -2220,6 +2221,7 @@ func (m *RoamingTunnelManager) monitorEasyTierTunnel(
 					m.tunnelConnected = true
 					m.tunnelLatencyMs = lat
 					m.connectingSince = time.Time{}
+					m.routerDataPlaneDownMsg = ""
 					m.activeMode = RoamingTunnelModeTunnel
 					m.activeTargetURL = fmt.Sprintf("http://127.0.0.1:%d", fwdPort)
 					m.lastError = ""
@@ -2739,12 +2741,14 @@ func (m *RoamingTunnelManager) Status() RoamingTunnelStatus {
 	lat := m.tunnelLatencyMs
 	logBuf := m.tunnelLogBuf
 	connectingSince := m.connectingSince
+	routerDownMsg := m.routerDataPlaneDownMsg
 	lastErr := m.lastError
 	updatedAt := m.updatedAt
 	autoDownloading := m.autoPredownloadInFlight
 	lastRoamingState := m.lastRoamingState
 	prof := m.lastHomeProfile
 	var etConfigured bool
+	var etPeers []string
 	var etNetName, etMeshIP, etSecret, homeLANIP string
 	if prof != nil {
 		homeLANIP = strings.TrimSpace(prof.HomeLANIP)
@@ -2753,7 +2757,11 @@ func (m *RoamingTunnelManager) Status() RoamingTunnelStatus {
 			etNetName = etCfg.NetworkName
 			etMeshIP = etCfg.RouterMeshIP
 			etSecret = etCfg.NetworkSecret
-			etConfigured = etCfg.Enabled && strings.TrimSpace(etCfg.NetworkName) != "" && strings.TrimSpace(etCfg.RouterMeshIP) != ""
+			etPeers = resolveEasyTierPeers(etCfg.Peers)
+			if etCfg.IsRouterDataPlaneDown() && routerDownMsg == "" {
+				routerDownMsg = etCfg.RouterDataPlaneDownMessage()
+			}
+			etConfigured = etCfg.Enabled && strings.TrimSpace(etCfg.NetworkName) != "" && strings.TrimSpace(etCfg.RouterMeshIP) != "" && routerDownMsg == ""
 		}
 	}
 	m.mu.RUnlock()
@@ -2842,7 +2850,11 @@ func (m *RoamingTunnelManager) Status() RoamingTunnelStatus {
 
 	tunDegraded := tunModeOn && running && !tunActive && (mode == RoamingTunnelModeTunnel || (connected && !tunActive))
 	svcNeedsRepair := svcPathMismatch || (svcInstalled && !svcRunning && scmSt.State != "start_pending") || (tunDegraded && tunModeOn)
-	diagHint := buildRoamingDiagnosticHint(mode, etConfigured, lastRoamingState, connectingSince, tunDegraded, tunFallbackErr, logBuf, etSecret)
+	relayReachable := false
+	if mode == RoamingTunnelModeConnecting && !connectingSince.IsZero() && time.Since(connectingSince) >= defaultConnectingDiagThreshold && len(etPeers) > 0 {
+		relayReachable = m.isRelayReachableCached(etPeers, logBuf, svcDiagTail)
+	}
+	diagHint := buildRoamingDiagnosticHint(mode, etConfigured, routerDownMsg, etPeers, relayReachable, lastRoamingState, connectingSince, tunDegraded, tunFallbackErr, logBuf, etSecret)
 	return RoamingTunnelStatus{
 		AutoTunnelEnabled:   autoOn,
 		TunModeEnabled:      tunModeOn,
@@ -2882,6 +2894,7 @@ func (m *RoamingTunnelManager) Status() RoamingTunnelStatus {
 		AutoDownloading:     autoDownloading,
 		ExpectedInstallPath: expectedPath,
 		EasyTierConfigured:  etConfigured,
+		RouterDataPlaneDown: routerDownMsg != "",
 		EasyTierNetworkName: etNetName,
 		RouterMeshIP:        etMeshIP,
 		DiagnosticHint:      diagHint,
@@ -2890,9 +2903,154 @@ func (m *RoamingTunnelManager) Status() RoamingTunnelStatus {
 	}
 }
 
+func extractPeerTCPHostPort(rawPeer string) (string, bool) {
+	s := strings.TrimSpace(rawPeer)
+	if s == "" {
+		return "", false
+	}
+	if !strings.Contains(s, "://") {
+		host, port, err := net.SplitHostPort(s)
+		if err != nil || host == "" || port == "" {
+			return "", false
+		}
+		return net.JoinHostPort(host, port), true
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "tcp", "tls", "ws", "wss":
+	default:
+		return "", false
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if host == "" {
+		return "", false
+	}
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "wss", "tls":
+			port = "443"
+		case "ws":
+			port = "80"
+		default:
+			return "", false
+		}
+	}
+	return net.JoinHostPort(host, port), true
+}
+
+func defaultProbeEasyTierRelayReachable(ctx context.Context, peers []string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, defaultRelayProbeDialTimeout)
+	defer cancel()
+
+	var targets []string
+	seen := make(map[string]struct{}, len(peers))
+	for _, p := range peers {
+		hp, ok := extractPeerTCPHostPort(p)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[hp]; dup {
+			continue
+		}
+		seen[hp] = struct{}{}
+		targets = append(targets, hp)
+	}
+	if len(targets) == 0 {
+		return false
+	}
+
+	resCh := make(chan bool, len(targets))
+	for _, hp := range targets {
+		addr := hp
+		go func() {
+			d := &net.Dialer{Timeout: defaultRelayProbeDialTimeout}
+			conn, err := d.DialContext(probeCtx, "tcp", addr)
+			if err == nil {
+				_ = conn.Close()
+				resCh <- true
+				return
+			}
+			resCh <- false
+		}()
+	}
+	for range targets {
+		select {
+		case ok := <-resCh:
+			if ok {
+				cancel()
+				return true
+			}
+		case <-probeCtx.Done():
+			return false
+		}
+	}
+	return false
+}
+
+func easyTierLogsIndicateRelayConnected(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	lower := strings.ToLower(ansiEscapeRe.ReplaceAllString(raw, ""))
+	for _, marker := range []string{
+		"peer_conn_added",
+		"new peer connection",
+		"connected to peer",
+		"connector connected",
+		"handshake_success",
+		"relay_peer",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *RoamingTunnelManager) isRelayReachableCached(peers []string, logBuf *limitedBuffer, svcDiagTail string) bool {
+	if logBuf != nil && easyTierLogsIndicateRelayConnected(logBuf.String()) {
+		return true
+	}
+	if svcDiagTail != "" && easyTierLogsIndicateRelayConnected(svcDiagTail) {
+		return true
+	}
+	key := strings.Join(peers, ",")
+	now := time.Now()
+	m.mu.RLock()
+	probeFn := m.probeRelayFn
+	cachedAt := m.relayProbeAt
+	cachedKey := m.relayProbeKey
+	cachedOK := m.relayProbeOK
+	m.mu.RUnlock()
+
+	if cachedKey == key && !cachedAt.IsZero() && now.Sub(cachedAt) < defaultRelayProbeCacheTTL {
+		return cachedOK
+	}
+	if probeFn == nil {
+		probeFn = defaultProbeEasyTierRelayReachable
+	}
+	ok := probeFn(context.Background(), peers)
+	m.mu.Lock()
+	m.relayProbeAt = time.Now()
+	m.relayProbeKey = key
+	m.relayProbeOK = ok
+	m.mu.Unlock()
+	return ok
+}
+
 func buildRoamingDiagnosticHint(
 	mode string,
 	etConfigured bool,
+	routerDownMsg string,
+	peers []string,
+	relayReachable bool,
 	lastRoamingState string,
 	connectingSince time.Time,
 	tunDegraded bool,
@@ -2900,8 +3058,15 @@ func buildRoamingDiagnosticHint(
 	logBuf *limitedBuffer,
 	networkSecret string,
 ) string {
+	isConnectedMode := mode == RoamingTunnelModeTunnel || mode == RoamingTunnelModeEasyTierTun || mode == RoamingTunnelModeExternalTunnel
+	if strings.TrimSpace(routerDownMsg) != "" && !isConnectedMode {
+		return strings.TrimSpace(routerDownMsg)
+	}
 	if !etConfigured && (mode == RoamingTunnelModeNotConfigured || lastRoamingState == RoamingStateRoamingExposed) {
 		return "尚未同步路由器漫游配置，请先在局域网内连接一次自动同步"
+	}
+	if etConfigured && len(peers) == 0 && (mode == RoamingTunnelModeConnecting || mode == RoamingTunnelModeNotConfigured || lastRoamingState == RoamingStateRoamingExposed) {
+		return "未配置有效中转节点，请先在局域网内同步路由器异地组网配置"
 	}
 	if mode == RoamingTunnelModeConnecting {
 		elapsed := time.Duration(0)
@@ -2910,6 +3075,13 @@ func buildRoamingDiagnosticHint(
 		}
 		if elapsed >= defaultConnectingDiagThreshold {
 			sec := int(elapsed.Seconds())
+			if relayReachable {
+				msg := fmt.Sprintf("已连上中转节点，等待路由器对端响应超时（已等待 %ds），请确认路由器侧异地组网内核已运行", sec)
+				if tunFallbackErr != "" {
+					return fmt.Sprintf("%s · 安全通道回退轻量模式：%s", msg, tunFallbackErr)
+				}
+				return msg
+			}
 			if tunFallbackErr != "" {
 				return fmt.Sprintf("中转节点连接超时（已等待 %ds），正在重试 · 安全通道回退轻量模式：%s", sec, tunFallbackErr)
 			}

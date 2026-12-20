@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -1971,10 +1972,26 @@ func (a *AppController) maybeAutoSyncRoamingConfigOnLAN(ctx context.Context, for
 			a.mu.RUnlock()
 			if !isShuttingDown && ctx.Err() == nil {
 				if a.roamingTunnel != nil {
+					a.roamingTunnel.SetRouterDataPlaneDown("")
 					st := a.roaming.Status()
 					a.roamingTunnel.OnRoamingStateChanged(st, a.roaming.HomeProfileWithSecret())
 				}
 				a.requestTrayRefresh()
+			}
+		} else {
+			var syncErr *RoamingSyncError
+			if errors.As(err, &syncErr) {
+				if syncErr.Code == "ROUTER_MESH_DAEMON_DOWN" {
+					if a.roamingTunnel != nil {
+						a.roamingTunnel.SetRouterDataPlaneDown(syncErr.Message)
+					}
+					a.requestTrayRefresh()
+				} else if syncErr.Code == "ROUTER_MESH_NOT_ENABLED" {
+					if a.roamingTunnel != nil {
+						a.roamingTunnel.SetRouterDataPlaneDown("")
+					}
+					a.requestTrayRefresh()
+				}
 			}
 		}
 
@@ -2337,7 +2354,18 @@ func (a *AppController) SyncRoamingConfigFromRouter(ctx context.Context) (*SyncE
 	}
 	res, err := a.roaming.SyncEasyTierConfigFromRouter(ctx)
 	if err != nil {
+		var syncErr *RoamingSyncError
+		if errors.As(err, &syncErr) && a.roamingTunnel != nil {
+			if syncErr.Code == "ROUTER_MESH_DAEMON_DOWN" {
+				a.roamingTunnel.SetRouterDataPlaneDown(syncErr.Message)
+			} else if syncErr.Code == "ROUTER_MESH_NOT_ENABLED" {
+				a.roamingTunnel.SetRouterDataPlaneDown("")
+			}
+		}
 		return nil, a.GetRoamingStatus(ctx, false), a.GetRoamingTunnelStatus(), err
+	}
+	if a.roamingTunnel != nil {
+		a.roamingTunnel.SetRouterDataPlaneDown("")
 	}
 
 	a.mu.Lock()

@@ -32,14 +32,57 @@ const (
 // Persisted on disk with 0600 permissions inside roaming_profile.json; NetworkSecret is strictly
 // redacted before returning status payloads to the Web UI or logs.
 type EasyTierRoamingConfig struct {
-	Enabled            bool     `json:"enabled"`
-	NetworkName        string   `json:"network_name,omitempty"`
-	NetworkSecret      string   `json:"network_secret,omitempty"`
-	Peers              []string `json:"peers,omitempty"`
-	EnableKCP          bool     `json:"enable_kcp"`
-	RouterMeshIP       string   `json:"router_mesh_ip,omitempty"`
-	RoamingForwardAddr string   `json:"roaming_forward_addr,omitempty"`
-	RoamingForwardPort int      `json:"roaming_forward_port,omitempty"`
+	Enabled       bool     `json:"enabled"`
+	NetworkName   string   `json:"network_name,omitempty"`
+	NetworkSecret string   `json:"network_secret,omitempty"`
+	Peers         []string `json:"peers,omitempty"`
+	EnableKCP     bool     `json:"enable_kcp"`
+	RouterMeshIP  string   `json:"router_mesh_ip,omitempty"`
+	// ADR-014 proxy/exit forwarder fields (strictly separate from WebUI :80 --port-forward).
+	RoamingForwardAddr string `json:"roaming_forward_addr,omitempty"`
+	RoamingForwardPort int    `json:"roaming_forward_port,omitempty"`
+	// Optional router data-plane liveness fields (nil when omitted by older router firmware).
+	DataPlaneReady *bool  `json:"data_plane_ready,omitempty"`
+	ChildRunning   *bool  `json:"child_running,omitempty"`
+	MeshReady      *bool  `json:"mesh_ready,omitempty"`
+	DegradedReason string `json:"degraded_reason,omitempty"`
+}
+
+func cloneBoolPtr(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	v := *b
+	return &v
+}
+
+// IsRouterDataPlaneDown reports whether the router explicitly indicated that its EasyTier
+// data plane or child daemon is not running despite roaming configuration being enabled.
+// Returns false when liveness fields are omitted (nil) for backward compatibility with older firmware.
+func (c *EasyTierRoamingConfig) IsRouterDataPlaneDown() bool {
+	if c == nil || !c.Enabled {
+		return false
+	}
+	if c.DataPlaneReady != nil && !*c.DataPlaneReady {
+		return true
+	}
+	if c.ChildRunning != nil && !*c.ChildRunning {
+		return true
+	}
+	if c.MeshReady != nil && !*c.MeshReady && strings.TrimSpace(c.NetworkName) != "" {
+		return true
+	}
+	return false
+}
+
+// RouterDataPlaneDownMessage returns a clear user-facing diagnostic message when the router
+// reports that its underlying EasyTier tunnel daemon is not running.
+func (c *EasyTierRoamingConfig) RouterDataPlaneDownMessage() string {
+	base := "路由器异地组网配置已开启，但底层隧道内核未运行（可能缺少内核组件），请前往路由器插件页排查"
+	if c != nil && strings.TrimSpace(c.DegradedReason) != "" {
+		return fmt.Sprintf("%s（原因：%s）", base, strings.TrimSpace(c.DegradedReason))
+	}
+	return base
 }
 
 func (c *EasyTierRoamingConfig) clone(redactSecret bool) *EasyTierRoamingConfig {
@@ -51,6 +94,9 @@ func (c *EasyTierRoamingConfig) clone(redactSecret bool) *EasyTierRoamingConfig 
 		cp.Peers = make([]string, len(c.Peers))
 		copy(cp.Peers, c.Peers)
 	}
+	cp.DataPlaneReady = cloneBoolPtr(c.DataPlaneReady)
+	cp.ChildRunning = cloneBoolPtr(c.ChildRunning)
+	cp.MeshReady = cloneBoolPtr(c.MeshReady)
 	if redactSecret {
 		cp.NetworkSecret = ""
 	}
@@ -321,6 +367,33 @@ func ParseRouterRoamingProfile(raw map[string]any, fallbackIP string, fallbackPo
 		} else if etCfg.RouterMeshIP == "" && prof.MeshTunnelIP != "" {
 			etCfg.RouterMeshIP = prof.MeshTunnelIP
 		}
+		// Reset liveness fields on fresh router payload so stale daemon-down flags never stick.
+		etCfg.DataPlaneReady = nil
+		etCfg.ChildRunning = nil
+		etCfg.MeshReady = nil
+		etCfg.DegradedReason = ""
+		if b, ok := firstMapBool("data_plane_ready", etRaw, meshSrc, inner); ok {
+			v := b
+			etCfg.DataPlaneReady = &v
+		}
+		if b, ok := firstMapBool("child_running", etRaw, meshSrc, inner); ok {
+			v := b
+			etCfg.ChildRunning = &v
+		}
+		if b, ok := firstMapBool("mesh_ready", etRaw, meshSrc, inner); ok {
+			v := b
+			etCfg.MeshReady = &v
+		}
+		if reason := firstNonEmptyStr(
+			firstString(etRaw, "degraded_reason"),
+			firstString(meshSrc, "degraded_reason"),
+			firstString(inner, "degraded_reason"),
+		); reason != "" {
+			etCfg.DegradedReason = reason
+		}
+
+		// ADR-014 proxy/exit forwarder fields: stored separately on EasyTierRoamingConfig
+		// and NEVER allowed to overwrite prof.HomeLANIP / prof.HomeRouterPort for WebUI :80.
 		if rawFwdAddr := firstNonEmptyStr(
 			firstString(etRaw, "roaming_forward_addr"),
 			firstString(meshSrc, "roaming_forward_addr"),
@@ -339,7 +412,9 @@ func ParseRouterRoamingProfile(raw map[string]any, fallbackIP string, fallbackPo
 		if etCfg.RouterMeshIP != "" && prof.MeshTunnelIP == "" {
 			prof.MeshTunnelIP = etCfg.RouterMeshIP
 		}
-		if etCfg.Enabled && etCfg.NetworkName != "" && etCfg.RouterMeshIP != "" {
+		if etCfg.IsRouterDataPlaneDown() {
+			prof.MeshEnabled = false
+		} else if etCfg.Enabled && etCfg.NetworkName != "" && etCfg.RouterMeshIP != "" {
 			prof.MeshEnabled = true
 			if prof.MeshProvider == "" {
 				prof.MeshProvider = "easytier"
@@ -354,6 +429,18 @@ func ParseRouterRoamingProfile(raw map[string]any, fallbackIP string, fallbackPo
 		prof.RouterName = "成蹊 CairnOS"
 	}
 	return prof
+}
+
+func firstMapBool(key string, maps ...map[string]any) (bool, bool) {
+	for _, m := range maps {
+		if m == nil {
+			continue
+		}
+		if b, ok := mapBool(m, key); ok {
+			return b, true
+		}
+	}
+	return false, false
 }
 
 func firstPositivePort(maps ...map[string]any) int {
@@ -1082,6 +1169,13 @@ func (m *RoamingGuardManager) SyncEasyTierConfigFromRouter(ctx context.Context) 
 			StatusCode: http.StatusBadRequest,
 			Code:       "ROUTER_MESH_NOT_ENABLED",
 			Message:    "路由器尚未开启异地组网，请先在路由器后台开启",
+		}
+	}
+	if et.IsRouterDataPlaneDown() {
+		return nil, &RoamingSyncError{
+			StatusCode: http.StatusServiceUnavailable,
+			Code:       "ROUTER_MESH_DAEMON_DOWN",
+			Message:    et.RouterDataPlaneDownMessage(),
 		}
 	}
 

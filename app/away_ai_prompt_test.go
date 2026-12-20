@@ -164,8 +164,8 @@ func TestAwayAIPromptDismissEndpointAndPersistence(t *testing.T) {
 	defer app.Shutdown()
 
 	snap := app.StatusSnapshot()
-	if snap.Version != "1.8.2" {
-		t.Fatalf("expected AppVersion 1.8.2, got %q", snap.Version)
+	if snap.Version != "1.8.3" {
+		t.Fatalf("expected AppVersion 1.8.3, got %q", snap.Version)
 	}
 	if snap.OnCairnLAN {
 		t.Fatalf("expected on_cairn_lan=false when disconnected")

@@ -1094,10 +1094,18 @@ const panelScriptHTML = `<script>
       setPill(pill, isTimeoutDiag ? '连接超时重试中' : '连接中', 'warn');
       sub.textContent = st.diagnostic_hint || st.service_status_text || '正在建立异地安全隧道...';
     } else if (isHomeLan) {
-      setPill(pill, '局域网直连', 'ok');
-      sub.textContent = st.easytier_configured
-        ? '当前位于路由器局域网，离网后自动接管漫游'
-        : '当前位于路由器局域网，可点「一键同步配置」备好离网护航';
+      if (st.router_data_plane_down) {
+        setPill(pill, '路由器内核未运行', 'warn');
+        sub.textContent = st.diagnostic_hint || '路由器异地组网配置已开启，但底层隧道内核未运行（可能缺少内核组件），请前往路由器插件页排查';
+      } else {
+        setPill(pill, '局域网直连', 'ok');
+        sub.textContent = st.easytier_configured
+          ? '当前位于路由器局域网，离网后自动接管漫游'
+          : '当前位于路由器局域网，可点「一键同步配置」备好离网护航';
+      }
+    } else if (st.router_data_plane_down) {
+      setPill(pill, '路由器内核未运行', 'warn');
+      sub.textContent = st.diagnostic_hint || '路由器异地组网配置已开启，但底层隧道内核未运行（可能缺少内核组件），请前往路由器插件页排查';
     } else if (st.mode === 'not_configured') {
       setPill(pill, '未配置护航', 'warn');
       sub.textContent = st.diagnostic_hint || st.last_error || '尚未同步路由器漫游配置，请先在局域网内连接一次自动同步';
