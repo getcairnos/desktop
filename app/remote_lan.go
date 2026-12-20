@@ -27,10 +27,11 @@ const (
 	RemoteLanTrafficLAN  = "lan"
 	RemoteLanTrafficExit = "exit"
 
-	RemoteLanStatusConnected = "connected"
-	RemoteLanStatusIdle      = "idle"
-	RemoteLanStatusRevoked   = "revoked"
-	RemoteLanStatusDisabled  = "disabled"
+	RemoteLanStatusConnected    = "connected"
+	RemoteLanStatusDisconnected = "disconnected"
+	RemoteLanStatusIdle         = "idle"
+	RemoteLanStatusRevoked      = "revoked"
+	RemoteLanStatusDisabled     = "disabled"
 
 	DefaultRemoteLanHeartbeatInterval = 25 * time.Second
 )
@@ -207,9 +208,11 @@ type RemoteLanManager struct {
 	onNotify          func(title, body string)
 	launchCmdFn       func(name string, args ...string) error
 
-	state       RemoteLanStateFile
-	notice      string
-	noticeLevel string
+	state                 RemoteLanStateFile
+	notice                string
+	noticeLevel           string
+	hbFailCount           map[string]int
+	maxConsecutiveHBFails int
 
 	hbMu        sync.Mutex
 	hbCancel    context.CancelFunc
@@ -257,8 +260,10 @@ func NewRemoteLanManager(statePath string, deviceName string, onNotify func(titl
 				Proxy: nil, // Direct connection to Cairn router; never hijack via system/env proxy
 			},
 		},
-		heartbeatInterval: DefaultRemoteLanHeartbeatInterval,
-		onNotify:          onNotify,
+		heartbeatInterval:     DefaultRemoteLanHeartbeatInterval,
+		onNotify:              onNotify,
+		hbFailCount:           make(map[string]int),
+		maxConsecutiveHBFails: 2,
 	}
 	m.loadOrInitState()
 	return m
@@ -288,13 +293,15 @@ func (m *RemoteLanManager) loadOrInitState() {
 	if st.Routers == nil {
 		st.Routers = []RemoteLanRouterProfile{}
 	}
-	// On cold startup, no live tunnel/heartbeat is active yet; mark previously connected routers as idle.
+	// On cold startup, no live tunnel/heartbeat is active yet; mark previously connected routers as idle
+	// and clear stale RTT/link-mode cache so offline startup never shows fake green "2ms P2P".
 	for i := range st.Routers {
 		if st.Routers[i].Status == RemoteLanStatusConnected || strings.TrimSpace(st.Routers[i].Status) == "" {
 			st.Routers[i].Status = RemoteLanStatusIdle
 		}
-		if strings.TrimSpace(st.Routers[i].LinkMode) == "" {
-			st.Routers[i].LinkMode = "p2p"
+		if st.Routers[i].Status != RemoteLanStatusConnected {
+			st.Routers[i].LatencyMs = 0
+			st.Routers[i].LinkMode = ""
 		}
 	}
 	st.ActiveRouterID = ""
@@ -523,6 +530,13 @@ func (m *RemoteLanManager) StatusSnapshot() RemoteLanStatusSnapshot {
 		quickSvcs = []RemoteLanQuickService{}
 	}
 
+	notice := m.notice
+	noticeLevel := m.noticeLevel
+	if activeView == nil && noticeLevel == "ok" && strings.HasPrefix(notice, "已连接") {
+		notice = ""
+		noticeLevel = ""
+	}
+
 	return RemoteLanStatusSnapshot{
 		OK:              true,
 		PublicKey:       m.state.PublicKey,
@@ -534,8 +548,8 @@ func (m *RemoteLanManager) StatusSnapshot() RemoteLanStatusSnapshot {
 		AutoConnectLast: m.state.AutoConnectLast,
 		QuickServices:   quickSvcs,
 		AllowedServices: allowedSvcs,
-		Notice:          m.notice,
-		NoticeLevel:     m.noticeLevel,
+		Notice:          notice,
+		NoticeLevel:     noticeLevel,
 		UpdatedAt:       m.state.UpdatedAt,
 	}
 }
@@ -605,6 +619,12 @@ func toRemoteLanRouterView(r RemoteLanRouterProfile, active bool) RemoteLanRoute
 	svcs := filterQuickServicesByAllowlist(r.QuickServices, allowed)
 	cidrs := make([]string, len(r.AllowedLanCIDRs))
 	copy(cidrs, r.AllowedLanCIDRs)
+	linkMode := r.LinkMode
+	latencyMs := r.LatencyMs
+	if !active || r.Status != RemoteLanStatusConnected {
+		linkMode = ""
+		latencyMs = 0
+	}
 	return RemoteLanRouterView{
 		RouterURL:          r.RouterURL,
 		RouterID:           r.RouterID,
@@ -620,14 +640,14 @@ func toRemoteLanRouterView(r RemoteLanRouterProfile, active bool) RemoteLanRoute
 		QuickServices:      svcs,
 		AllowedServices:    allowed,
 		ConfigVersion:      r.ConfigVersion,
-		Status:          r.Status,
-		StatusMessage:   r.StatusMessage,
-		LinkMode:        r.LinkMode,
-		LatencyMs:       r.LatencyMs,
-		Active:          active,
-		PairedAt:        r.PairedAt,
-		LastConnectedAt: r.LastConnectedAt,
-		LastSyncedAt:    r.LastSyncedAt,
+		Status:             r.Status,
+		StatusMessage:      r.StatusMessage,
+		LinkMode:           linkMode,
+		LatencyMs:          latencyMs,
+		Active:             active,
+		PairedAt:           r.PairedAt,
+		LastConnectedAt:    r.LastConnectedAt,
+		LastSyncedAt:       r.LastSyncedAt,
 	}
 }
 
@@ -698,7 +718,7 @@ func (m *RemoteLanManager) Pair(ctx context.Context, rawRouterURL, rawPairCode s
 	}
 	routerName := strings.TrimSpace(parsed.Router.RouterName)
 	if routerName == "" {
-		routerName = "成蹊路由器"
+		routerName = "成蹊 CairnOS"
 	}
 
 	now := time.Now().Format(time.RFC3339)
@@ -812,6 +832,11 @@ func (m *RemoteLanManager) Connect(ctx context.Context, routerID string) (Remote
 		if errors.As(err, &apiErr) && (apiErr.Code == "DEVICE_REVOKED" || apiErr.Code == "DEVICE_DISABLED") {
 			return m.StatusSnapshot(), err
 		}
+		// Never retain a fake "connected" green state if the initial heartbeat fails to reach the router.
+		m.mu.Lock()
+		m.markRouterDisconnectedLocked(routerID, "路由器暂不可达")
+		m.mu.Unlock()
+		return m.StatusSnapshot(), err
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return m.StatusSnapshot(), ctx.Err()
@@ -1124,6 +1149,7 @@ func (m *RemoteLanManager) SendHeartbeat(ctx context.Context, routerID string) e
 	start := time.Now()
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
+		m.recordHeartbeatNetworkError(routerID)
 		return err
 	}
 	defer resp.Body.Close()
@@ -1152,9 +1178,25 @@ func (m *RemoteLanManager) SendHeartbeat(ctx context.Context, routerID string) e
 		return errors.New("异地组网管理器已停止")
 	}
 	if idx = m.findRouterIndexLocked(routerID); idx >= 0 {
+		if m.hbFailCount != nil {
+			delete(m.hbFailCount, routerID)
+		}
 		cur := &m.state.Routers[idx]
 		cur.LatencyMs = rttMs
 		cur.LastSyncedAt = time.Now().Format(time.RFC3339)
+		if (cur.Status == RemoteLanStatusDisconnected || cur.Status == RemoteLanStatusIdle) && m.state.ActiveRouterID == "" {
+			cur.Status = RemoteLanStatusConnected
+			cur.StatusMessage = ""
+			m.state.ActiveRouterID = routerID
+			m.state.LastRouterID = routerID
+		}
+		if cur.Status == RemoteLanStatusConnected && strings.TrimSpace(cur.LinkMode) == "" {
+			if len(cur.Endpoints) > 0 || cur.RelayEndpoint == "" {
+				cur.LinkMode = "p2p"
+			} else {
+				cur.LinkMode = "relay"
+			}
+		}
 		if parsed.ConfigVersion != nil && *parsed.ConfigVersion != cur.ConfigVersion {
 			needBootstrap = true
 		}
@@ -1286,6 +1328,138 @@ func (m *RemoteLanManager) handleControlPlaneError(routerID string, apiErr *Remo
 		_ = m.persistLocked()
 		m.mu.Unlock()
 	}
+}
+
+func (m *RemoteLanManager) markRouterDisconnectedLocked(routerID, reason string) {
+	if m.hbFailCount != nil {
+		delete(m.hbFailCount, routerID)
+	}
+	changed := false
+	if idx := m.findRouterIndexLocked(routerID); idx >= 0 {
+		cur := &m.state.Routers[idx]
+		if cur.Status == RemoteLanStatusConnected || cur.LatencyMs != 0 || cur.LinkMode != "" {
+			cur.Status = RemoteLanStatusDisconnected
+			cur.StatusMessage = reason
+			cur.LatencyMs = 0
+			cur.LinkMode = ""
+			changed = true
+		}
+	}
+	if m.state.ActiveRouterID == routerID {
+		m.state.ActiveRouterID = ""
+		changed = true
+	}
+	if m.noticeLevel == "ok" && strings.HasPrefix(m.notice, "已连接") {
+		m.notice = ""
+		m.noticeLevel = ""
+		changed = true
+	}
+	if changed {
+		_ = m.persistLocked()
+	}
+}
+
+func (m *RemoteLanManager) recordHeartbeatNetworkError(routerID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	if m.hbFailCount == nil {
+		m.hbFailCount = make(map[string]int)
+	}
+	m.hbFailCount[routerID]++
+	threshold := m.maxConsecutiveHBFails
+	if threshold <= 0 {
+		threshold = 2
+	}
+	if m.hbFailCount[routerID] >= threshold {
+		m.markRouterDisconnectedLocked(routerID, "路由器暂不可达")
+	}
+}
+
+// MarkOfflineIfUnreachable transitions any cached "connected" router to disconnected,
+// clearing stale LatencyMs/LinkMode/notice so offline UI never shows a fake green state.
+func (m *RemoteLanManager) MarkOfflineIfUnreachable(reason string) {
+	if m == nil {
+		return
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "路由器暂不可达"
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	changed := false
+	for i := range m.state.Routers {
+		r := &m.state.Routers[i]
+		if r.Status == RemoteLanStatusConnected || r.LatencyMs != 0 || (r.Status != RemoteLanStatusConnected && r.LinkMode != "") {
+			if r.Status == RemoteLanStatusConnected {
+				r.Status = RemoteLanStatusDisconnected
+				r.StatusMessage = reason
+			}
+			r.LatencyMs = 0
+			r.LinkMode = ""
+			changed = true
+		}
+	}
+	if m.state.ActiveRouterID != "" {
+		m.state.ActiveRouterID = ""
+		changed = true
+	}
+	if m.noticeLevel == "ok" && strings.HasPrefix(m.notice, "已连接") {
+		m.notice = ""
+		m.noticeLevel = ""
+		changed = true
+	}
+	if m.hbFailCount != nil {
+		for k := range m.hbFailCount {
+			delete(m.hbFailCount, k)
+		}
+	}
+	if changed {
+		_ = m.persistLocked()
+	}
+}
+
+// ReconnectLastAsync attempts a non-blocking reconnect to the last bound router when no active router is connected.
+func (m *RemoteLanManager) ReconnectLastAsync() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.stopped || m.state.ActiveRouterID != "" {
+		m.mu.Unlock()
+		return
+	}
+	targetID := strings.TrimSpace(m.state.LastRouterID)
+	if targetID == "" && len(m.state.Routers) > 0 {
+		targetID = m.state.Routers[0].RouterID
+	}
+	if targetID == "" {
+		m.mu.Unlock()
+		return
+	}
+	idx := m.findRouterIndexLocked(targetID)
+	if idx < 0 || m.state.Routers[idx].Status == RemoteLanStatusRevoked || m.state.Routers[idx].Status == RemoteLanStatusDisabled {
+		m.mu.Unlock()
+		return
+	}
+	parentCtx := m.bgCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.bgWG.Done()
+		ctx, cancel := context.WithTimeout(parentCtx, 6*time.Second)
+		defer cancel()
+		_, _ = m.Connect(ctx, targetID)
+	}()
 }
 
 func classifyRemoteLanError(statusCode int, code, msg string) *RemoteLanAPIError {

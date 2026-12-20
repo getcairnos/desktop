@@ -46,28 +46,162 @@ const (
 	defaultConnectingDiagThreshold = 10 * time.Second
 	defaultRelayProbeCacheTTL      = 5 * time.Second
 	defaultRelayProbeDialTimeout   = 1200 * time.Millisecond
+	defaultRelayFallbackThreshold  = 7 * time.Second
+	defaultRelayFallbackCooldown   = 2 * time.Minute
+	defaultRelayPoolFetchTimeout   = 3500 * time.Millisecond
 )
 
-// resolveEasyTierPeers returns trimmed, deduplicated router-configured EasyTier relay peers.
+var (
+	defaultPublicRelayPoolURLs = []string{
+		"https://raw.githubusercontent.com/getcairnos/apps/main/roaming/public-relays.json",
+		"https://gh-proxy.org/https://raw.githubusercontent.com/getcairnos/apps/main/roaming/public-relays.json",
+		"https://cdn.gh-proxy.com/https://raw.githubusercontent.com/getcairnos/apps/main/roaming/public-relays.json",
+	}
+	staticFallbackRelaySeeds = []string{
+		"tcp://easytier.weiai.org.cn:11010",
+		"tcp://183.230.36.171:11010",
+	}
+)
+
+func isObsoletePublicEasyTierPeer(uri string) bool {
+	lower := strings.ToLower(strings.TrimSpace(uri))
+	return strings.Contains(lower, "public.easytier.top") || strings.Contains(lower, "public.easytier.cn")
+}
+
+func isValidEasyTierPeerURI(uri string) bool {
+	s := strings.TrimSpace(uri)
+	if s == "" || strings.HasPrefix(s, "-") {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	lower := strings.ToLower(s)
+	validSchemes := []string{"tcp://", "udp://", "ws://", "wss://", "wg://", "quic://", "faketcp://"}
+	matched := false
+	for _, sc := range validSchemes {
+		if strings.HasPrefix(lower, sc) && len(s) > len(sc) {
+			matched = true
+			break
+		}
+	}
+	return matched
+}
+
+// resolveEasyTierPeers returns trimmed, comma/whitespace-split, scheme-validated, deduplicated EasyTier relay peers.
 // Never falls back to dead public domains (public.easytier.top / public.easytier.cn).
 func resolveEasyTierPeers(configured []string) []string {
 	seen := make(map[string]struct{}, len(configured))
 	peers := make([]string, 0, len(configured))
-	for _, p := range configured {
-		t := strings.TrimSpace(p)
-		if t == "" {
-			continue
+	for _, raw := range configured {
+		parts := strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+		})
+		for _, p := range parts {
+			t := strings.TrimSpace(p)
+			if t == "" || isObsoletePublicEasyTierPeer(t) || !isValidEasyTierPeerURI(t) {
+				continue
+			}
+			if _, dup := seen[t]; dup {
+				continue
+			}
+			seen[t] = struct{}{}
+			peers = append(peers, t)
 		}
-		if _, dup := seen[t]; dup {
-			continue
-		}
-		seen[t] = struct{}{}
-		peers = append(peers, t)
 	}
 	if len(peers) == 0 {
 		return nil
 	}
 	return peers
+}
+
+// parsePublicRelaysJSON parses official public-relays.json supporting:
+//   - {"peers":[...]} / {"relays":[...]} / {"nodes":[...]}
+//   - top-level JSON array
+//   - each item as a string URI or object with uri/url/addr field.
+func parsePublicRelaysJSON(raw []byte) []string {
+	raw = stripUTF8BOM(raw)
+	extractList := func(items []json.RawMessage) []string {
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			var s string
+			if err := json.Unmarshal(item, &s); err == nil {
+				out = append(out, s)
+				continue
+			}
+			var obj struct {
+				URI  string `json:"uri"`
+				URL  string `json:"url"`
+				Addr string `json:"addr"`
+			}
+			if err := json.Unmarshal(item, &obj); err == nil {
+				for _, cand := range []string{obj.URI, obj.URL, obj.Addr} {
+					if strings.TrimSpace(cand) != "" {
+						out = append(out, cand)
+						break
+					}
+				}
+			}
+		}
+		return resolveEasyTierPeers(out)
+	}
+
+	var topArr []json.RawMessage
+	if err := json.Unmarshal(raw, &topArr); err == nil && len(topArr) > 0 {
+		return extractList(topArr)
+	}
+	var topObj struct {
+		Peers  []json.RawMessage `json:"peers"`
+		Relays []json.RawMessage `json:"relays"`
+		Nodes  []json.RawMessage `json:"nodes"`
+	}
+	if err := json.Unmarshal(raw, &topObj); err == nil {
+		combined := make([]json.RawMessage, 0, len(topObj.Peers)+len(topObj.Relays)+len(topObj.Nodes))
+		combined = append(combined, topObj.Peers...)
+		combined = append(combined, topObj.Relays...)
+		combined = append(combined, topObj.Nodes...)
+		if len(combined) > 0 {
+			return extractList(combined)
+		}
+	}
+	return nil
+}
+
+// fetchPublicRelayPool fetches the latest free relay pool from official pure-white URLs
+// (with domestic mirror fallbacks) and appends verified static fallback seeds on failure.
+func fetchPublicRelayPool(ctx context.Context, client *http.Client, urls []string) []string {
+	if len(urls) == 0 {
+		urls = defaultPublicRelayPoolURLs
+	}
+	if client == nil {
+		client = &http.Client{Timeout: defaultRelayPoolFetchTimeout}
+	}
+	for _, u := range urls {
+		reqCtx, cancel := context.WithTimeout(ctx, defaultRelayPoolFetchTimeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("Accept", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		resp.Body.Close()
+		cancel()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			continue
+		}
+		if peers := parsePublicRelaysJSON(body); len(peers) > 0 {
+			return resolveEasyTierPeers(append(peers, staticFallbackRelaySeeds...))
+		}
+	}
+	return resolveEasyTierPeers(staticFallbackRelaySeeds)
 }
 
 // RoamingTunnelStatus is the white-box status snapshot returned to the Web UI.
@@ -384,6 +518,9 @@ type RoamingTunnelManager struct {
 	pickForwardPortFn      func() (int, error)
 	probePortFn            func(ctx context.Context, port int) (bool, int64)
 	probeRelayFn           func(ctx context.Context, peers []string) bool
+	fetchRelayPoolFn       func(ctx context.Context) []string
+	relayFallbackThreshold time.Duration
+	relayFallbackCooldown  time.Duration
 	startProcessFn         func(ctx context.Context, binPath string, args []string, extraEnv []string) (*exec.Cmd, *limitedBuffer, error)
 	roamingForwardResolver func() (string, int)
 
@@ -417,6 +554,8 @@ type RoamingTunnelManager struct {
 	relayProbeAt           time.Time
 	relayProbeKey          string
 	relayProbeOK           bool
+	relayFallbackAt        time.Time
+	relayFallbackInFlight  bool
 	lastError              string
 	updatedAt          string
 	started            bool
@@ -1166,9 +1305,10 @@ func (m *RoamingTunnelManager) closeProxyIdleConnections() {
 // when RoamingGuardManager detects a physical home-LAN gateway or NIC IP, before
 // probing the router LAN IP, so the TUN's /24 route never hijacks the Ethernet probe.
 func (m *RoamingTunnelManager) StopTunnelForHomeLAN() bool {
-	m.mu.RLock()
+	m.mu.Lock()
 	active := m.tunnelRunning || m.tunnelConnected || m.tunActive
-	m.mu.RUnlock()
+	m.relayFallbackAt = time.Time{}
+	m.mu.Unlock()
 	if !active {
 		return false
 	}
@@ -2096,6 +2236,8 @@ func (m *RoamingTunnelManager) monitorServiceTunTunnel(
 					m.tunnelLatencyMs = lat
 				}
 				m.mu.Unlock()
+			} else if !ok && !connected {
+				m.maybeTriggerRelayFallbackAsync()
 			} else if !ok && connected {
 				consecutiveFailures++
 				if consecutiveFailures == 1 {
@@ -2248,6 +2390,8 @@ func (m *RoamingTunnelManager) monitorEasyTierTunnel(
 					m.tunnelLatencyMs = lat
 				}
 				m.mu.Unlock()
+			} else if !ok && !connected {
+				m.maybeTriggerRelayFallbackAsync()
 			} else if !ok && connected {
 				consecutiveFailures++
 				if consecutiveFailures == 1 {
@@ -2270,6 +2414,107 @@ func (m *RoamingTunnelManager) monitorEasyTierTunnel(
 			}
 		}
 	}
+}
+
+func (m *RoamingTunnelManager) maybeTriggerRelayFallbackAsync() {
+	m.mu.Lock()
+	if m.stopped || !m.autoEnabled || !m.tunnelRunning || m.tunnelConnected || m.relayFallbackInFlight {
+		m.mu.Unlock()
+		return
+	}
+	if m.connectingSince.IsZero() {
+		m.mu.Unlock()
+		return
+	}
+	threshold := m.relayFallbackThreshold
+	if threshold <= 0 {
+		threshold = defaultRelayFallbackThreshold
+	}
+	if time.Since(m.connectingSince) < threshold {
+		m.mu.Unlock()
+		return
+	}
+	cooldown := m.relayFallbackCooldown
+	if cooldown <= 0 {
+		cooldown = defaultRelayFallbackCooldown
+	}
+	if !m.relayFallbackAt.IsZero() && time.Since(m.relayFallbackAt) < cooldown {
+		m.mu.Unlock()
+		return
+	}
+	if m.lastHomeProfile == nil || m.lastHomeProfile.EasyTierRoaming == nil || !m.lastHomeProfile.EasyTierRoaming.Enabled {
+		m.mu.Unlock()
+		return
+	}
+	profCopy := cloneRoamingHomeProfile(m.lastHomeProfile, false)
+	fetchFn := m.fetchRelayPoolFn
+	parentCtx := m.mgrCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	m.relayFallbackInFlight = true
+	m.relayFallbackAt = time.Now()
+	m.mu.Unlock()
+
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			m.relayFallbackInFlight = false
+			m.mu.Unlock()
+		}()
+
+		ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
+		defer cancel()
+
+		var poolPeers []string
+		if fetchFn != nil {
+			poolPeers = resolveEasyTierPeers(append(fetchFn(ctx), staticFallbackRelaySeeds...))
+		} else {
+			poolPeers = fetchPublicRelayPool(ctx, nil, defaultPublicRelayPoolURLs)
+		}
+		if len(poolPeers) == 0 {
+			return
+		}
+
+		curPeers := resolveEasyTierPeers(profCopy.EasyTierRoaming.Peers)
+		merged := resolveEasyTierPeers(append(append([]string(nil), curPeers...), poolPeers...))
+		if len(merged) == len(curPeers) {
+			return
+		}
+
+		m.mu.Lock()
+		if m.stopped || m.tunnelConnected || !m.autoEnabled || m.lastRoamingState == RoamingStateAtHomeLAN {
+			m.mu.Unlock()
+			return
+		}
+		if m.lastHomeProfile != nil && m.lastHomeProfile.EasyTierRoaming != nil {
+			m.lastHomeProfile.EasyTierRoaming.Peers = append([]string(nil), merged...)
+		}
+		updatedCfg := *profCopy.EasyTierRoaming
+		updatedCfg.Peers = append([]string(nil), merged...)
+		homeLANIP := strings.TrimSpace(profCopy.HomeLANIP)
+		routerPort := profCopy.HomeRouterPort
+		if routerPort <= 0 {
+			routerPort = DefaultRouterPort
+		}
+		gwFP := profCopy.GatewayMAC
+		m.mu.Unlock()
+
+		binPath := m.findBinary()
+		if binPath == "" {
+			return
+		}
+		m.stopEasyTierTunnel()
+
+		// Re-check stop / home-LAN state right before restarting so a concurrent home-LAN return is never overridden.
+		m.mu.RLock()
+		abortRestart := m.stopped || !m.autoEnabled || m.lastRoamingState == RoamingStateAtHomeLAN
+		m.mu.RUnlock()
+		if abortRestart {
+			return
+		}
+		m.ensureEasyTierTunnelStarted(binPath, updatedCfg, homeLANIP, routerPort, gwFP)
+	}()
 }
 
 func (m *RoamingTunnelManager) stopEasyTierTunnel() {

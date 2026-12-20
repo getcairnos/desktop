@@ -92,6 +92,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/favicon.png", wp.handleFaviconPNG)
 	mux.HandleFunc("/favicon.ico", wp.handleFaviconICO)
 	mux.HandleFunc("/api/status", wp.handleStatus)
+	mux.HandleFunc("/api/router/reconnect", wp.handleRouterReconnect)
 	mux.HandleFunc("/api/pair/start", wp.handlePairStart)
 	mux.HandleFunc("/api/pair/code", wp.handlePairCode)
 	mux.HandleFunc("/api/doctor", wp.handleDoctor)
@@ -333,6 +334,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func (wp *WebPanelServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, wp.app.StatusSnapshot())
+}
+
+func (wp *WebPanelServer) handleRouterReconnect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	snap := wp.app.TriggerRouterReconnect()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": snap,
+	})
 }
 
 func (wp *WebPanelServer) handlePairStart(w http.ResponseWriter, r *http.Request) {

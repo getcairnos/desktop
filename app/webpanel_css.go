@@ -1081,18 +1081,31 @@ input[type="text"]:focus {
   font-size: 12px;
   flex-shrink: 0;
 }
-.roaming-card-tip {
-  font-size: 11.5px;
-  color: var(--muted);
+.roaming-status-line {
+  font-size: var(--text-meta);
+  color: var(--text-2);
   margin-bottom: 6px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.roaming-adv-drawer {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.roaming-adv-drawer.hidden { display: none; }
+.roaming-adv-row {
+  padding: 2px 0;
+  border-top: none;
+}
 .rl-bound-wrap {
-  margin-bottom: 6px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--border);
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
 }
 .rl-pair-toggle-row {
   display: flex;
@@ -1810,6 +1823,14 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
   color: var(--primary);
   border-color: var(--border-strong);
   background: var(--card-alt);
+}
+.roaming-collapse-link.is-disabled,
+.roaming-collapse-link:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+  color: var(--muted);
+  border-color: var(--border);
+  background: transparent;
 }
 .roaming-collapse-link.hidden { display: none; }
 /* v1.3.6 Restrained 2-tier Roaming Service Row (restrained palette, zero truncation) */

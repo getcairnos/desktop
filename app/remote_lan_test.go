@@ -427,7 +427,7 @@ func TestWebPanelRemoteLanHTTPHandlersAndUI(t *testing.T) {
 	html := string(body)
 	for _, must := range []string{
 		`id="popoverRemoteLanCard"`,
-		`id="rlRoutersList"`,
+		`id="roamingAdvancedDrawer"`,
 		`id="btnRlModeLan"`,
 		`id="btnRlModeExit"`,
 		`id="rlQuickServicesList"`,
@@ -439,6 +439,11 @@ func TestWebPanelRemoteLanHTTPHandlersAndUI(t *testing.T) {
 	} {
 		if !strings.Contains(html, must) {
 			t.Fatalf("WebPanel HTML missing expected Remote LAN element %s", must)
+		}
+	}
+	for _, forbidden := range []string{`id="rlRoutersList"`, `id="rlStatusPill"`, `id="rlHintText"`} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("WebPanel HTML must not render duplicate fake-green Remote LAN element %s", forbidden)
 		}
 	}
 

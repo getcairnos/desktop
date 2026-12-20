@@ -65,8 +65,13 @@ const panelScriptHTML = `<script>
     aiPoolSnap: null,
     autopilotSnap: null,
     autopilotBusy: false,
+    autopilotUserTriggered: false,
     autopilotLastRecActions: []
   };
+
+  function isRouterReachable() {
+    return !!(state.statusSnap && state.statusSnap.bus_state === 'connected') || !!state.roamingConnected;
+  }
 
   var THEME_ICONS = {
     system: '<circle cx="12" cy="12" r="9"></circle><path d="M12 3v18"></path><path d="M12 8l5-3"></path><path d="M12 12l6-3"></path><path d="M12 16l5-2"></path>',
@@ -240,7 +245,7 @@ const panelScriptHTML = `<script>
 
     var rowsHTML = sorted.map(function (r) {
       var id = escHTML(r.id);
-      var name = escHTML(r.name || ('成蹊路由器 (' + r.router_ip + ')'));
+      var name = escHTML(r.name || ('成蹊 CairnOS (' + r.router_ip + ')'));
       var ip = escHTML(r.router_ip + (r.router_port && r.router_port !== 80 ? ':' + r.router_port : ''));
       var p = probeMap[r.id];
       var probeBadge = '';
@@ -328,11 +333,26 @@ const panelScriptHTML = `<script>
     var devHead = $('lanToolsDevicesSubhead');
     if (!toggle || !card) return;
     if (!state.paired) {
+      state.lanToolsExpanded = false;
       toggle.classList.add('hidden');
       card.classList.add('hidden');
       return;
     }
     toggle.classList.remove('hidden');
+    var reachable = isRouterReachable();
+    if (!reachable) {
+      state.lanToolsExpanded = false;
+      toggle.disabled = true;
+      toggle.classList.add('is-disabled');
+      toggle.setAttribute('aria-expanded', 'false');
+      if (txt) {
+        txt.textContent = '局域网效率工具 · 连上路由器后可用';
+      }
+      card.classList.add('hidden');
+      return;
+    }
+    toggle.disabled = false;
+    toggle.classList.remove('is-disabled');
     toggle.setAttribute('aria-expanded', state.lanToolsExpanded ? 'true' : 'false');
     if (txt) {
       var collapsedLabel = state.canWrite
@@ -459,7 +479,7 @@ const panelScriptHTML = `<script>
     }
     updateAIRoleBadge();
 
-    $('routerDisplayName').textContent = snap.router_ip ? ('成蹊路由器 (' + snap.router_ip + ')') : '成蹊路由器';
+    $('routerDisplayName').textContent = snap.router_ip ? ('成蹊 CairnOS (' + snap.router_ip + ')') : '成蹊 CairnOS';
     var subText = '';
     if (busSt === 'connected') {
       subText = '已就绪，正常上网即可（关闭窗口会在右下角安静运行）';
@@ -536,6 +556,22 @@ const panelScriptHTML = `<script>
       }
     }
     var ctaRow = $('routerConnectCtaRow');
+    var quickBtn = $('btnQuickConnectRouter');
+    var fallbackBtn = $('btnTogglePairFallback');
+    if (quickBtn && !quickBtn.disabled) {
+      if (state.paired && busSt !== 'auth_expired') {
+        quickBtn.textContent = '立即重连';
+        quickBtn.setAttribute('data-cta-mode', 'reconnect');
+      } else {
+        quickBtn.textContent = state.discoveredRouterIP
+          ? ('一键申请接入（' + state.discoveredRouterIP + ' · 无需输码）')
+          : '一键申请接入（无需输码）';
+        quickBtn.setAttribute('data-cta-mode', 'pair');
+      }
+    }
+    if (fallbackBtn) {
+      fallbackBtn.textContent = state.paired ? '重新配对 / 切换路由器 ▾' : '使用配对码 / 二维码接入 ▾';
+    }
     if (ctaRow) {
       ctaRow.className = (needConnectCta && !showPair) ? 'connect-cta-row' : 'connect-cta-row hidden';
     }
@@ -544,6 +580,9 @@ const panelScriptHTML = `<script>
       autoDiscoverUnpairedRouter();
     }
     updateLanToolsVisibility();
+    if (state.rlSnap) {
+      renderRemoteLan(state.rlSnap);
+    }
     updateMemberRouteNotice(snap);
     var toggleBtn = $('btnTogglePairBox');
     if (toggleBtn) {
@@ -849,7 +888,7 @@ const panelScriptHTML = `<script>
 
     if (key === 'router') {
       if (snap.bus_state === 'connected') {
-        msg = '已连接至 ' + (snap.router_ip || '成蹊路由器') + (snap.lan_verified ? '（内网指纹已校验）' : (snap.lan_mismatch_reason ? (' · ' + snap.lan_mismatch_reason) : ''));
+        msg = '已连接至 ' + (snap.router_ip || '成蹊 CairnOS') + (snap.lan_verified ? '（内网指纹已校验）' : (snap.lan_mismatch_reason ? (' · ' + snap.lan_mismatch_reason) : ''));
       } else {
         msg = snap.bus_detail || '当前未连接到路由器，请在下方完成配对或连接。';
       }
@@ -1034,11 +1073,11 @@ const panelScriptHTML = `<script>
     if (!btn) return;
     var connected = !!(state.paired && state.statusSnap && state.statusSnap.bus_state === 'connected');
     var configured = !!(state.roamingSnap && state.roamingSnap.easytier_configured);
-    btn.classList.toggle('hidden', !connected);
-    if (connected) {
-      btn.title = configured
-        ? '已自动同步漫游配置，点击可立即从路由器强制刷新最新配置'
-        : '从已连接的路由器拉取异地组网配置，备好离网自动护航';
+    var dataPlaneDown = !!(state.roamingSnap && state.roamingSnap.router_data_plane_down);
+    var needSync = connected && (!configured || dataPlaneDown);
+    btn.classList.toggle('hidden', !needSync);
+    if (needSync) {
+      btn.title = '从已连接的路由器同步随身护航配置，备好离网自动护航';
     }
   }
 
@@ -1102,8 +1141,8 @@ const panelScriptHTML = `<script>
       } else {
         setPill(pill, '局域网直连', 'ok');
         sub.textContent = st.easytier_configured
-          ? '当前位于路由器局域网，离网后自动接管漫游'
-          : '当前位于路由器局域网，可点「一键同步配置」备好离网护航';
+          ? '局域网直连 · 外出自动接管'
+          : '局域网直连 · 可点「一键同步配置」备好离网护航';
       }
     } else if (st.router_data_plane_down) {
       setPill(pill, '路由器内核未运行', 'warn');
@@ -1191,6 +1230,10 @@ const panelScriptHTML = `<script>
     }
 
     updateRoamingCardVisibility();
+    updateLanToolsVisibility();
+    if (state.rlSnap) {
+      renderRemoteLan(state.rlSnap);
+    }
 
     if (prevDegraded !== state.tunDegraded && (state.lanDevices.length > 0 || state.otherDevices.length > 0)) {
       renderLanDevices(state.lanDevices, state.otherDevices, '', state.lanDevicesHintText);
@@ -1389,81 +1432,27 @@ const panelScriptHTML = `<script>
   function renderRemoteLan(snap) {
     if (!snap) return;
     state.rlSnap = snap;
-    var routers = Array.isArray(snap.routers) ? snap.routers : [];
     var active = snap.active_router || null;
-    var pill = $('rlStatusPill');
+    var liveReachable = isRouterReachable();
+    var showTrafficBar = !!(liveReachable && active && active.status === 'connected');
 
     var rlCard = $('popoverRemoteLanCard');
     if (rlCard) {
-      rlCard.className = routers.length > 0 ? 'rl-bound-wrap' : 'rl-bound-wrap hidden';
-    }
-    if (pill) {
-      if (active) {
-        var modeLabel = active.link_mode === 'relay' ? '中继' : 'P2P';
-        var msLabel = active.latency_ms ? (active.latency_ms + 'ms ') : '';
-        setPill(pill, '已连接 · ' + msLabel + modeLabel, 'ok');
-      } else if (routers.length > 0) {
-        setPill(pill, routers.length + ' 台已绑定', '');
-      } else {
-        setPill(pill, '未绑定', '');
-      }
-      if (routers.length === 0) pill.classList.add('hidden');
-    }
-
-    var listEl = $('rlRoutersList');
-    if (listEl) {
-      if (routers.length === 0) {
-        listEl.innerHTML = '';
-      } else {
-        listEl.innerHTML = routers.map(function (r) {
-          var id = escHTML(r.router_id);
-          var name = escHTML(r.router_name || r.router_url || r.router_id);
-          var dotCls = 'row-dot';
-          var metaText = '未连接';
-          var metaCls = 'rl-meta';
-          var actionBtn = '';
-          if (r.active || r.status === 'connected') {
-            dotCls = 'row-dot on';
-            metaText = (r.latency_ms ? (r.latency_ms + 'ms ') : '') + (r.link_mode === 'relay' ? '中继' : 'P2P');
-            metaCls = 'rl-meta ok';
-            actionBtn = '<button type="button" class="btn btn-xs btn-primary" data-rl-disconnect="' + id + '" title="点击断开">已连接</button>';
-          } else if (r.status === 'revoked') {
-            dotCls = 'row-dot err';
-            metaText = '已移除';
-            metaCls = 'rl-meta err';
-            actionBtn = '<button type="button" class="btn btn-xs" disabled title="已被路由器移除，请重新配对">已移除</button>';
-          } else if (r.status === 'disabled') {
-            dotCls = 'row-dot warn';
-            metaText = '已暂停';
-            metaCls = 'rl-meta warn';
-            actionBtn = '<button type="button" class="btn btn-xs" data-rl-connect="' + id + '" title="已被路由器暂停接入，恢复后可重连">重试</button>';
-          } else {
-            actionBtn = '<button type="button" class="btn btn-xs" data-rl-connect="' + id + '">连接</button>';
-          }
-          var tip = escHTML((r.router_name || '') + ' · ' + (r.virtual_ip || r.router_url || '') + (r.status_message ? (' (' + r.status_message + ')') : ''));
-          return '<div class="compact-row' + (r.active ? ' active' : '') + '" title="' + tip + '">'
-            + '<span class="' + dotCls + '"></span>'
-            + '<span class="row-name">' + name + '</span>'
-            + '<span class="' + metaCls + '">' + escHTML(metaText) + '</span>'
-            + actionBtn
-            + '<button type="button" class="btn-icon-del" data-rl-unbind="' + id + '" title="解绑该路由器">×</button>'
-            + '</div>';
-        }).join('');
-      }
+      rlCard.className = showTrafficBar ? 'rl-bound-wrap' : 'rl-bound-wrap hidden';
     }
 
     var lanBtn = $('btnRlModeLan');
     var exitBtn = $('btnRlModeExit');
     var curMode = snap.traffic_mode === 'exit' ? 'exit' : 'lan';
-    var exitAllowed = active ? !!active.allow_exit_node : false;
+    var exitAllowed = showTrafficBar ? !!active.allow_exit_node : false;
     if (lanBtn) {
       lanBtn.className = 'seg-btn' + (curMode === 'lan' ? ' active' : '');
     }
     if (exitBtn) {
       exitBtn.className = 'seg-btn' + (curMode === 'exit' && exitAllowed ? ' active' : '');
-      exitBtn.disabled = !active || !exitAllowed;
-      exitBtn.title = !active
-        ? '请先连接一台路由器'
+      exitBtn.disabled = !showTrafficBar || !exitAllowed;
+      exitBtn.title = !showTrafficBar
+        ? '连上路由器后可切换流量模式'
         : (exitAllowed ? '本机流量借用该路由器出口上网' : '路由器未开启出口权限，仅支持仅连内网');
     }
 
@@ -1477,7 +1466,7 @@ const panelScriptHTML = `<script>
       ? snap.allowed_services.filter(Boolean)
       : (active && Array.isArray(active.allowed_services) ? active.allowed_services.filter(Boolean) : []);
     if (qWrap && qList) {
-      if (active && (svcs.length > 0 || allowedList.length > 0)) {
+      if (showTrafficBar && (svcs.length > 0 || allowedList.length > 0)) {
         qWrap.className = 'rl-quick-wrap';
         if (qTitle) qTitle.textContent = '快捷直达（' + (active.router_name || '当前路由') + '）';
         if (allowPill) {
@@ -1522,9 +1511,6 @@ const panelScriptHTML = `<script>
       urlInput.value = state.routerUrl || 'http://192.168.101.1';
     }
 
-    if (snap.notice) {
-      setHint($('rlHintText'), snap.notice, snap.noticeLevel || snap.notice_level || '');
-    }
     updateHeaderConnTooltip();
     updateRoamingCardVisibility();
   }
@@ -1706,13 +1692,14 @@ const panelScriptHTML = `<script>
   }
 
   bindSmartPairInputs($('pairRouterIpInput'), $('pairCodeInput'), $('pairHintText'), false);
-  bindSmartPairInputs($('rlPairRouterUrlInput'), $('rlPairCodeInput'), $('rlHintText'), true);
+  bindSmartPairInputs($('rlPairRouterUrlInput'), $('rlPairCodeInput'), $('ucHintText'), true);
 
   $('btnToggleRlPair').addEventListener('click', function () {
     state.rlPairExpanded = !state.rlPairExpanded;
     var box = $('rlPairDrawer');
     if (box) box.className = state.rlPairExpanded ? 'pair-box' : 'pair-box hidden';
     this.textContent = state.rlPairExpanded ? '收起 6 位配对码 ▴' : '或使用 6 位组网配对码绑定 ▾';
+    setHint($('ucHintText'), '', '');
     var urlIn = $('rlPairRouterUrlInput');
     if (state.rlPairExpanded) {
       if (urlIn && !urlIn.value) {
@@ -1727,11 +1714,11 @@ const panelScriptHTML = `<script>
     var rUrl = ($('rlPairRouterUrlInput').value || '').trim() || 'http://192.168.101.1';
     var code = ($('rlPairCodeInput').value || '').trim();
     if (!code) {
-      setHint($('rlHintText'), '请输入管理员提供的 6 位配对码', 'err');
+      setHint($('ucHintText'), '请输入管理员提供的 6 位配对码', 'err');
       return;
     }
     btn.disabled = true;
-    setHint($('rlHintText'), '正在配对并同步组网配置...', '');
+    setHint($('ucHintText'), '正在配对并同步组网配置...', '');
     try {
       var res = await apiJSON('/api/remote-lan/pair', {
         method: 'POST',
@@ -1744,59 +1731,14 @@ const panelScriptHTML = `<script>
         state.rlPairExpanded = false;
         $('rlPairDrawer').className = 'pair-box hidden';
         $('btnToggleRlPair').textContent = '或使用 6 位组网配对码绑定 ▾';
-        setHint($('rlHintText'), '绑定成功，已自动连接并同步快捷直达服务！', 'ok');
+        setHint($('ucHintText'), '绑定成功，已同步随身护航配置', 'ok');
       } else {
-        setHint($('rlHintText'), (res.data && res.data.error) || '配对失败', 'err');
+        setHint($('ucHintText'), (res.data && res.data.error) || '配对失败', 'err');
       }
     } catch (e) {
-      setHint($('rlHintText'), '配对失败：' + e.message, 'err');
+      setHint($('ucHintText'), '配对失败：' + e.message, 'err');
     } finally {
       btn.disabled = false;
-    }
-  });
-
-  $('rlRoutersList').addEventListener('click', async function (ev) {
-    var connBtn = ev.target.closest('[data-rl-connect]');
-    if (connBtn) {
-      var rid = connBtn.getAttribute('data-rl-connect');
-      connBtn.disabled = true;
-      connBtn.textContent = '连接中';
-      try {
-        var res = await apiJSON('/api/remote-lan/connect', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ router_id: rid })
-        });
-        if (res.data && res.data.status) renderRemoteLan(res.data.status);
-        if (!res.ok) {
-          setHint($('rlHintText'), (res.data && res.data.error) || '连接失败', 'err');
-        }
-      } catch (e) {
-        setHint($('rlHintText'), '连接失败：' + e.message, 'err');
-      }
-      return;
-    }
-    var discBtn = ev.target.closest('[data-rl-disconnect]');
-    if (discBtn) {
-      discBtn.disabled = true;
-      try {
-        var dres = await apiJSON('/api/remote-lan/disconnect', { method: 'POST' });
-        if (dres.data && dres.data.status) renderRemoteLan(dres.data.status);
-      } catch (_) {}
-      return;
-    }
-    var unbindBtn = ev.target.closest('[data-rl-unbind]');
-    if (unbindBtn) {
-      var uid = unbindBtn.getAttribute('data-rl-unbind');
-      unbindBtn.disabled = true;
-      try {
-        var ures = await apiJSON('/api/remote-lan/unbind', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ router_id: uid })
-        });
-        if (ures.data && ures.data.status) renderRemoteLan(ures.data.status);
-      } catch (_) {}
     }
   });
 
@@ -1812,10 +1754,10 @@ const panelScriptHTML = `<script>
       });
       if (res.data && res.data.status) renderRemoteLan(res.data.status);
       if (!res.ok) {
-        setHint($('rlHintText'), (res.data && res.data.error) || '切换流量模式失败', 'err');
+        setHint($('roamingSyncHint'), (res.data && res.data.error) || '切换流量模式失败', 'err');
       }
     } catch (e) {
-      setHint($('rlHintText'), '切换失败：' + e.message, 'err');
+      setHint($('roamingSyncHint'), '切换失败：' + e.message, 'err');
     }
   });
 
@@ -1831,12 +1773,12 @@ const panelScriptHTML = `<script>
         body: JSON.stringify({ service_id: sid })
       });
       if (res.ok) {
-        setHint($('rlHintText'), (res.data && res.data.message) || '已打开快捷服务', 'ok');
+        setHint($('ucHintText'), (res.data && res.data.message) || '已打开快捷服务', 'ok');
       } else {
-        setHint($('rlHintText'), (res.data && res.data.error) || '打开失败', 'err');
+        setHint($('ucHintText'), (res.data && res.data.error) || '打开失败', 'err');
       }
     } catch (e) {
-      setHint($('rlHintText'), '打开失败：' + e.message, 'err');
+      setHint($('ucHintText'), '打开失败：' + e.message, 'err');
     } finally {
       sBtn.disabled = false;
     }
@@ -2275,9 +2217,26 @@ const panelScriptHTML = `<script>
   if ($('btnQuickConnectRouter')) {
     $('btnQuickConnectRouter').addEventListener('click', async function () {
       var btn = this;
-      var targetIP = state.discoveredRouterIP || ($('pairRouterIpInput') ? $('pairRouterIpInput').value.trim() : '') || (state.statusSnap && state.statusSnap.router_ip) || '';
+      var ctaMode = btn.getAttribute('data-cta-mode') || (state.paired ? 'reconnect' : 'pair');
       btn.disabled = true;
       var prevLabel = btn.textContent;
+      if (ctaMode === 'reconnect') {
+        btn.textContent = '正在重连...';
+        try {
+          var rres = await apiJSON('/api/router/reconnect', { method: 'POST' });
+          if (rres.data && rres.data.status) {
+            renderStatus(rres.data.status);
+          }
+          await refreshAll(true);
+        } catch (e) {
+          setHint($('pairHintText'), '触发重连失败：' + e.message, 'err');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = (state.paired && (!state.statusSnap || state.statusSnap.bus_state !== 'auth_expired')) ? '立即重连' : prevLabel;
+        }
+        return;
+      }
+      var targetIP = state.discoveredRouterIP || ($('pairRouterIpInput') ? $('pairRouterIpInput').value.trim() : '') || (state.statusSnap && state.statusSnap.router_ip) || '';
       btn.textContent = '正在发送接入申请...';
       try {
         var res = await apiJSON('/api/pair/start', {
@@ -2326,6 +2285,11 @@ const panelScriptHTML = `<script>
     var svcBox = $('lanToolsServicesList');
     var synBox = $('lanToolsSynergyList');
     var hintEl = $('lanToolsHint');
+    if (!isRouterReachable()) {
+      state.lanToolsExpanded = false;
+      updateLanToolsVisibility();
+      return;
+    }
     if (pill) setPill(pill, '加载中...', '');
     try {
       var res = await apiJSON('/api/tools/lan');
@@ -2334,7 +2298,10 @@ const panelScriptHTML = `<script>
       state.lanToolsData = d;
       if (!res.ok || !d.ok) {
         if (pill) setPill(pill, '暂不可用', 'warn');
-        if (devBox) devBox.innerHTML = '<div class="router-sub">' + escHTML(d.error || '暂无法获取局域网工具列表') + '</div>';
+        var cleanErr = (d.error && String(d.error).indexOf('http://') < 0 && String(d.error).indexOf('dial tcp') < 0)
+          ? d.error
+          : '暂未连上路由器，连上路由器后可用';
+        if (devBox) devBox.innerHTML = '<div class="router-sub">' + escHTML(cleanErr) + '</div>';
         return;
       }
       var devices = Array.isArray(d.devices) ? d.devices : [];
@@ -2411,6 +2378,11 @@ const panelScriptHTML = `<script>
 
   if ($('lanToolsCollapseToggle')) {
     $('lanToolsCollapseToggle').addEventListener('click', function () {
+      if (!isRouterReachable()) {
+        state.lanToolsExpanded = false;
+        updateLanToolsVisibility();
+        return;
+      }
       state.lanToolsExpanded = !state.lanToolsExpanded;
       updateLanToolsVisibility();
       if (state.lanToolsExpanded && !state.lanToolsLoaded) {
@@ -3378,15 +3350,23 @@ const panelScriptHTML = `<script>
   if (ucToggleBtn) {
     ucToggleBtn.addEventListener('click', function () {
       state.ucDrawerExpanded = !state.ucDrawerExpanded;
-      var drawer = $('ucCodeDrawer');
+      var drawer = $('roamingAdvancedDrawer');
       if (drawer) {
-        drawer.className = state.ucDrawerExpanded ? 'pair-box' : 'pair-box hidden';
+        drawer.className = state.ucDrawerExpanded ? 'roaming-adv-drawer' : 'roaming-adv-drawer hidden';
       }
-      ucToggleBtn.textContent = state.ucDrawerExpanded ? '收起接入码' : '+ 粘贴接入码';
-      if (state.ucDrawerExpanded) {
-        var inp = $('ucCodeInput');
-        if (inp) inp.focus();
-      }
+      ucToggleBtn.setAttribute('aria-expanded', state.ucDrawerExpanded ? 'true' : 'false');
+      ucToggleBtn.textContent = state.ucDrawerExpanded ? '收起 ▴' : '高级 / 接入码 ▾';
+      setHint($('ucHintText'), '', '');
+    });
+  }
+  if ($('ucCodeInput')) {
+    $('ucCodeInput').addEventListener('input', function () {
+      setHint($('ucHintText'), '', '');
+    });
+  }
+  if ($('rlPairCodeInput')) {
+    $('rlPairCodeInput').addEventListener('input', function () {
+      setHint($('ucHintText'), '', '');
     });
   }
 
@@ -3588,12 +3568,15 @@ const panelScriptHTML = `<script>
           await refreshAll(true);
         } else {
           handleSafeJump('#popoverRoamingCard');
-          var ucDrawer = $('ucCodeDrawer');
+          var advDrawer = $('roamingAdvancedDrawer');
           var ucBtn = $('btnToggleUcDrawer');
-          if (ucDrawer && ucDrawer.classList.contains('hidden')) {
+          if (advDrawer && advDrawer.classList.contains('hidden')) {
             state.ucDrawerExpanded = true;
-            ucDrawer.className = 'pair-box';
-            if (ucBtn) ucBtn.textContent = '收起接入码';
+            advDrawer.className = 'roaming-adv-drawer';
+            if (ucBtn) {
+              ucBtn.setAttribute('aria-expanded', 'true');
+              ucBtn.textContent = '收起 ▴';
+            }
           }
           var ucInput = $('ucCodeInput');
           if (ucInput) ucInput.focus();
@@ -5075,11 +5058,14 @@ const panelScriptHTML = `<script>
         fixBtn.classList.add('hidden');
       }
     }
-    if (snap.last_result) {
+    var shouldExpandResult = !!(state.autopilotUserTriggered || (hasIssues && snap.last_result && Array.isArray(snap.last_result.recommended_actions) && snap.last_result.recommended_actions.length > 0));
+    if (snap.last_result && shouldExpandResult) {
       if (Array.isArray(snap.last_result.recommended_actions)) {
         state.autopilotLastRecActions = snap.last_result.recommended_actions.map(function (a) { return a.key; });
       }
       renderAutopilotResult(snap.last_result);
+    } else {
+      renderAutopilotResult(null);
     }
   }
 
@@ -5181,6 +5167,7 @@ const panelScriptHTML = `<script>
     btnAutopilotDiag.addEventListener('click', async function () {
       if (state.autopilotBusy) return;
       state.autopilotBusy = true;
+      state.autopilotUserTriggered = true;
       btnAutopilotDiag.disabled = true;
       btnAutopilotDiag.textContent = '诊断中...';
       setHint($('autopilotHint'), '正在采集脱敏环境快照并调用本机 AI 池分析...', '');
@@ -5209,7 +5196,7 @@ const panelScriptHTML = `<script>
       } finally {
         state.autopilotBusy = false;
         btnAutopilotDiag.disabled = false;
-        btnAutopilotDiag.textContent = 'AI 自动诊断';
+        btnAutopilotDiag.textContent = 'AI 诊断';
       }
     });
   }
@@ -5219,6 +5206,7 @@ const panelScriptHTML = `<script>
     btnAutopilotFix.addEventListener('click', async function () {
       if (state.autopilotBusy) return;
       state.autopilotBusy = true;
+      state.autopilotUserTriggered = true;
       btnAutopilotFix.disabled = true;
       btnAutopilotFix.textContent = '修复中...';
       setHint($('autopilotHint'), '正在执行安全自动修复...', '');

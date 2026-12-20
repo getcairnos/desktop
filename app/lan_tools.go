@@ -400,7 +400,7 @@ func (a *AppController) FetchHostLANTools(ctx context.Context) HostLANToolsRespo
 			QuickServices: []HostLANQuickService{},
 			Role:          creds.EffectiveRole(),
 			CanWrite:      creds.EffectiveCanWrite(),
-			Error:         fmt.Sprintf("获取局域网工具信息失败：%v", err),
+			Error:         "暂未连上路由器，连上路由器后可使用局域网效率工具",
 		}
 	}
 

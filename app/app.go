@@ -354,6 +354,12 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	a.roaming.preProbeStopTunnelFn = a.roamingTunnel.StopTunnelForHomeLAN
 	a.roaming.onStateEvaluated = func(st RoamingStatus, profWithSecret *RoamingHomeProfile) {
 		a.roamingTunnel.OnRoamingStateChanged(st, profWithSecret)
+		if st.State == RoamingStateRoamingExposed && a.remoteLan != nil {
+			q := a.roamingTunnel.QuickState()
+			if !q.TunnelConnected && !q.TunActive {
+				a.remoteLan.MarkOfflineIfUnreachable("已离开路由器局域网")
+			}
+		}
 		a.syncAIGuardFromRoamingState(st)
 		a.EvaluateAwayAIPrompt(nil)
 	}
@@ -368,6 +374,9 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		}
 		if a.sentinel != nil {
 			a.sentinel.TriggerReconnect()
+		}
+		if a.remoteLan != nil {
+			a.remoteLan.ReconnectLastAsync()
 		}
 		if a.feed != nil {
 			a.feed.TriggerRefresh()
@@ -387,6 +396,9 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	a.roaming.onNetChange = func() {
 		if a.sentinel != nil {
 			a.sentinel.TriggerReconnect()
+		}
+		if a.remoteLan != nil {
+			a.remoteLan.ReconnectLastAsync()
 		}
 		if a.compute != nil {
 			a.compute.TriggerHeartbeatNow()
@@ -411,6 +423,9 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.requestTrayRefresh()
 		if a.sentinel != nil {
 			a.sentinel.TriggerReconnect()
+		}
+		if a.remoteLan != nil {
+			a.remoteLan.ReconnectLastAsync()
 		}
 		if a.feed != nil {
 			a.feed.TriggerRefresh()
@@ -3641,9 +3656,36 @@ func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
 	a.stopStage3Services()
 }
 
+func (a *AppController) TriggerRouterReconnect() StatusSnapshot {
+	if a.sentinel != nil {
+		a.sentinel.TriggerReconnect()
+	}
+	if a.roaming != nil {
+		a.roaming.ProbeNow()
+	}
+	if a.remoteLan != nil {
+		a.remoteLan.ReconnectLastAsync()
+	}
+	return a.StatusSnapshot()
+}
+
 func (a *AppController) GetRemoteLanStatus() RemoteLanStatusSnapshot {
 	if a.remoteLan == nil {
 		return RemoteLanStatusSnapshot{OK: false, Routers: []RemoteLanRouterView{}, QuickServices: []RemoteLanQuickService{}, TrafficMode: RemoteLanTrafficLAN}
+	}
+	a.mu.RLock()
+	paired := a.creds != nil && strings.TrimSpace(a.creds.McpToken) != ""
+	busDisconnected := a.busState == BusStateDisconnected
+	a.mu.RUnlock()
+	if paired && busDisconnected && a.roaming != nil {
+		tunnelLive := false
+		if a.roamingTunnel != nil {
+			q := a.roamingTunnel.QuickState()
+			tunnelLive = q.TunnelConnected || q.TunActive
+		}
+		if !tunnelLive && a.roaming.Status().State == RoamingStateRoamingExposed {
+			a.remoteLan.MarkOfflineIfUnreachable("路由器离线且漫游隧道未连通")
+		}
 	}
 	return a.remoteLan.StatusSnapshot()
 }

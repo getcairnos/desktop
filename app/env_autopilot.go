@@ -153,26 +153,26 @@ func (m *EnvAutopilotManager) now() time.Time {
 func DetectEnvironmentScene(paired, connected, lanVerified, roamingActive, roamingFailClosed bool, targetRegion string) (scene, label, summary string) {
 	switch {
 	case roamingFailClosed:
-		return SceneRoamingGuard, "外出护航 · 熔断保护", "已离开路由器网络，防抢跑熔断保护生效中，请检查回连通道"
+		return SceneRoamingGuard, "外出护航 · 熔断保护", "已离开路由器局域网，外出防抢跑保护生效中"
 	case roamingActive:
 		return SceneRoamingGuard, "外出移动 · 随身护航", "外出移动网络，正通过随身 AI 护航安全回连路由器"
 	case paired && connected && lanVerified:
-		return SceneCompanyCairnLAN, "内网直连 · 成蹊路由", "当前位于成蹊路由器局域网，网络直连稳定护航中"
+		return SceneCompanyCairnLAN, "内网直连 · 守护中", "当前位于路由器局域网，网络直连稳定护航中"
 	case paired && connected:
-		return SceneCompanyCairnLAN, "已连路由器", "已连接成蹊路由器，本机网络环境正常"
+		return SceneCompanyCairnLAN, "已连路由器", "已连接路由器，本机网络环境正常"
 	case strings.EqualFold(strings.TrimSpace(targetRegion), "US") ||
 		strings.EqualFold(strings.TrimSpace(targetRegion), "JP") ||
 		strings.EqualFold(strings.TrimSpace(targetRegion), "SG") ||
 		strings.EqualFold(strings.TrimSpace(targetRegion), "GB"):
 		if !paired {
-			return SceneOverseasNetwork, "海外网络环境", "当前处于海外/独立网络环境，尚未配对成蹊路由器"
+			return SceneOverseasNetwork, "海外网络环境", "当前处于海外/独立网络环境，尚未配对路由器"
 		}
 		return SceneOverseasNetwork, "离网 · 海外环境", "已离开路由器局域网，如需固定出口可开启随身 AI 护航"
 	default:
 		if paired {
-			return SceneDomesticNetwork, "离网 · 国内网络", "当前不在成蹊路由器局域网内，可按需开启随身 AI 护航"
+			return SceneDomesticNetwork, "离网 · 国内网络", "当前不在路由器局域网内，可按需开启随身 AI 护航"
 		}
-		return SceneDomesticNetwork, "国内直连网络", "本机直连网络运行中，配对成蹊路由器后可获得全链路护航"
+		return SceneDomesticNetwork, "国内直连网络", "本机直连网络运行中，配对路由器后可获得全链路护航"
 	}
 }
 
@@ -253,13 +253,11 @@ func (m *EnvAutopilotManager) CollectSnapshot() AutopilotEnvSnapshot {
 		}
 	}
 
-	if roamingFailClosed {
-		snap.IssueSummaries = append(snap.IssueSummaries, "随身护航处于断链熔断态，受保护 AI 工具直连已阻断")
-	}
-
+	// Do not duplicate roaming fail-closed alert into local autopilot IssueSummaries when
+	// no local OS proxy/hosts/VPN conflicts exist; the Roaming card already owns tunnel state.
 	snap.IssueCount = len(snap.IssueSummaries)
 	if snap.IssueCount > 0 {
-		snap.SceneSummary = fmt.Sprintf("%s · 发现 %d 项待处理异常，点击一键诊断修复", label, snap.IssueCount)
+		snap.SceneSummary = fmt.Sprintf("%s · 发现 %d 项本机异常，点击一键诊断修复", label, snap.IssueCount)
 	}
 	return snap
 }
