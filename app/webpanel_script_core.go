@@ -1075,6 +1075,7 @@ const panelScriptHTML = `<script>
     var prevDegraded = state.tunDegraded;
     state.tunDegraded = isDegradedNoTun;
 
+    var showDataPlaneDownHint = false;
     if (isFullTun && (st.tunnel_connected || st.tun_active)) {
       setPill(pill, '漫游隧道已通', 'ok');
       var vipPrefix = st.tun_virtual_ip ? ('安全加密通道 ' + st.tun_virtual_ip + ' · ') : '';
@@ -1096,7 +1097,8 @@ const panelScriptHTML = `<script>
     } else if (isHomeLan) {
       if (st.router_data_plane_down) {
         setPill(pill, '路由器内核未运行', 'warn');
-        sub.textContent = st.diagnostic_hint || '路由器异地组网配置已开启，但底层隧道内核未运行（可能缺少内核组件），请前往路由器插件页排查';
+        sub.textContent = '待路由器内核恢复后自动启用';
+        showDataPlaneDownHint = true;
       } else {
         setPill(pill, '局域网直连', 'ok');
         sub.textContent = st.easytier_configured
@@ -1105,7 +1107,8 @@ const panelScriptHTML = `<script>
       }
     } else if (st.router_data_plane_down) {
       setPill(pill, '路由器内核未运行', 'warn');
-      sub.textContent = st.diagnostic_hint || '路由器异地组网配置已开启，但底层隧道内核未运行（可能缺少内核组件），请前往路由器插件页排查';
+      sub.textContent = '待路由器内核恢复后自动启用';
+      showDataPlaneDownHint = true;
     } else if (st.mode === 'not_configured') {
       setPill(pill, '未配置护航', 'warn');
       sub.textContent = st.diagnostic_hint || st.last_error || '尚未同步路由器漫游配置，请先在局域网内连接一次自动同步';
@@ -1133,6 +1136,17 @@ const panelScriptHTML = `<script>
       sub.textContent = st.last_error || '开启后离家自动建立加密通道连回家中路由器';
     }
     if (sub) sub.title = sub.textContent;
+    var syncHintEl = $('roamingSyncHint');
+    if (syncHintEl) {
+      if (showDataPlaneDownHint) {
+        var dpMsg = st.diagnostic_hint || '路由器异地组网配置已开启，但底层隧道内核未运行（可能缺少内核组件），请前往路由器插件页排查';
+        setHint(syncHintEl, dpMsg, 'err');
+        syncHintEl.setAttribute('data-source', 'router_data_plane_down');
+      } else if (syncHintEl.getAttribute('data-source') === 'router_data_plane_down') {
+        setHint(syncHintEl, '', '');
+        syncHintEl.removeAttribute('data-source');
+      }
+    }
     updateRoamingSyncBtnVisibility();
 
     var svcRow = $('roamingServiceActionRow');
@@ -3324,6 +3338,7 @@ const panelScriptHTML = `<script>
       btn.disabled = true;
       var prevLabel = btn.textContent;
       btn.textContent = '同步中...';
+      if (hintEl) hintEl.removeAttribute('data-source');
       setHint(hintEl, '正在从已连接的路由器同步随身 AI 护航配置...', '');
       try {
         var res = await apiJSON('/api/roaming/sync-from-router', {
@@ -3338,11 +3353,18 @@ const panelScriptHTML = `<script>
           renderStatus(res.data.status);
         }
         if (res.ok) {
+          if (hintEl) hintEl.removeAttribute('data-source');
           setHint(hintEl, (res.data && res.data.message) || '已从路由器同步随身 AI 护航配置，无感自动漫游已就绪', 'ok');
         } else {
+          var isDpDown = !!(res.data && res.data.tunnel_status && res.data.tunnel_status.router_data_plane_down);
           setHint(hintEl, (res.data && res.data.error) || '从路由器同步随身护航配置失败', 'err');
+          if (hintEl) {
+            if (isDpDown) hintEl.setAttribute('data-source', 'router_data_plane_down');
+            else hintEl.removeAttribute('data-source');
+          }
         }
       } catch (e) {
+        if (hintEl) hintEl.removeAttribute('data-source');
         setHint(hintEl, '同步请求失败：' + e.message, 'err');
       } finally {
         btn.disabled = false;

@@ -431,16 +431,19 @@ html[data-active-tab="settings"] .tab-pane[data-pane="settings"] {
 }
 .section-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   margin-bottom: 8px;
 }
 .section-head-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
 }
 .section-title {
   font-size: var(--text-action);
@@ -450,9 +453,11 @@ html[data-active-tab="settings"] .tab-pane[data-pane="settings"] {
 }
 .section-head-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  max-width: 100%;
 }
 .section-head-actions .btn-xs {
   white-space: nowrap;
@@ -969,7 +974,7 @@ input[type="text"]:focus {
 .btn:active:not(:disabled) { transform: translateY(0.5px); }
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn-sm { height: 28px; padding: 0 10px; font-size: var(--text-body); border-radius: var(--radius-md); }
-.btn-xs { height: 25px; padding: 0 9px; font-size: var(--text-badge); border-radius: var(--radius-md); flex-shrink: 0; }
+.btn-xs { height: 25px; padding: 0 9px; font-size: var(--text-badge); border-radius: var(--radius-md); white-space: nowrap; flex-shrink: 0; }
 .btn-primary {
   background: var(--primary-btn);
   border-color: var(--primary-btn);
@@ -1990,6 +1995,7 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
 /* P2-2A: Multi-Router Smart Probe Bar */
 .saved-routers-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -2038,6 +2044,7 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
 /* P2-3: Team Allowed Services Read-Only Header */
 .rl-quick-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -2210,8 +2217,14 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
 }
 .autopilot-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+.autopilot-actions .btn-xs {
+  white-space: nowrap;
   flex-shrink: 0;
 }
 .autopilot-result-box {
@@ -2342,6 +2355,7 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
 }
 .guard-subhead {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
