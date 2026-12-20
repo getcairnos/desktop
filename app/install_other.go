@@ -23,3 +23,7 @@ func InstallHelperUserLevel(opts InstallOptions) error {
 func UninstallHelperUserLevel(opts UninstallOptions) error {
 	return errors.New("当前系统暂不支持 Windows 用户级卸载")
 }
+
+func SyncInstalledDisplayVersionIfPresent() (bool, error) {
+	return false, nil
+}

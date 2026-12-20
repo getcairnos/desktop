@@ -191,8 +191,8 @@ func BuildRouterJumpURL(routerBaseURL string, jt DesktopJumpTarget) string {
 		return base + "/#overview"
 	}
 	if sel == "" && dev == "" {
-		if tab == "settings" && sub != "" {
-			return fmt.Sprintf("%s/#settings/%s", base, url.PathEscape(sub))
+		if tab != "" && sub != "" {
+			return fmt.Sprintf("%s/#%s/%s", base, url.PathEscape(tab), url.PathEscape(sub))
 		}
 		if tab != "" {
 			return fmt.Sprintf("%s/#%s", base, url.PathEscape(tab))

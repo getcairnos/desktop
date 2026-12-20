@@ -138,6 +138,10 @@ func main() {
 	}
 	defer releaseMutex()
 
+	// Self-heal stale autostart path / missing --silent and stale Uninstall DisplayVersion after in-place updates.
+	_, _ = SyncAutoStartPathIfEnabled()
+	_, _ = SyncInstalledDisplayVersionIfPresent()
+
 	// Win32 message loop requires thread affinity.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()

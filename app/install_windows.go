@@ -55,9 +55,10 @@ type installPaths struct {
 }
 
 type installRegOps struct {
-	WriteUninstall func(installDir, installExe, version string, estimatedKB uint32) error
+	WriteUninstall  func(installDir, installExe, version string, estimatedKB uint32) error
 	DeleteUninstall func() error
 	ClearAutoStart  func() error
+	SyncAutoStart   func(targetExe string) (bool, error)
 }
 
 // Testable hooks so unit tests run 100% isolated in t.TempDir() and NEVER touch
@@ -117,6 +118,7 @@ func defaultInstallRegOps() installRegOps {
 		ClearAutoStart: func() error {
 			return SetAutoStart(false)
 		},
+		SyncAutoStart: syncAutoStartPathForExe,
 	}
 }
 
@@ -408,6 +410,11 @@ func InstallHelperUserLevel(opts InstallOptions) error {
 			return err
 		}
 	}
+	// If user already enabled autostart (possibly pointing to an older Downloads/dist path),
+	// refresh it to `"<InstallExe>" --silent` without forcing autostart on for opt-out users.
+	if regOps.SyncAutoStart != nil {
+		_, _ = regOps.SyncAutoStart(paths.InstallExe)
+	}
 
 	if opts.LaunchAfter {
 		if err := installLaunchAfterFn(paths.InstallExe); err != nil {
@@ -464,6 +471,68 @@ func UninstallHelperUserLevel(opts UninstallOptions) error {
 		return installSelfDeleteFn(paths.InstallDir)
 	}
 	return nil
+}
+
+type uninstallVersionRegIO struct {
+	Read  func(subkey, valueName string) (string, bool, error)
+	Write func(subkey, valueName, value string) error
+}
+
+func defaultUninstallVersionRegIO() uninstallVersionRegIO {
+	return uninstallVersionRegIO{
+		Read: func(subkey, valueName string) (string, bool, error) {
+			return regReadString(hkeyCurrentUser, subkey, valueName)
+		},
+		Write: func(subkey, valueName, value string) error {
+			return regWriteString(hkeyCurrentUser, subkey, valueName, value)
+		},
+	}
+}
+
+// syncInstalledDisplayVersionAt refreshes HKCU Uninstall DisplayVersion to appVersion
+// when the uninstall key exists and its InstallLocation matches the running executable's directory.
+func syncInstalledDisplayVersionAt(currentExe, appVersion string, io uninstallVersionRegIO) (bool, error) {
+	currentExe = strings.TrimSpace(currentExe)
+	appVersion = strings.TrimSpace(appVersion)
+	if currentExe == "" || appVersion == "" || isGoTestExecutable(currentExe) {
+		return false, nil
+	}
+	if io.Read == nil || io.Write == nil {
+		return false, nil
+	}
+	installLoc, exists, err := io.Read(uninstallRegSubkey, "InstallLocation")
+	if err != nil {
+		return false, err
+	}
+	if !exists || strings.TrimSpace(installLoc) == "" {
+		return false, nil
+	}
+	curDir := filepath.Clean(filepath.Dir(currentExe))
+	regDir := filepath.Clean(strings.TrimSpace(installLoc))
+	if !strings.EqualFold(curDir, regDir) {
+		return false, nil
+	}
+	curDisplayVer, verExists, err := io.Read(uninstallRegSubkey, "DisplayVersion")
+	if err != nil {
+		return false, err
+	}
+	if verExists && strings.TrimSpace(curDisplayVer) == appVersion {
+		return false, nil
+	}
+	if err := io.Write(uninstallRegSubkey, "DisplayVersion", appVersion); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// SyncInstalledDisplayVersionIfPresent keeps Windows Apps & Features DisplayVersion aligned
+// with AppVersion after in-place self-updates. Safe no-op under `go test`.
+func SyncInstalledDisplayVersionIfPresent() (bool, error) {
+	exePath, err := os.Executable()
+	if err != nil {
+		return false, err
+	}
+	return syncInstalledDisplayVersionAt(exePath, AppVersion, defaultUninstallVersionRegIO())
 }
 
 // --- Pure Go COM IShellLinkW + IPersistFile shortcut creator (zero PowerShell) ---
