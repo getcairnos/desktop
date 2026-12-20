@@ -33,7 +33,7 @@ func TestComputeToolBridge_PromptInjectionAndHistorySerialization(t *testing.T) 
 	rawReq := `{
 		"model": "codebuddy:auto",
 		"messages": [
-			{"role": "system", "content": "你是成蹊 AI 路由器大管家。"},
+			{"role": "system", "content": "你是成蹊 CairnOS 大管家。"},
 			{"role": "user", "content": "帮我看下路由器现在状态"},
 			{
 				"role": "assistant",

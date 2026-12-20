@@ -144,7 +144,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		workspacesCfg:         savedSettings.Workspaces,
 		savedRouters:          savedSettings.SavedRouters,
 		busState:              BusStateDisconnected,
-		busDetail:             "未连接成蹊路由器",
+		busDetail:             "未连接路由器",
 	}
 	if ts := strings.TrimSpace(savedSettings.AwayAIPromptDismissedUntil); ts != "" {
 		if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
@@ -207,7 +207,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		case IngressReasonAuthRevoked:
 			a.onFeedBalloon(AppNameCN+" · 漫游凭证已吊销", "路由器已吊销本机漫游授权，已切入 Fail-Closed 熔断保护。")
 		case IngressReasonHeartbeatTimeout:
-			a.onFeedBalloon(AppNameCN+" · 漫游隧道断链熔断", "与自家成蹊路由器心跳连续超时，已切入 Fail-Closed 保护防止 IP 漂移。")
+			a.onFeedBalloon(AppNameCN+" · 漫游隧道断链熔断", "与家庭/办公路由器心跳连续超时，已切入 Fail-Closed 保护防止 IP 漂移。")
 		}
 	}, func() {
 		a.triggerPushWFPPolicyAsync()
@@ -814,10 +814,10 @@ func (a *AppController) onBusStateChanged(st BusState, detail string) {
 	switch {
 	case st == BusStateConnected && prev != BusStateConnected:
 		bTitle = AppNameCN + " · 已上线"
-		bBody = "三端协同绿灯已点亮，本机已与成蹊路由器安全连接。"
+		bBody = "三端协同绿灯已点亮，本机已与路由器安全连接。"
 	case st == BusStateAuthExpired && prev != BusStateAuthExpired:
 		bTitle = AppNameCN + " · 凭证已失效"
-		bBody = "路由器凭证已更新（401），请右键托盘或打开面板点击「一键连接成蹊路由器」重新配对。"
+		bBody = "路由器凭证已更新（401），请右键托盘或打开面板点击「一键连接路由器」重新配对。"
 	}
 	tray.RequestUpdate(bTitle, bBody)
 }
@@ -1183,7 +1183,7 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 	ctx, cancel := context.WithCancel(a.bgCtx)
 	a.pairCancel = cancel
 	a.pairing = true
-	a.pairMessage = "正在向成蹊路由器发起一键配对请求..."
+	a.pairMessage = "正在向路由器发起一键配对请求..."
 	ip := a.routerIP
 	port := a.routerPort
 	cid := a.clientID
@@ -1215,7 +1215,7 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 	a.mu.Unlock()
 
 	if tray != nil {
-		tray.RequestUpdate(AppNameCN+" · 等待管理员批准", fmt.Sprintf("已向成蹊路由器 (%s) 发送接入申请，等待管理员批准。", RouterBaseURL(ip, port)))
+		tray.RequestUpdate(AppNameCN+" · 等待管理员批准", fmt.Sprintf("已向路由器 (%s) 发送接入申请，等待管理员批准。", RouterBaseURL(ip, port)))
 	}
 
 	if !a.runAsync(func(_ context.Context) {
@@ -1331,7 +1331,7 @@ func (a *AppController) finishPairing(creds PairingCache) {
 		}
 		tray.RequestUpdate(
 			AppNameCN+" · 连接成功",
-			fmt.Sprintf("已配对成蹊路由器（%s），自动同步 %d 个本机 AI 客户端 MCP。", creds.RouterIP, updatedCnt),
+			fmt.Sprintf("已配对路由器（%s），自动同步 %d 个本机 AI 客户端 MCP。", creds.RouterIP, updatedCnt),
 		)
 	}
 }
@@ -1343,7 +1343,7 @@ func (a *AppController) SyncMcpNow() ([]McpClientSyncResult, error) {
 	a.mu.RUnlock()
 
 	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
-		return nil, fmt.Errorf("尚未配对成蹊路由器，请先点击「一键连接成蹊路由器」或输入 8 位配对码")
+		return nil, fmt.Errorf("尚未配对路由器，请先点击「一键连接路由器」或输入 8 位配对码")
 	}
 	results := SyncAllDetectedClients(creds.McpURL, creds.McpToken, DefaultServerName)
 	a.mu.Lock()
@@ -1368,7 +1368,7 @@ func (a *AppController) McpSnippet() (string, string, error) {
 	a.mu.RUnlock()
 
 	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
-		return "", "", fmt.Errorf("尚未配对成蹊路由器，请先点击「一键连接成蹊路由器」或输入 8 位配对码")
+		return "", "", fmt.Errorf("尚未配对路由器，请先点击「一键连接路由器」或输入 8 位配对码")
 	}
 	fullURL := BuildMcpURLWithToken(creds.McpURL, creds.McpToken, false)
 	snippetJSON := BuildStandardMcpJSON(DefaultServerName, creds.McpURL, creds.McpToken)
@@ -1893,7 +1893,7 @@ func (a *AppController) GetRoamingStatus(ctx context.Context, refresh bool) Roam
 // so ROAMING_FAIL_CLOSED clears right away.
 func (a *AppController) RebindHomeRouter(ctx context.Context) (RoamingStatus, error) {
 	if a.roaming == nil {
-		return RoamingStatus{}, fmt.Errorf("随身成蹊守护模块未初始化")
+		return RoamingStatus{}, fmt.Errorf("随身 AI 护航模块未初始化")
 	}
 	if err := a.roaming.RebindHomeProfile(ctx); err != nil {
 		return a.GetRoamingStatus(ctx, false), err
@@ -2277,7 +2277,7 @@ func (a *AppController) EvaluateAwayAIPrompt(matched []MatchedAIProcess) AwayAIP
 	if shouldNotify && !muted && tray != nil {
 		tray.RequestUpdate(
 			fmt.Sprintf("检测到正在使用 %s", st.AppName),
-			"已离开成蹊网络，建议打开助手开启「安全回连」保护账号固定出口 IP。",
+			"已离开路由器网络，建议打开助手开启「随身 AI 护航」保护账号固定出口 IP。",
 		)
 	}
 	return st
@@ -2400,7 +2400,7 @@ func (a *AppController) InjectMcpClient(clientKey string) (McpClientSyncResult, 
 	a.mu.RUnlock()
 
 	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
-		return McpClientSyncResult{}, fmt.Errorf("尚未配对成蹊路由器，请先点击「一键连接成蹊路由器」或输入 8 位配对码")
+		return McpClientSyncResult{}, fmt.Errorf("尚未配对路由器，请先点击「一键连接路由器」或输入 8 位配对码")
 	}
 	return InjectSingleClientWithEnv(DefaultPathsEnv(), clientKey, creds.McpURL, creds.McpToken, DefaultServerName, "")
 }

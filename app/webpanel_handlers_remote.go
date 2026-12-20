@@ -71,7 +71,7 @@ func (wp *WebPanelServer) handleRoamingRebindHome(w http.ResponseWriter, r *http
 	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"ok":    false,
-			"error": "尚未配对成蹊路由器，请先完成配对",
+			"error": "尚未配对路由器，请先完成配对",
 		})
 		return
 	}
@@ -111,7 +111,7 @@ func (wp *WebPanelServer) handleRoamingRebindHome(w http.ResponseWriter, r *http
 		})
 		return
 	}
-	msg := "已重新绑定当前成蹊路由器身份并完成内网核验。"
+	msg := "已重新绑定当前路由器身份并完成内网核验。"
 	if !st.LANVerified && strings.TrimSpace(st.LANMismatchReason) != "" {
 		msg = "已更新家庭路由器档案，但当前内网核验仍未通过：" + st.LANMismatchReason
 	}
@@ -661,7 +661,7 @@ func (wp *WebPanelServer) handleManual(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNotFound)
-	_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>使用说明</title></head><body style="font-family:'Microsoft YaHei UI',sans-serif;max-width:680px;margin:48px auto;padding:0 20px;line-height:1.7;color:#0f172a"><h2>暂未在程序同级目录找到「使用说明.html」</h2><p>请返回成蹊电脑助手控制面板，点击右上角「检查更新」并执行「一键更新并重启」，助手将自动从成蹊路由器完整绿色包同步最新图文版《使用说明.html》。</p></body></html>`))
+	_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>使用说明</title></head><body style="font-family:'Microsoft YaHei UI',sans-serif;max-width:680px;margin:48px auto;padding:0 20px;line-height:1.7;color:#0f172a"><h2>暂未在程序同级目录找到「使用说明.html」</h2><p>请返回成蹊电脑助手控制面板，点击右上角「检查更新」并执行「一键更新并重启」，助手将自动从路由器完整绿色包同步最新图文版《使用说明.html》。</p></body></html>`))
 }
 
 func (wp *WebPanelServer) handleClientSyncOverview(w http.ResponseWriter, r *http.Request) {

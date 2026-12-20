@@ -36,7 +36,7 @@ const panelBodyHTML = `<body>
     </nav>
 
     <div class="popover-body">
-      <!-- Tab 1: 连接（防风控按需告警 + 当前连接 + 出差漫游护航，默认 2 卡一屏全览免下拉） -->
+      <!-- Tab 1: 连接（防风控按需告警 + 当前连接 + 随身 AI 护航，默认 2 卡一屏全览免下拉） -->
       <div class="tab-pane" id="paneConnect" data-pane="connect" role="tabpanel" aria-labelledby="btnTabConnect">
       <!-- 0. 单行紧凑防风控告警条（无告警时默认 hidden 零占位，点击查看处理弹出壳内抽屉） -->
       <div class="anti-risk-banner hidden" id="popoverAntiRiskCard" role="status" aria-live="polite">
@@ -51,9 +51,9 @@ const panelBodyHTML = `<body>
       <section class="away-ai-card hidden" id="awayAIPromptCard" role="region" aria-live="polite">
         <div class="away-ai-head">
           <span class="brand-dot warn" aria-hidden="true"></span>
-          <div class="away-ai-title" id="awayAIPromptTitle">检测到你已离开成蹊网络，正在使用 AI 工具</div>
+          <div class="away-ai-title" id="awayAIPromptTitle">检测到你已离开路由器网络，正在使用 AI 工具</div>
         </div>
-        <div class="away-ai-desc" id="awayAIPromptDesc">为避免出口 IP 变化触发账号风控，是否开启「安全回连」经成蹊路由器安全访问？</div>
+        <div class="away-ai-desc" id="awayAIPromptDesc">为避免出口 IP 变化触发账号风控，是否开启「随身 AI 护航」经我的路由器安全访问？</div>
         <div class="away-ai-actions">
           <button type="button" class="btn btn-xs btn-primary" id="btnAwayAIEnable">一键开启安全回连</button>
           <button type="button" class="btn btn-xs" id="btnAwayAIDismiss">暂不需要</button>
@@ -111,16 +111,16 @@ const panelBodyHTML = `<body>
         </div>
       </section>
 
-      <!-- 1.5 在成蹊网络内默认折叠出差漫游大卡片时的轻量底部入口 -->
+      <!-- 1.5 在路由器局域网内默认折叠随身 AI 护航大卡片时的轻量底部入口 -->
       <button type="button" class="roaming-collapse-link hidden" id="roamingCollapseToggle" aria-expanded="false" aria-controls="popoverRoamingCard">
         <span id="roamingCollapseToggleText">需要出差 / 离家连回本网络？ ▸</span>
       </button>
 
-      <!-- 2. 出差漫游与异地回连（统一收口异地组网与漫游接入码；在成蹊局域网且未开启漫游时默认折叠） -->
+      <!-- 2. 随身 AI 护航与异地回连（统一收口异地组网与漫游接入码；在路由器局域网且未开启漫游时默认折叠） -->
       <section class="section-card hidden" id="popoverRoamingCard">
         <div class="section-head">
           <div class="section-head-title">
-            <span class="section-title">出差漫游护航</span>
+            <span class="section-title">随身 AI 护航</span>
             <span class="pill" id="roamingStatePill">待命</span>
           </div>
           <button type="button" class="btn btn-xs" id="btnToggleUcDrawer" title="向管理员获取接入码或 6 位配对码即可接入，无需路由器后台权限">+ 粘贴接入码</button>
@@ -152,7 +152,7 @@ const panelBodyHTML = `<body>
         <div class="toggle-row">
           <div style="min-width:0;flex:1">
             <div class="toggle-label">无感自动漫游</div>
-            <div class="toggle-desc" id="roamingServiceSub" title="离网自动开启 AI 专注护航，回网自动释放直连">出差护航服务待命</div>
+            <div class="toggle-desc" id="roamingServiceSub" title="离网自动开启 AI 专注护航，回网自动释放直连">随身护航服务待命</div>
           </div>
           <div class="section-head-actions">
             <span class="pill" id="roamingAutoStatusPill">未开启</span>
@@ -375,7 +375,7 @@ const panelBodyHTML = `<body>
             <div class="toggle-label">无感自动漫游</div>
             <div class="toggle-desc">离网自动开启 AI 专注护航，回网自动释放直连</div>
           </div>
-          <label class="switch" title="开启后离开成蹊网络自动切入 AI 专注护航，回到内网自动恢复直连">
+          <label class="switch" title="开启后离开路由器网络自动切入 AI 专注护航，回到内网自动恢复直连">
             <input type="checkbox" id="chkSettingsRoamingAuto">
             <span class="slider"></span>
           </label>
@@ -415,16 +415,16 @@ const panelBodyHTML = `<body>
         <div class="toggle-row">
           <div style="min-width:0;flex:1">
             <div class="toggle-label">路由器协同状态</div>
-            <div class="toggle-desc" id="busDetailText">连接成蹊路由器后，可在路由器后台统一管理本机协同能力</div>
+            <div class="toggle-desc" id="busDetailText">连接路由器后，可在路由器后台统一管理本机协同能力</div>
           </div>
           <span class="pill" id="busStatePill">未连接</span>
         </div>
-        <div class="toggle-row roaming-svc-block" id="roamingServiceActionRow" title="Windows 后台防抢跑护航服务（CairnRoamingSvc）：在成蹊路由器同一局域网内无需开启，仅外出离网使用时需要">
+        <div class="toggle-row roaming-svc-block" id="roamingServiceActionRow" title="Windows 后台防抢跑护航服务（CairnRoamingSvc）：在路由器同一局域网内无需开启，仅外出离网使用时需要">
           <div class="roaming-svc-head">
             <div class="toggle-label">出差防抢跑系统服务</div>
             <span class="pill" id="roamingSvcStatusBadge">未开启</span>
           </div>
-          <div class="toggle-desc roaming-svc-desc" id="roamingSvcSettingsDesc">在成蹊路由器同一局域网内无需开启，仅外出离网使用时需要</div>
+          <div class="toggle-desc roaming-svc-desc" id="roamingSvcSettingsDesc">在路由器同一局域网内无需开启，仅外出离网使用时需要</div>
           <div class="roaming-svc-actions">
             <button type="button" class="btn btn-xs" id="btnInstallRoamingSvc" title="点击后在系统管理员授权弹窗中点「是」即可开启">按需开启</button>
             <button type="button" class="btn btn-xs btn-subtle-danger hidden" id="btnUninstallRoamingSvc" title="停用并彻底清理 CairnRoamingSvc 系统服务与防火墙规则">卸载服务</button>
@@ -478,7 +478,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill">v1.5.3</span>
+        <span class="brand-ver" id="helperVersionPill">v1.5.4</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>
@@ -499,11 +499,11 @@ const panelBodyHTML = `<body>
         <div class="msg-hint" id="antiRiskHint"></div>
       </div>
     </section>
-    <!-- P1-2: 成蹊 AI 助手多模态流式诊断抽屉（默认 hidden，不撑爆主屏） -->
-    <section class="ai-drawer hidden" id="aiDiagDrawer" aria-label="成蹊 AI 诊断助手">
+    <!-- P1-2: AI 助手多模态流式诊断抽屉（默认 hidden，不撑爆主屏） -->
+    <section class="ai-drawer hidden" id="aiDiagDrawer" aria-label="AI 诊断助手">
       <header class="ai-drawer-head">
         <div class="ai-drawer-title-row">
-          <span class="section-title">成蹊 AI 诊断</span>
+          <span class="section-title">AI 诊断</span>
           <span class="pill" id="aiRoleBadge">检测中</span>
         </div>
         <div class="section-head-actions">
@@ -517,7 +517,7 @@ const panelBodyHTML = `<body>
       </div>
       <div class="ai-messages" id="aiMessagesList" aria-live="polite">
         <div class="ai-empty" id="aiEmptyState">
-          <div class="ai-empty-title">联动路由器成蹊 AI 助手</div>
+          <div class="ai-empty-title">联动路由器 AI 助手</div>
           <div class="router-sub">支持文字提问、一键桌面截屏、Ctrl+V 粘贴截图或拖入短录屏（端侧自动抽帧，零落盘）。</div>
         </div>
       </div>

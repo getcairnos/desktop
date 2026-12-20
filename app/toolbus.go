@@ -32,7 +32,7 @@ func GetToolBusDefinitions() []ToolDefinition {
 	return []ToolDefinition{
 		{
 			Name:        "check_network_env",
-			Description: "执行本机完整只读网络环境体检（系统代理、环境变量代理、VPN/TUN 冲突、hosts、默认网关与 DNS 及成蹊路由器连通性）",
+			Description: "执行本机完整只读网络环境体检（系统代理、环境变量代理、VPN/TUN 冲突、hosts、默认网关与 DNS 及路由器连通性）",
 			InputSchema: emptySchema,
 		},
 		{
@@ -459,7 +459,7 @@ func (s *ToolBusSentinel) runLoop(ctx context.Context, creds PairingCache, clien
 	registered := false
 	activeBusBase := ""
 
-	s.emitState(BusStateConnecting, "正在连接成蹊路由器三端协同总线...")
+	s.emitState(BusStateConnecting, "正在连接路由器协同总线...")
 
 	for {
 		if ctx.Err() != nil {
@@ -487,10 +487,10 @@ func (s *ToolBusSentinel) runLoop(ctx context.Context, creds PairingCache, clien
 					continue
 				}
 				if IsHTTPStatus(err, http.StatusUnauthorized) {
-					s.emitState(BusStateAuthExpired, "路由器凭证已失效（HTTP 401），请点击「一键连接成蹊路由器」重新配对")
+					s.emitState(BusStateAuthExpired, "路由器凭证已失效（HTTP 401），请点击「一键连接路由器」重新配对")
 					return
 				}
-				s.emitState(BusStateDisconnected, fmt.Sprintf("连接成蹊路由器失败（%s），%ds 后重试", err.Error(), int(backoff.Seconds())))
+				s.emitState(BusStateDisconnected, fmt.Sprintf("连接路由器失败（%s），%ds 后重试", err.Error(), int(backoff.Seconds())))
 				ok, woken := sleepCtxOrWake(ctx, backoff, s.reconnectCh)
 				if !ok {
 					return
@@ -505,7 +505,7 @@ func (s *ToolBusSentinel) runLoop(ctx context.Context, creds PairingCache, clien
 
 			registered = true
 			backoff = 2 * time.Second
-			s.emitState(BusStateConnected, fmt.Sprintf("已连接成蹊路由器 (%s)", creds.RouterIP))
+			s.emitState(BusStateConnected, fmt.Sprintf("已连接路由器 (%s)", creds.RouterIP))
 		}
 
 		parsed, raw, _, err, aborted := doAttemptJSON(http.MethodGet, pollURL, nil, time.Duration(pollSec+10)*time.Second)
@@ -520,7 +520,7 @@ func (s *ToolBusSentinel) runLoop(ctx context.Context, creds PairingCache, clien
 				continue
 			}
 			if IsHTTPStatus(err, http.StatusUnauthorized) {
-				s.emitState(BusStateAuthExpired, "路由器凭证已失效（HTTP 401），请点击「一键连接成蹊路由器」重新配对")
+				s.emitState(BusStateAuthExpired, "路由器凭证已失效（HTTP 401），请点击「一键连接路由器」重新配对")
 				return
 			}
 			if IsHTTPStatus(err, http.StatusNotFound) {

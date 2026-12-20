@@ -224,7 +224,7 @@ func (a *AppController) FetchLANDevices(ctx context.Context) LanDevicesResponse 
 			OK:           false,
 			Devices:      []LanDeviceItem{},
 			OtherDevices: []LanDeviceItem{},
-			Error:        "尚未配对成蹊路由器",
+			Error:        "尚未配对路由器",
 			UpdatedAt:    time.Now().Format("15:04:05"),
 		}
 	}

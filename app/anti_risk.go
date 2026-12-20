@@ -178,8 +178,8 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 			Category:        "vpn_tun",
 			Severity:        "critical",
 			Title:           "检测到冲突 VPN / TUN 虚拟网卡",
-			RiskExplanation: fmt.Sprintf("本机存在活跃虚拟网卡（%s），可能劫持路由并绕过成蹊路由器固定住宅出口，触发账号异地风控。", firstNonEmptyStr(strings.Join(names, "、"), "VPN/TUN")),
-			Guidance:        "请打开 Windows 网络连接面板手动停用冲突的第三方 VPN 网卡或退出对应客户端（成蹊绝不强杀第三方进程）。",
+			RiskExplanation: fmt.Sprintf("本机存在活跃虚拟网卡（%s），可能劫持路由并绕过路由器固定住宅出口，触发账号异地风控。", firstNonEmptyStr(strings.Join(names, "、"), "VPN/TUN")),
+			Guidance:        "请打开 Windows 网络连接面板手动停用冲突的第三方 VPN 网卡或退出对应客户端（助手绝不强杀第三方进程）。",
 			ActiveRiskApps:  riskApps,
 			Ecosystems:      ecosystems,
 			Actions: []AntiRiskCardAction{
@@ -218,7 +218,7 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 			Category:        "system_proxy",
 			Severity:        severityWithRiskApps("warn", hasRiskApps),
 			Title:           "检测到 Windows 系统代理 / WinHTTP 代理残留",
-			RiskExplanation: fmt.Sprintf("本机系统代理处于开启状态（%s），可能导致浏览器与桌面 AI 客户端流量绕开成蹊路由器透明分流。", detail),
+			RiskExplanation: fmt.Sprintf("本机系统代理处于开启状态（%s），可能导致浏览器与桌面 AI 客户端流量绕开路由器透明分流。", detail),
 			Guidance:        "建议点击下方按钮自动备份并关闭 Windows 系统代理；如需恢复原有代理，可随时在修复中心一键还原。",
 			ActiveRiskApps:  riskApps,
 			Ecosystems:      ecosystems,
@@ -292,11 +292,11 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 				},
 			}
 		} else {
-			title = "检测到本机 DNS 未指向成蹊路由器"
-			reasons = append(reasons, fmt.Sprintf("当前网卡 DNS（%s）未指向成蹊路由器", strings.Join(in.LocalConflicts.DNSServers, ", ")))
-			guidance = "请点击「打开网络连接面板」将网卡 DNS 设为自动获取（DHCP）或指向成蹊路由器 IP，完成后可刷新 DNS 缓存并点击「重新检测」复核。"
+			title = "检测到本机 DNS 未指向路由器"
+			reasons = append(reasons, fmt.Sprintf("当前网卡 DNS（%s）未指向路由器", strings.Join(in.LocalConflicts.DNSServers, ", ")))
+			guidance = "请点击「打开网络连接面板」将网卡 DNS 设为自动获取（DHCP）或指向路由器 IP，完成后可刷新 DNS 缓存并点击「重新检测」复核。"
 			if hasHosts {
-				title = "检测到本机 DNS 未指向成蹊路由器且 hosts 覆盖 AI 域名"
+				title = "检测到本机 DNS 未指向路由器且 hosts 覆盖 AI 域名"
 				reasons = append(reasons, fmt.Sprintf("hosts 文件包含 AI 域名覆盖（%s）", strings.Join(in.LocalConflicts.HostsOverrideDomains, ", ")))
 				guidance = "建议先点击「清理冲突 hosts（需授权）」自动备份并注释冲突 AI 域名，再在网络连接面板将网卡 DNS 恢复为自动获取（DHCP），完成后点击「重新检测」复核。"
 				actions = []AntiRiskCardAction{
@@ -360,7 +360,7 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 			Category:        "dns_hosts",
 			Severity:        severityWithRiskApps("warn", hasRiskApps),
 			Title:           title,
-			RiskExplanation: strings.Join(reasons, "；") + "，可能导致 AI 域名解析偏离成蹊智能 DNS 分流。",
+			RiskExplanation: strings.Join(reasons, "；") + "，可能导致 AI 域名解析偏离路由器智能 DNS 分流。",
 			Guidance:        guidance,
 			ActiveRiskApps:  riskApps,
 			Ecosystems:      ecosystems,
@@ -377,7 +377,7 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 			Severity:        severityWithRiskApps("warn", hasRiskApps),
 			Title:           "检测到本机网卡存在公网 IPv6 直连地址",
 			RiskExplanation: "活跃物理网卡分配了全局公网 IPv6 地址，部分应用可能优先通过 IPv6 直连暴露真实位置或与固定 IPv4 住宅出口不一致。",
-			Guidance:        "建议在「环境一致性同步」中关闭物理网卡 IPv6 绑定，确保 AI 流量统一经成蹊固定出口。",
+			Guidance:        "建议在「环境一致性同步」中关闭物理网卡 IPv6 绑定，确保 AI 流量统一经路由器固定出口。",
 			ActiveRiskApps:  riskApps,
 			Ecosystems:      ecosystems,
 			Actions: []AntiRiskCardAction{
@@ -420,7 +420,7 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 			Severity:        sev,
 			Title:           al.Title,
 			RiskExplanation: firstNonEmptyStr(al.Summary, al.Title),
-			Guidance:        "为保护账号安全，成蹊已锁死该固定住宅落地出口（绝不自动轮换其他落地 IP）。请暂停敏感 AI 操作，前往路由器排查前置中转链路或等待原固定出口恢复。",
+			Guidance:        "为保护账号安全，系统已锁死该固定住宅落地出口（绝不自动轮换其他落地 IP）。请暂停敏感 AI 操作，前往路由器排查前置中转链路或等待原固定出口恢复。",
 			ActiveRiskApps:  riskApps,
 			Ecosystems:      ecosystems,
 			Actions: []AntiRiskCardAction{
@@ -459,7 +459,7 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 			Severity:        sev,
 			Title:           fal.Title,
 			RiskExplanation: firstNonEmptyStr(fal.Detail, fal.Title),
-			Guidance:        "为保护账号安全，成蹊已锁定原固定落地出口（不会随意替换落地 IP）。请前往路由器核查前置中转稳定性或等待原出口恢复。",
+			Guidance:        "为保护账号安全，系统已锁定原固定落地出口（不会随意替换落地 IP）。请前往路由器核查前置中转稳定性或等待原出口恢复。",
 			ActiveRiskApps:  riskApps,
 			Ecosystems:      ecosystems,
 			Actions: []AntiRiskCardAction{
@@ -539,9 +539,9 @@ func buildLANMismatchAlertCard(
 	switch {
 	case code == "router_identity_unsupported":
 		card.Severity = "warn"
-		card.Title = "当前成蹊路由器固件较旧（暂不支持网关身份核验）"
+		card.Title = "当前路由器固件较旧（暂不支持网关身份核验）"
 		card.RiskExplanation = reason + "。当前路由器固件尚未提供新版网关身份挑战接口，无法完成三因子防伪核验。"
-		card.Guidance = "建议升级成蹊路由器至最新固件以启用完整三因子内网身份校验；升级完成后点击「重新检测」即可恢复绿灯。"
+		card.Guidance = "建议升级路由器至最新固件以启用完整三因子内网身份校验；升级完成后点击「重新检测」即可恢复绿灯。"
 		card.Actions = []AntiRiskCardAction{
 			{
 				ID:    "recheck_alerts",
@@ -562,7 +562,7 @@ func buildLANMismatchAlertCard(
 		card.Severity = "critical"
 		card.Title = "路由器身份核验未授权（配对凭证可能已失效）"
 		card.RiskExplanation = reason + "。当前路由器拒绝了本机配对令牌，可能是路由器已重置、换绑或重新生成了配对凭证。"
-		card.Guidance = "请先点击「重新检测」复核；若仍提示未授权，请点击「切换/重新配对」重新连接您的成蹊路由器。"
+		card.Guidance = "请先点击「重新检测」复核；若仍提示未授权，请点击「切换/重新配对」重新连接您的路由器。"
 		card.Actions = []AntiRiskCardAction{
 			{
 				ID:    "recheck_alerts",
@@ -579,7 +579,7 @@ func buildLANMismatchAlertCard(
 			},
 			{
 				ID:      "open_roaming",
-				Label:   "查看随身成蹊状态",
+				Label:   "查看随身 AI 状态",
 				Kind:    "jump",
 				Style:   "soft",
 				JumpURL: "#popoverRoamingCard",
@@ -606,7 +606,7 @@ func buildLANMismatchAlertCard(
 			},
 			{
 				ID:      "open_roaming",
-				Label:   "查看随身成蹊状态",
+				Label:   "查看随身 AI 状态",
 				Kind:    "jump",
 				Style:   "soft",
 				JumpURL: "#popoverRoamingCard",
@@ -615,8 +615,8 @@ func buildLANMismatchAlertCard(
 
 	case code == "gateway_id_mismatch":
 		card.Severity = "critical"
-		card.Title = "检测到成蹊路由器身份 ID 变更（可能已更换或重置路由器）"
-		card.RiskExplanation = reason + "。当前局域网网关是一台成蹊路由器，但其身份 ID 与此前绑定的家庭路由器不一致。"
+		card.Title = "检测到路由器身份 ID 变更（可能已更换或重置路由器）"
+		card.RiskExplanation = reason + "。当前局域网网关身份 ID 与此前绑定的家庭路由器不一致。"
 		card.Guidance = "若您确实更换了新路由器或执行过恢复出厂，管理员可点击「确认是我的路由器并重新绑定」更新家庭指纹；否则请勿直接访问高风控 AI 账号。"
 		card.Actions = []AntiRiskCardAction{
 			{
@@ -634,7 +634,7 @@ func buildLANMismatchAlertCard(
 			},
 			{
 				ID:      "open_roaming",
-				Label:   "查看随身成蹊状态",
+				Label:   "查看随身 AI 状态",
 				Kind:    "jump",
 				Style:   "soft",
 				JumpURL: "#popoverRoamingCard",
@@ -643,13 +643,13 @@ func buildLANMismatchAlertCard(
 
 	default:
 		card.Severity = "critical"
-		card.Title = "检测到同网段外部网络撞车（非家庭成蹊路由器）"
-		card.RiskExplanation = reason + "。当前虽处于相同私网网段，但并非您绑定的家庭成蹊路由器，直接访问 AI 存在裸连风险。"
-		card.Guidance = "请勿在未连回家庭隧道时使用高风控 AI 账号，建议立即开启「随身成蹊」异地组网安全连回家庭路由器。"
+		card.Title = "检测到同网段外部网络撞车（非家庭路由器）"
+		card.RiskExplanation = reason + "。当前虽处于相同私网网段，但并非您绑定的家庭路由器，直接访问 AI 存在裸连风险。"
+		card.Guidance = "请勿在未连回家庭隧道时使用高风控 AI 账号，建议立即开启「随身 AI 护航」安全连回家庭路由器。"
 		card.Actions = []AntiRiskCardAction{
 			{
 				ID:    "enable_roaming_guard",
-				Label: "立即开启随身成蹊护航",
+				Label: "立即开启随身 AI 护航",
 				Kind:  "enable_roaming",
 				Style: "primary",
 			},
@@ -661,7 +661,7 @@ func buildLANMismatchAlertCard(
 			},
 			{
 				ID:      "open_roaming",
-				Label:   "查看随身成蹊状态",
+				Label:   "查看随身 AI 状态",
 				Kind:    "jump",
 				Style:   "soft",
 				JumpURL: "#popoverRoamingCard",

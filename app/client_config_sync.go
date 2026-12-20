@@ -786,7 +786,7 @@ func (m *ClientConfigSyncManager) requestClaudeDevicePair(ctx context.Context, c
 		return strings.TrimSpace(out.RequestID), strings.TrimSpace(out.Code), out.ExpiresIn, base, nil
 	}
 	if lastErr == nil {
-		lastErr = errors.New("无法连接成蹊路由器")
+		lastErr = errors.New("无法连接路由器")
 	}
 	return "", "", 0, "", lastErr
 }
@@ -838,7 +838,7 @@ func (m *ClientConfigSyncManager) pollClaudeDevicePair(ctx context.Context, requ
 		return out, nil
 	}
 	if lastErr == nil {
-		lastErr = errors.New("无法连接成蹊路由器")
+		lastErr = errors.New("无法连接路由器")
 	}
 	return routerDevicePairPollResult{}, lastErr
 }

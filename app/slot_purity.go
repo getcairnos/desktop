@@ -471,7 +471,7 @@ func (m *SlotPurityManager) RunPurityCheck(ctx context.Context) (SlotPurityStatu
 		routerIP, routerPort, creds = m.getRouterConn()
 	}
 	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
-		err := fmt.Errorf("请先配对连接成蹊路由器后再执行全线路 AI 纯净度体检")
+		err := fmt.Errorf("请先配对连接路由器后再执行全线路 AI 纯净度体检")
 		m.mu.Lock()
 		m.lastError = err.Error()
 		m.mu.Unlock()

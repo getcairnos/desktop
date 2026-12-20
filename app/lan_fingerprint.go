@@ -159,7 +159,7 @@ func VerifyThreeFactorLANFingerprintWithChallenge(
 	// Factor 3: Router HTTP reachability + gateway_id identity verification.
 	if !lanReachable {
 		res.Verified = false
-		res.MismatchReason = fmt.Sprintf("router_unreachable_on_same_subnet: 同网段网关 %s 未响应成蹊路由身份接口", matchedGW)
+		res.MismatchReason = fmt.Sprintf("router_unreachable_on_same_subnet: 同网段网关 %s 未响应路由器身份接口", matchedGW)
 		return res
 	}
 

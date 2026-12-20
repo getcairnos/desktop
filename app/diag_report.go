@@ -330,7 +330,7 @@ func (a *AppController) BuildFullDiagReport(ctx context.Context) FullDiagReport 
 		hasErr = true
 		issues = append(issues, FullDiagIssue{
 			Severity: "err",
-			Title:    "无法连通成蹊路由器",
+			Title:    "无法连通路由器",
 			Detail:   SanitizeDiagText(fmt.Sprintf("目标 %s 探测失败：%s", doc.RouterNetwork.TargetRouterIP, doc.RouterNetwork.RouterError)),
 		})
 	}
@@ -338,7 +338,7 @@ func (a *AppController) BuildFullDiagReport(ctx context.Context) FullDiagReport 
 		hasWarn = true
 		issues = append(issues, FullDiagIssue{
 			Severity: "warn",
-			Title:    "默认网关未指向成蹊路由器",
+			Title:    "默认网关未指向路由器",
 			Detail:   fmt.Sprintf("当前默认网关：%s（目标路由器：%s）", strings.Join(doc.RouterNetwork.DefaultGateways, ", "), doc.RouterNetwork.TargetRouterIP),
 		})
 	}
@@ -346,7 +346,7 @@ func (a *AppController) BuildFullDiagReport(ctx context.Context) FullDiagReport 
 		hasWarn = true
 		issues = append(issues, FullDiagIssue{
 			Severity:  "warn",
-			Title:     "本机 DNS 未指向成蹊路由器",
+			Title:     "本机 DNS 未指向路由器",
 			Detail:    fmt.Sprintf("当前 DNS：%s（可能导致域名分流失效或 DNS 旁路）", strings.Join(doc.RouterNetwork.DNSServers, ", ")),
 			FixAction: "flush_dns",
 		})
@@ -430,7 +430,7 @@ func (a *AppController) BuildFullDiagReport(ctx context.Context) FullDiagReport 
 	}
 
 	overall := "ok"
-	summary := "全链路体检通过：本机网络、DNS、代理与成蹊路由器链路均正常，未发现冲突。"
+	summary := "全链路体检通过：本机网络、DNS、代理与路由器链路均正常，未发现冲突。"
 	if hasErr {
 		overall = "err"
 		summary = fmt.Sprintf("发现 %d 项异常（包含路由器连通故障），请优先检查网关与网线/Wi-Fi 连接。", len(issues))

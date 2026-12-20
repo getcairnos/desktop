@@ -334,7 +334,7 @@ func ParseRouterRoamingProfile(raw map[string]any, fallbackIP string, fallbackPo
 	}
 
 	if prof.RouterName == "" {
-		prof.RouterName = "成蹊 AI 路由器"
+		prof.RouterName = "成蹊 CairnOS"
 	}
 	return prof
 }
@@ -869,7 +869,7 @@ func (m *RoamingGuardManager) RebindHomeProfile(ctx context.Context) error {
 		routerIP, routerPort, creds = m.getRouterConn()
 	}
 	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
-		return fmt.Errorf("尚未配对成蹊路由器，无法重新绑定家庭网关指纹")
+		return fmt.Errorf("尚未配对路由器，无法重新绑定家庭网关指纹")
 	}
 	token := strings.TrimSpace(creds.McpToken)
 	homeIP := strings.TrimSpace(routerIP)
@@ -919,14 +919,14 @@ func (m *RoamingGuardManager) RebindHomeProfile(ctx context.Context) error {
 	// so a spoofed same-subnet gateway returning 200 on /api/ai-butler/roaming-profile can never hijack or wipe binding.
 	att, ok, cid, chReason := probeRouterIdentityChallenge(ctx, lanRC, token, "", hostID, 4*time.Second)
 	if att && !ok {
-		return fmt.Errorf("当前网关未通过成蹊路由器 HMAC 身份核验，拒绝重新绑定（%s）", firstNonEmptyStr(strings.TrimSpace(chReason), "hmac_challenge_failed"))
+		return fmt.Errorf("当前网关未通过路由器 HMAC 身份核验，拒绝重新绑定（%s）", firstNonEmptyStr(strings.TrimSpace(chReason), "hmac_challenge_failed"))
 	}
 	if ok && strings.TrimSpace(cid) != "" {
 		newProf.GatewayID = strings.TrimSpace(cid)
 	} else if !att {
 		// Legacy firmware (404 on /api/pairing/router-identity): reject empty/non-Cairn payloads so we never wipe GatewayID.
 		if strings.TrimSpace(newProf.GatewayID) == "" && strings.TrimSpace(newProf.AnchorExitIP) == "" {
-			return fmt.Errorf("当前网关未返回有效的成蹊路由器身份档案，拒绝重新绑定")
+			return fmt.Errorf("当前网关未返回有效的路由器身份档案，拒绝重新绑定")
 		}
 	}
 
@@ -959,7 +959,7 @@ func (m *RoamingGuardManager) NotifyZeroDriverTunnelConnected(endpoint string, l
 			firstNonEmptyStr(m.homeProfile.AnchorCountry, m.homeProfile.AnchorCountryCode, "海外"),
 			firstNonEmptyStr(m.homeProfile.AnchorExitIP, "-"))
 	}
-	m.lastStatus.Summary = fmt.Sprintf("已通过内置 EasyTier 零驱动隧道 (%s · %dms) 连回公司成蹊路由器，复用%s", m.lastStatus.ActiveEndpoint, latencyMs, anchorDesc)
+	m.lastStatus.Summary = fmt.Sprintf("已通过内置 EasyTier 零驱动隧道 (%s · %dms) 连回家庭/办公路由器，复用%s", m.lastStatus.ActiveEndpoint, latencyMs, anchorDesc)
 	m.lastStatus.HomeProfile = cloneRoamingHomeProfile(m.homeProfile, true)
 	m.notifiedExposed = false
 }
@@ -981,9 +981,9 @@ func (m *RoamingGuardManager) OnPowerResume() {
 	if m.lastStatus.State != RoamingStateUnpaired || m.homeProfile != nil {
 		m.lastStatus.CheckedAt = time.Now().Format("15:04:05")
 		m.lastStatus.State = RoamingStateRoamingExposed
-		m.lastStatus.StateLabel = "系统唤醒防抢跑 · 正在核验成蹊网络"
+		m.lastStatus.StateLabel = "系统唤醒防抢跑 · 正在核验路由器网络"
 		m.lastStatus.RouterReachable = false
-		m.lastStatus.Summary = "系统刚从休眠唤醒，已立即进入 Fail-Closed 熔断保护并重新核验成蹊路由器身份，防止 AI 客户端直连泄露。"
+		m.lastStatus.Summary = "系统刚从休眠唤醒，已立即进入 Fail-Closed 熔断保护并重新核验路由器身份，防止 AI 客户端直连泄露。"
 	}
 	m.mu.Unlock()
 	m.ProbeNow()
@@ -1265,17 +1265,17 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 	switch state {
 	case RoamingStateAtHomeLAN:
 		st.StateLabel = "在家直连 · 守护在线"
-		st.Summary = fmt.Sprintf("直连成蹊局域网 (%s · %dms)，%s 恒定守护中", homeIP, latencyMs, anchorDesc)
+		st.Summary = fmt.Sprintf("直连路由器局域网 (%s · %dms)，%s 恒定守护中", homeIP, latencyMs, anchorDesc)
 	case RoamingStateRoamingTunnelHome:
 		st.StateLabel = "异地漫游 · 回家隧道已连通"
 		st.Summary = fmt.Sprintf("已离开家庭物理局域网，正通过回家组网隧道 (%s · %dms) 复用%s，防异地漂移风控已生效", activeEndpoint, latencyMs, anchorDesc)
 	case RoamingStateRoamingExposed:
 		st.StateLabel = "离家裸连预警 · 回家隧道未通"
-		st.Summary = fmt.Sprintf("当前处于外部网络（网关 %s）且无法连通家里成蹊路由器 (%s)；启动海外 AI 客户端前请先开启异地组网回穿以保持%s",
+		st.Summary = fmt.Sprintf("当前处于外部网络（网关 %s）且无法连通家庭路由器 (%s)；启动海外 AI 客户端前请先开启随身 AI 护航以保持%s",
 			firstNonEmptyStr(strings.Join(gateways, ","), "未知"), homeIP, anchorDesc)
 	default:
 		st.StateLabel = "待配对绑定家庭路由器"
-		st.Summary = "首次在家里/办公室配对成蹊路由器后，将自动记忆家庭基准静态住宅 IP 指纹并在出差离家时启动防裸连守护。"
+		st.Summary = "首次在家里/办公室配对路由器后，将自动记忆基准固定出口 IP 指纹并在离网时启动随身 AI 护航。"
 	}
 
 	mute := false
@@ -1301,7 +1301,7 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 	m.mu.Unlock()
 
 	if fireBalloon && !mute && onBalloon != nil {
-		onBalloon(AppNameCN+" · 随身成蹊离家漫游预警", st.Summary)
+		onBalloon(AppNameCN+" · 随身 AI 护航离网预警", st.Summary)
 	}
 	if onStateEvaluated != nil {
 		onStateEvaluated(st, cloneRoamingHomeProfile(prevProf, false))
@@ -1482,7 +1482,7 @@ func probeRouterIdentityChallenge(
 	parsed, _, _, err := rc.doJSONWithHeaders(ctx, http.MethodGet, fullURL, token, nil, extraHeaders, timeout)
 	if err != nil {
 		if IsHTTPStatus(err, http.StatusNotFound) {
-			return false, false, "", "router_identity_unsupported: 当前成蹊路由器固件版本较旧，暂不支持网关身份校验接口（/api/pairing/router-identity 返回 404）"
+			return false, false, "", "router_identity_unsupported: 当前路由器固件版本较旧，暂不支持网关身份校验接口（/api/pairing/router-identity 返回 404）"
 		}
 		if IsHTTPStatus(err, http.StatusUnauthorized) || IsHTTPStatus(err, http.StatusForbidden) {
 			return true, false, "", "hmac_challenge_unauthorized: 路由器拒绝身份挑战令牌，疑似非已配对路由器"

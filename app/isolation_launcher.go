@@ -360,7 +360,7 @@ func (wp *WebPanelServer) handleIsolationLaunch(w http.ResponseWriter, r *http.R
 
 	baseURL, creds, err := wp.app.resolveRouterEndpointForAI()
 	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, IsolationLaunchResult{OK: false, Code: "UNPAIRED", Error: "请先配对成蹊路由器后再使用隔离启动器"})
+		writeJSON(w, http.StatusUnauthorized, IsolationLaunchResult{OK: false, Code: "UNPAIRED", Error: "请先配对路由器后再使用隔离启动器"})
 		return
 	}
 

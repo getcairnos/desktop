@@ -256,7 +256,7 @@ func BuildWFPRuleSpecs(policy WFPGuardPolicy) ([]WFPRuleSpec, error) {
 				Action:        WFPActionPermit,
 				Weight:        wfpWeightPermitTun,
 				InterfaceName: tunName,
-				Reason:        "允许受保护 AI 进程经 Wintun 隧道回连自家成蹊路由器",
+				Reason:        "允许受保护 AI 进程经 Wintun 隧道回连家庭/办公路由器",
 			},
 			WFPRuleSpec{
 				Name:          "CairnGuard Permit Wintun V6 " + tunName,
@@ -264,7 +264,7 @@ func BuildWFPRuleSpecs(policy WFPGuardPolicy) ([]WFPRuleSpec, error) {
 				Action:        WFPActionPermit,
 				Weight:        wfpWeightPermitTun,
 				InterfaceName: tunName,
-				Reason:        "允许受保护 AI 进程经 Wintun 隧道回连自家成蹊路由器",
+				Reason:        "允许受保护 AI 进程经 Wintun 隧道回连家庭/办公路由器",
 			},
 		)
 	}

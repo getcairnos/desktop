@@ -251,11 +251,11 @@ func (wp *WebPanelServer) handleSynergyPlugins(w http.ResponseWriter, r *http.Re
 func (wp *WebPanelServer) requireRunningPluginForSynergy(ctx context.Context, pluginID string) (string, string, int, string) {
 	baseURL, creds, err := wp.app.resolveRouterEndpointForAI()
 	if err != nil {
-		return "", "", http.StatusUnauthorized, "请先配对成蹊路由器后再使用插件协同"
+		return "", "", http.StatusUnauthorized, "请先配对路由器后再使用插件协同"
 	}
 	plugins, err := fetchRunningSynergyPlugins(ctx, baseURL, creds.McpToken)
 	if err != nil {
-		return "", "", http.StatusServiceUnavailable, "无法连接成蹊路由器检查插件运行状态"
+		return "", "", http.StatusServiceUnavailable, "无法连接路由器检查插件运行状态"
 	}
 	if !hasRunningSynergyPlugin(plugins, pluginID) {
 		return "", "", http.StatusConflict, fmt.Sprintf("路由器未安装或未运行 %s 插件", defaultSynergyPluginDisplayName(pluginID))

@@ -408,7 +408,7 @@ func buildStructuredConflicts(local LocalOSConflictSnapshot) []DeviceEnvConflict
 		})
 	}
 	if local.DNSBypass || local.DoHBypass || local.HostsFile.HasAIOverride {
-		summary := "本机 DNS 未指向成蹊路由器"
+		summary := "本机 DNS 未指向路由器"
 		if local.DoHBypass {
 			summary = "本机启用了 Windows DoH 策略，可能绕过路由器智能 DNS"
 		} else if local.HostsFile.HasAIOverride {

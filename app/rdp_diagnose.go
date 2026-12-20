@@ -148,7 +148,7 @@ func DiagnoseRDPWithDeps(
 			Title:  "网络位置检查",
 			Status: "error",
 			Pass:   false,
-			Detail: "尚未配对成蹊路由器，请先在顶部完成首次配对或输入随身漫游邀请码。",
+			Detail: "尚未配对路由器，请先在顶部完成首次配对或输入随身 AI 护航接入码。",
 		}
 	default:
 		locCheck = RDPDiagnoseCheck{
@@ -360,7 +360,7 @@ func DiagnoseRDPWithDeps(
 	} else {
 		switch {
 		case unpaired:
-			summary = "尚未配对成蹊路由器，请先在首页完成配对或粘贴随身漫游邀请码后再测。"
+			summary = "尚未配对路由器，请先在首页完成配对或粘贴随身 AI 护航接入码后再测。"
 		case !atHomeLAN && !tunnelSt.ServiceRunning && tunnelSt.ServiceInstalled:
 			summary = "CairnRoamingSvc 服务已安装但当前正在重连/恢复中（无需重复安装）——请稍候 2 秒点击上方「立即重试拉起 TUN」后再测。"
 		case !atHomeLAN && !tunnelSt.ServiceRunning:

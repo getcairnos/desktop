@@ -457,13 +457,13 @@ const panelScriptHTML = `<script>
     if (busSt === 'connected') {
       subText = '已就绪，正常上网即可（关闭窗口会在右下角安静运行）';
     } else if (busSt === 'connecting' || snap.pairing) {
-      subText = snap.pair_message || '正在连接成蹊路由器，请稍候...';
+      subText = snap.pair_message || '正在连接路由器，请稍候...';
     } else if (busSt === 'auth_expired') {
-      subText = '连接凭证已失效，请重新连接成蹊路由器';
+      subText = '连接凭证已失效，请重新连接路由器';
     } else {
       subText = state.paired
-        ? '暂未连上路由器，请确认已接入成蹊网络或点击下方重连'
-        : '尚未连接成蹊路由器，点击下方按钮一键连接';
+        ? '暂未连上路由器，请确认已接入路由器网络或点击下方重连'
+        : '尚未连接路由器，点击下方按钮一键连接';
     }
     $('routerStatusSub').textContent = subText;
     $('routerStatusSub').title = subText;
@@ -475,7 +475,7 @@ const panelScriptHTML = `<script>
       } else if (busSt === 'connected') {
         busDetail.textContent = '已就绪 · 可在路由器后台统一管理本机 AI 协同能力';
       } else {
-        busDetail.textContent = '连接成蹊路由器后，可在路由器后台统一管理本机协同能力';
+        busDetail.textContent = '连接路由器后，可在路由器后台统一管理本机协同能力';
       }
     }
 
@@ -607,7 +607,7 @@ const panelScriptHTML = `<script>
           btns.push('<button type="button" class="' + rbCls + '" data-ar-rebind-home="' + escHTML(act.endpoint || '/api/roaming/rebind-home') + '" data-ar-action-id="' + actId + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '确认是我的路由器并重新绑定') + '</button>');
         } else if (act.kind === 'enable_roaming') {
           var erCls = isSoft ? 'btn btn-xs' : 'btn btn-xs btn-primary';
-          btns.push('<button type="button" class="' + erCls + '" data-ar-enable-roaming="1" data-ar-action-id="' + actId + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '立即开启随身成蹊护航') + '</button>');
+          btns.push('<button type="button" class="' + erCls + '" data-ar-enable-roaming="1" data-ar-action-id="' + actId + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '立即开启随身 AI 护航') + '</button>');
         } else if (act.kind === 'repair' && act.endpoint) {
           var repCls = isSoft ? 'btn btn-xs' : 'btn btn-xs btn-primary';
           btns.push('<button type="button" class="' + repCls + '" data-ar-repair="' + escHTML(act.endpoint) + '" data-ar-action-id="' + actId + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '一键修复') + '</button>');
@@ -801,7 +801,7 @@ const panelScriptHTML = `<script>
       if (snap.bus_state === 'connected') {
         msg = '已连接至 ' + (snap.router_ip || '成蹊路由器') + (snap.lan_verified ? '（内网指纹已校验）' : (snap.lan_mismatch_reason ? (' · ' + snap.lan_mismatch_reason) : ''));
       } else {
-        msg = snap.bus_detail || '当前未连接到成蹊路由器，请在下方完成配对或连接。';
+        msg = snap.bus_detail || '当前未连接到路由器，请在下方完成配对或连接。';
       }
       if (snap.paired && snap.lan_verified === false && snap.lan_mismatch_reason) {
         btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-recheck="1" data-local-action="recheck_alerts" data-local-alert-id="local:lan_mismatch">重新检测</button>');
@@ -816,7 +816,7 @@ const panelScriptHTML = `<script>
         btns.push('<button type="button" class="btn btn-xs" data-local-repair="/api/repair/open-hosts-dir" data-local-action="open_hosts_dir" data-local-alert-id="local:dns_hosts">打开 hosts 目录</button>');
         btns.push('<button type="button" class="btn btn-xs" data-local-recheck="1" data-local-action="recheck_alerts" data-local-alert-id="local:dns_hosts">重新检测</button>');
       } else if (conflicts.dns_bypass) {
-        msg = '检测到本机 DNS（' + (servers || '非路由') + '）未指向成蹊路由器' + (hasHostsOverride ? '，且 hosts 存在 AI 域名覆盖' : '') + '。';
+        msg = '检测到本机 DNS（' + (servers || '非路由') + '）未指向路由器' + (hasHostsOverride ? '，且 hosts 存在 AI 域名覆盖' : '') + '。';
         if (hasHostsOverride) {
           btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/anti-risk/clean-hosts" data-local-action="clean_hosts_conflicts" data-local-alert-id="local:dns_hosts">清理冲突 hosts（需授权）</button>');
         }
@@ -867,7 +867,7 @@ const panelScriptHTML = `<script>
         var names = ads.map(function (ad) { return ad.name || ad.description || 'VPN'; }).join('、');
         msg = '检测到第三方代理软件冲突（' + names + '），请先在电脑右下角退出对应代理软件后再试（不会强杀第三方软件）。';
       } else {
-        msg = '未检测到与成蹊路由器冲突的第三方代理软件。';
+        msg = '未检测到与路由器冲突的第三方代理软件。';
       }
       btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/open-net-panel" data-local-action="open_net_panel" data-local-alert-id="local:vpn_tun">打开网络连接面板</button>');
       btns.push('<button type="button" class="btn btn-xs" data-local-recheck="1" data-local-action="recheck_alerts" data-local-alert-id="local:vpn_tun">重新检测</button>');
@@ -901,10 +901,10 @@ const panelScriptHTML = `<script>
     }
     var appName = String(prompt.app_name || '海外 AI 工具');
     if (titleEl) {
-      titleEl.textContent = '检测到你已离开成蹊网络，正在使用 ' + appName;
+      titleEl.textContent = '检测到你已离开路由器网络，正在使用 ' + appName;
     }
     if (descEl) {
-      descEl.textContent = prompt.message || '为避免出口 IP 变化触发账号风控，是否开启「安全回连」经成蹊路由器安全访问？';
+      descEl.textContent = prompt.message || '为避免出口 IP 变化触发账号风控，是否开启「随身 AI 护航」经我的路由器安全访问？';
     }
     card.className = 'away-ai-card';
   }
@@ -1014,7 +1014,7 @@ const panelScriptHTML = `<script>
         if (btnInstallSvc) btnInstallSvc.title = repairTip;
       } else {
         setPill(svcBadge, '未开启', '');
-        if (svcRow) svcRow.title = '在成蹊路由器同一局域网内无需开启，仅外出离网使用时需要';
+        if (svcRow) svcRow.title = '在路由器同一局域网内无需开启，仅外出离网使用时需要';
         if (btnInstallSvc) btnInstallSvc.title = '点击后在系统管理员授权弹窗中点「是」即可开启';
       }
     }
@@ -1110,7 +1110,7 @@ const panelScriptHTML = `<script>
         } else if (hasCap(d, 'rdp') && ip) {
           actionHtml = '<button type="button" class="btn btn-xs" data-rdp-ip="' + ip + '"' + rdpDisabledAttr + '>远程桌面</button>';
         } else if (d.is_cairn_node) {
-          actionHtml = '<span class="pill">成蹊节点</span>';
+          actionHtml = '<span class="pill">协同节点</span>';
         }
         return '<div class="compact-row' + (d.is_self ? ' active' : '') + '">'
           + '<span class="row-dot' + (d.online ? ' on' : '') + '"></span>'
@@ -1523,7 +1523,7 @@ const panelScriptHTML = `<script>
         rowEl.innerHTML = '';
         return;
       }
-      var html = '<span class="discover-label">发现本网成蹊路由：</span>';
+      var html = '<span class="discover-label">发现本网路由器：</span>';
       list.forEach(function (r) {
         var label = (r.model ? (r.model + ' · ') : '') + r.ip + ' · ' + (r.latency_ms || 1) + 'ms';
         html += '<button type="button" class="discover-pill" data-discover-ip="' + escHTML(r.ip) + '" title="点击一键填入路由器地址">' + escHTML(label) + '</button>';
@@ -3313,7 +3313,7 @@ const panelScriptHTML = `<script>
       if (rebindBtn) {
         var rbEp = rebindBtn.getAttribute('data-ar-rebind-home') || '/api/roaming/rebind-home';
         var rbAlertId = rebindBtn.getAttribute('data-ar-alert-id') || 'local:lan_mismatch';
-        if (!window.confirm('确认当前连接的局域网网关是您的成蹊路由器吗？\n\n确认后将从当前路由器重新同步网关身份 ID 与 MAC 指纹，并立即重新核验以解除熔断保护。')) {
+        if (!window.confirm('确认当前连接的局域网网关是您的路由器吗？\n\n确认后将从当前路由器重新同步网关身份 ID 与 MAC 指纹，并立即重新核验以解除熔断保护。')) {
           return;
         }
         var origRbLabel = rebindBtn.textContent;
@@ -3332,7 +3332,7 @@ const panelScriptHTML = `<script>
             await refreshAll(true);
             var rbAlerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
             var rbStill = rbAlerts.some(function (a) { return a && a.id === rbAlertId; });
-            var rbMsg = (rbRes.data && rbRes.data.message) || '已重新绑定当前成蹊路由器并完成内网核验';
+            var rbMsg = (rbRes.data && rbRes.data.message) || '已重新绑定当前路由器并完成内网核验';
             if (!rbStill && rbAlerts.length === 0) {
               setHint($('localStatusHint'), rbMsg, 'ok');
             } else {
@@ -3367,12 +3367,12 @@ const panelScriptHTML = `<script>
             var retryRes = await apiJSON('/api/roaming-service/retry', { method: 'POST' });
             await refreshAll(true);
             if (retryRes.ok) {
-              setHint($('antiRiskHint'), (retryRes.data && retryRes.data.message) || '已触发随身成蹊护航连回家庭路由器', 'ok');
+              setHint($('antiRiskHint'), (retryRes.data && retryRes.data.message) || '已触发随身 AI 护航连回家庭路由器', 'ok');
             } else {
-              setHint($('antiRiskHint'), (retryRes.data && retryRes.data.error) || '开启随身成蹊护航失败', 'err');
+              setHint($('antiRiskHint'), (retryRes.data && retryRes.data.error) || '开启随身 AI 护航失败', 'err');
             }
           } catch (e) {
-            setHint($('antiRiskHint'), '开启随身成蹊护航失败：' + e.message, 'err');
+            setHint($('antiRiskHint'), '开启随身 AI 护航失败：' + e.message, 'err');
           } finally {
             enableRoamBtn.textContent = origErLabel;
             enableRoamBtn.disabled = false;
@@ -3391,7 +3391,7 @@ const panelScriptHTML = `<script>
           }
           var ucInput = $('ucCodeInput');
           if (ucInput) ucInput.focus();
-          setHint($('ucHintText'), '请粘贴管理员提供的随身成蹊接入码以开启异地护航', '');
+          setHint($('ucHintText'), '请粘贴管理员提供的随身 AI 护航接入码以开启异地护航', '');
         }
         return;
       }
@@ -3849,7 +3849,7 @@ const panelScriptHTML = `<script>
     if (!list) return;
     if (state.aiMessages.length === 0) {
       list.innerHTML = '<div class="ai-empty" id="aiEmptyState">'
-        + '<div class="ai-empty-title">联动路由器成蹊 AI 助手</div>'
+        + '<div class="ai-empty-title">联动路由器 AI 助手</div>'
         + '<div class="router-sub">支持文字提问、一键桌面截屏、Ctrl+V 粘贴截图或拖入短录屏（端侧自动抽帧，零落盘）。</div>'
         + '</div>';
       return;
@@ -3909,7 +3909,7 @@ const panelScriptHTML = `<script>
       return;
     }
     if (!state.paired) {
-      setHint($('aiDrawerHint'), '请先配对成蹊路由器后再使用 AI 诊断', 'err');
+      setHint($('aiDrawerHint'), '请先配对路由器后再使用 AI 诊断', 'err');
       return;
     }
 
@@ -3946,7 +3946,7 @@ const panelScriptHTML = `<script>
       sendBtn.textContent = '诊断中...';
     }
     setHint($('aiDrawerHint'), '', '');
-    setAIStage(true, '正在连接成蹊 AI 助手...');
+    setAIStage(true, '正在连接 AI 助手...');
 
     var payload = {
       message: prompt || '请帮我分析这张截图中的网络或配置问题',

@@ -128,3 +128,72 @@ func TestWebPanelScriptContainsLANMismatchActionHandlers(t *testing.T) {
 		}
 	}
 }
+
+func TestADR034CopyDeBrandingInvariant(t *testing.T) {
+	// 1. UI HTML and JS must use unified functional copy and never contain deprecated branded copy.
+	for _, want := range []string{
+		`<span class="section-title">随身 AI 护航</span>`,
+		`<span class="section-title">AI 诊断</span>`,
+		`<div class="ai-empty-title">联动路由器 AI 助手</div>`,
+	} {
+		if !strings.Contains(panelBodyHTML, want) {
+			t.Fatalf("panelBodyHTML missing ADR-034 unified functional copy %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"随身成蹊",
+		"出差漫游护航",
+		"成蹊 AI 诊断",
+		"联动路由器成蹊 AI 助手",
+		"非家庭成蹊路由器",
+		"家庭成蹊路由器",
+		"成蹊节点",
+	} {
+		if strings.Contains(panelBodyHTML, forbidden) {
+			t.Fatalf("panelBodyHTML must not contain deprecated branded copy %q (ADR-034)", forbidden)
+		}
+		if strings.Contains(panelScriptHTML, forbidden) {
+			t.Fatalf("panelScriptHTML must not contain deprecated branded copy %q (ADR-034)", forbidden)
+		}
+	}
+
+	// 2. Identity anchors must remain intact.
+	for _, anchor := range []string{
+		`<span class="brand-title">成蹊电脑助手</span>`,
+		`<div class="router-name" id="routerDisplayName">成蹊路由器</div>`,
+	} {
+		if !strings.Contains(panelBodyHTML, anchor) {
+			t.Fatalf("panelBodyHTML missing required identity anchor %q", anchor)
+		}
+	}
+
+	// 3. Anti-risk LAN mismatch cards must use unified "随身 AI 护航" / "查看随身 AI 状态" copy.
+	mgr := NewAntiRiskGuardManager()
+	resp := mgr.EvaluateAlerts(AntiRiskEvalInput{
+		RouterBaseURL:     "http://192.168.101.1",
+		LANVerified:       false,
+		LANMismatchReason: "gateway_mac_mismatch: 网关 MAC 不匹配",
+	})
+	if len(resp.Alerts) != 1 {
+		t.Fatalf("expected 1 alert, got %d", len(resp.Alerts))
+	}
+	card := resp.Alerts[0]
+	if strings.Contains(card.Title, "成蹊") || strings.Contains(card.RiskExplanation, "成蹊") || strings.Contains(card.Guidance, "成蹊") {
+		t.Fatalf("external network collision card still contains redundant brand copy: %+v", card)
+	}
+	var sawEnable, sawView bool
+	for _, act := range card.Actions {
+		if strings.Contains(act.Label, "成蹊") {
+			t.Fatalf("action label still contains 成蹊: %+v", act)
+		}
+		if act.ID == "enable_roaming_guard" && act.Label == "立即开启随身 AI 护航" {
+			sawEnable = true
+		}
+		if act.ID == "open_roaming" && act.Label == "查看随身 AI 状态" {
+			sawView = true
+		}
+	}
+	if !sawEnable || !sawView {
+		t.Fatalf("expected unified roaming action labels, got %+v", card.Actions)
+	}
+}

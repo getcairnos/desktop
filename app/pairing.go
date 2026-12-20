@@ -336,7 +336,7 @@ const (
 	PairCodeInvalidMsg     = "配对码无效或已过期"
 	PairRateLimitedMsg     = "尝试过于频繁，请 1 分钟后再试"
 	PairCodeFormatHintMsg  = "请输入 8 位配对码（形如 ABCD-EFGH，大小写均可，横杠可省略）"
-	pairEndpointMissingMsg = "路由器尚未升级统一配对接口（HTTP 404），请先升级成蹊路由器固件"
+	pairEndpointMissingMsg = "路由器尚未升级统一配对接口（HTTP 404），请先升级路由器固件"
 )
 
 // NormalizePairCode accepts an 8-character pairing code in any letter case, with or without

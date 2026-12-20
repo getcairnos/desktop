@@ -1116,7 +1116,7 @@ func (m *DesktopFeedManager) selectNewNotificationLocked(snap DesktopFeedSnapsho
 		return "", ""
 	}
 	if len(freshTitles) == 1 {
-		return AppNameCN + " · " + freshTitles[0], firstNonEmptyStr(firstDetail, "点击系统托盘打开成蹊电脑助手即可一键处置。")
+		return AppNameCN + " · " + freshTitles[0], firstNonEmptyStr(firstDetail, "点击系统托盘打开助手即可一键处置。")
 	}
 	return fmt.Sprintf("%s · %d 条路由器新告警/待办", AppNameCN, len(freshTitles)),
 		fmt.Sprintf("%s 等 %d 项待处理，双击托盘图标即可一键救援或审批。", freshTitles[0], len(freshTitles))
@@ -1135,7 +1135,7 @@ func (m *DesktopFeedManager) ExecuteAction(ctx context.Context, creds *PairingCa
 		return DesktopActionResponse{
 			OK:     false,
 			Action: cleanAction,
-			Error:  "尚未配对成蹊路由器，请先点击「一键连接成蹊路由器」完成授权",
+			Error:  "尚未配对路由器，请先点击「一键连接路由器」完成授权",
 			Feed:   m.Snapshot(),
 		}
 	}

@@ -2232,10 +2232,10 @@ func (m *RoamingTunnelManager) serveUnifiedProxy(w http.ResponseWriter, r *http.
 	m.mu.RUnlock()
 
 	if targetStr == "" || (mode != RoamingTunnelModeDirectLAN && mode != RoamingTunnelModeTunnel && mode != RoamingTunnelModeEasyTierTun) {
-		msg := "当前未连通公司成蹊路由器，请确认已连入公司局域网或开启自动零驱动漫游隧道。"
+		msg := "当前未连通路由器，请确认已连入局域网或开启随身 AI 护航。"
 		switch mode {
 		case RoamingTunnelModeConnecting:
-			msg = "正在通过 EasyTier 零驱动隧道连接公司成蹊路由器，请稍候几秒后重试。"
+			msg = "正在通过 EasyTier 零驱动隧道连接路由器，请稍候几秒后重试。"
 		case RoamingTunnelModeMissingBinary:
 			msg = fmt.Sprintf("外出漫游尚未下载零驱动引擎 %s，请在公司连路由器时一键下载或手动放入指定目录。", easyTierBinaryName)
 		case RoamingTunnelModeNotConfigured:
@@ -2281,7 +2281,7 @@ func (m *RoamingTunnelManager) serveUnifiedProxy(w http.ResponseWriter, r *http.
 		return nil
 	}
 	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
-		writeRoamingProxy503(rw, mode, fmt.Sprintf("代理转发至成蹊路由器失败（当前模式: %s）: %v", mode, proxyErr))
+		writeRoamingProxy503(rw, mode, fmt.Sprintf("代理转发至路由器失败（当前模式: %s）: %v", mode, proxyErr))
 	}
 	proxy.ServeHTTP(w, r)
 }

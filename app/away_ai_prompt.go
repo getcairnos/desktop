@@ -53,7 +53,7 @@ func ComputeAwayAIPrompt(in AwayAIPromptInput) AwayAIPromptStatus {
 		Active:   true,
 		AppName:  appName,
 		RouterIP: strings.TrimSpace(in.RouterIP),
-		Message:  fmt.Sprintf("为避免出口 IP 变化触发账号风控，是否开启「安全回连」经成蹊路由器安全访问？"),
+		Message:  fmt.Sprintf("为避免出口 IP 变化触发账号风控，是否开启「随身 AI 护航」经我的路由器安全访问？"),
 	}
 }
 

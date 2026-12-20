@@ -282,7 +282,7 @@ func (a *AppController) NotifyAdminIssue(ctx context.Context, summary, category 
 	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
 		return DiagNotifyAdminResult{
 			OK:      false,
-			Message: "尚未配对成蹊路由器，暂无法向管理员上报异常",
+			Message: "尚未配对路由器，暂无法向管理员上报异常",
 		}, http.StatusUnauthorized
 	}
 

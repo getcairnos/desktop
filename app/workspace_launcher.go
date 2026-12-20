@@ -456,7 +456,7 @@ func normalizeTargetHostPort(rawHost, scheme string) string {
 
 func openRouterWorkspaceTunnel(ctx context.Context, routerBaseURL, bearerToken, slotID, targetHostPort string) (net.Conn, int, string, error) {
 	if strings.TrimSpace(bearerToken) == "" {
-		return nil, http.StatusUnauthorized, "", fmt.Errorf("尚未配对成蹊路由器，无法建立锁线隧道")
+		return nil, http.StatusUnauthorized, "", fmt.Errorf("尚未配对路由器，无法建立锁线隧道")
 	}
 	u, err := url.Parse(strings.TrimSpace(routerBaseURL))
 	if err != nil || u.Host == "" {
@@ -1036,7 +1036,7 @@ func (m *WorkspaceManager) LaunchWorkspace(id string) (WorkspaceItemStatus, erro
 	if needSlotBridge && m.getRouterConn != nil {
 		_, _, creds := m.getRouterConn()
 		if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
-			return WorkspaceItemStatus{}, fmt.Errorf("工作舱「%s」已锁定专属路由器线路（%s），请先配对连接成蹊路由器后再启动", ws.Name, ws.SlotID)
+			return WorkspaceItemStatus{}, fmt.Errorf("工作舱「%s」已锁定专属路由器线路（%s），请先配对连接路由器后再启动", ws.Name, ws.SlotID)
 		}
 	}
 

@@ -536,17 +536,17 @@ func RunProxyConflictCheck() ProxyConflictReport {
 
 	suggestions := []string{}
 	if sysProxy.HasConflict {
-		suggestions = append(suggestions, "检测到 Windows 系统代理或 PAC 自动配置处于开启状态，建议在「Windows 设置 → 网络和 Internet → 代理」中关闭系统代理，由成蹊路由器统一接管分流。")
+		suggestions = append(suggestions, "检测到 Windows 系统代理或 PAC 自动配置处于开启状态，建议在「Windows 设置 → 网络和 Internet → 代理」中关闭系统代理，由路由器统一接管分流。")
 	}
 	if envProxy.HasConflict {
-		suggestions = append(suggestions, "检测到终端环境变量代理（HTTP_PROXY/HTTPS_PROXY/ALL_PROXY），可能与成蹊路由器透明分流冲突，建议清理残留环境变量。")
+		suggestions = append(suggestions, "检测到终端环境变量代理（HTTP_PROXY/HTTPS_PROXY/ALL_PROXY），可能与路由器透明分流冲突，建议清理残留环境变量。")
 	}
 	if vpnCheck.HasConflict {
 		names := make([]string, 0, len(vpnCheck.VpnTunAdapters))
 		for _, a := range vpnCheck.VpnTunAdapters {
 			names = append(names, a.Name)
 		}
-		suggestions = append(suggestions, fmt.Sprintf("检测到活跃的第三方 VPN/TUN 虚拟网卡（%s），可能抢占本机路由表导致延迟或断流，使用成蹊路由器时建议关闭冲突客户端。", strings.Join(names, ", ")))
+		suggestions = append(suggestions, fmt.Sprintf("检测到活跃的第三方 VPN/TUN 虚拟网卡（%s），可能抢占本机路由表导致延迟或断流，使用路由器时建议关闭冲突客户端。", strings.Join(names, ", ")))
 	}
 
 	return ProxyConflictReport{
@@ -594,7 +594,7 @@ func RunNetworkDoctor(ctx context.Context, routerIP string, routerPort int) Doct
 
 	if sysProxy.HasConflict {
 		issues = append(issues, fmt.Sprintf("Windows 系统代理残留已启用（ProxyServer=%s AutoConfigURL=%s）", sysProxy.ProxyServer, sysProxy.AutoConfigURL))
-		recs = append(recs, "关闭 Windows 系统代理，避免与成蹊路由器透明网关重复代理。")
+		recs = append(recs, "关闭 Windows 系统代理，避免与路由器透明网关重复代理。")
 	}
 	if envProxy.HasConflict {
 		var names []string
@@ -617,7 +617,7 @@ func RunNetworkDoctor(ctx context.Context, routerIP string, routerPort int) Doct
 			names = append(names, a.Name)
 		}
 		issues = append(issues, "检测到活跃第三方 VPN/TUN 虚拟网卡："+strings.Join(names, ", "))
-		recs = append(recs, "若正在使用成蹊路由器分流，请退出或暂停本机第三方 VPN/TUN 客户端。")
+		recs = append(recs, "若正在使用路由器分流，请退出或暂停本机第三方 VPN/TUN 客户端。")
 	}
 	if hostsCheck.HasAIOverride {
 		seen := map[string]bool{}
@@ -636,19 +636,19 @@ func RunNetworkDoctor(ctx context.Context, routerIP string, routerPort int) Doct
 		if len(routerCheck.DefaultGateways) > 0 {
 			gws = strings.Join(routerCheck.DefaultGateways, ", ")
 		}
-		issues = append(issues, fmt.Sprintf("当前默认网关（%s）未指向成蹊路由器（%s）", gws, routerIP))
-		recs = append(recs, fmt.Sprintf("确认本机已通过网线或局域网接入成蹊路由器（%s）。", routerIP))
+		issues = append(issues, fmt.Sprintf("当前默认网关（%s）未指向路由器（%s）", gws, routerIP))
+		recs = append(recs, fmt.Sprintf("确认本机已通过网线或局域网接入路由器（%s）。", routerIP))
 	}
 	if !routerCheck.DNSPointsToRouter {
 		dnss := "无"
 		if len(routerCheck.DNSServers) > 0 {
 			dnss = strings.Join(routerCheck.DNSServers, ", ")
 		}
-		issues = append(issues, fmt.Sprintf("当前 DNS（%s）未指向成蹊路由器（%s）", dnss, routerIP))
+		issues = append(issues, fmt.Sprintf("当前 DNS（%s）未指向路由器（%s）", dnss, routerIP))
 		recs = append(recs, fmt.Sprintf("建议将网卡 DNS 设为自动获取（DHCP）或指向 %s 以启用路由器智能 DNS 分流。", routerIP))
 	}
 	if !routerCheck.RouterReachable {
-		issues = append(issues, fmt.Sprintf("成蹊路由器管理接口不可达（%s）", routerCheck.SessionURL))
+		issues = append(issues, fmt.Sprintf("路由器管理接口不可达（%s）", routerCheck.SessionURL))
 		recs = append(recs, fmt.Sprintf("检查网线连接及目标路由器地址（当前：%s）。", routerIP))
 	}
 

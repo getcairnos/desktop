@@ -623,7 +623,7 @@ func (m *PreflightGuardManager) evaluateLocalFallback(ctx context.Context, appNa
 					homeProf.AnchorExitIP)
 			}
 			res.Risks = append([]string{
-				fmt.Sprintf("随身成蹊离家预警：当前已离开成蹊局域网且未连通异地组网回家隧道，直接启动 %s 将偏离%s并触发异地裸连风控", appName, anchor),
+				fmt.Sprintf("随身 AI 护航离网预警：当前已离开路由器局域网且未连通异地回连隧道，直接启动 %s 将偏离%s并触发异地裸连风控", appName, anchor),
 			}, res.Risks...)
 		}
 	}
@@ -633,7 +633,7 @@ func (m *PreflightGuardManager) evaluateLocalFallback(ctx context.Context, appNa
 			res.Verdict = "block_recommended"
 			res.AIEgressOK = false
 			if strings.EqualFold(eg.CountryCode, "CN") {
-				res.Risks = append(res.Risks, fmt.Sprintf("检测到当前出口位于中国大陆（%s），启动 %s 存在裸连封号风险，请先启用成蹊海外 AI 线路", firstNonEmptyStr(eg.IP, "CN"), appName))
+				res.Risks = append(res.Risks, fmt.Sprintf("检测到当前出口位于中国大陆（%s），启动 %s 存在裸连封号风险，请先启用路由器海外 AI 线路", firstNonEmptyStr(eg.IP, "CN"), appName))
 			} else {
 				res.Risks = append(res.Risks, fmt.Sprintf("未检测到有效的海外 AI 代理出口，启动 %s 存在裸连或断流风险", appName))
 			}

@@ -164,8 +164,8 @@ func TestAwayAIPromptDismissEndpointAndPersistence(t *testing.T) {
 	defer app.Shutdown()
 
 	snap := app.StatusSnapshot()
-	if snap.Version != "1.5.3" {
-		t.Fatalf("expected AppVersion 1.5.3, got %q", snap.Version)
+	if snap.Version != "1.5.4" {
+		t.Fatalf("expected AppVersion 1.5.4, got %q", snap.Version)
 	}
 	if snap.OnCairnLAN {
 		t.Fatalf("expected on_cairn_lan=false when disconnected")
@@ -280,7 +280,7 @@ func TestWebPanelV134NoviceUXAndSingleSourceOfTruth(t *testing.T) {
 		`id="btnInstallRoamingSvc"`,
 		`id="btnUninstallRoamingSvc"`,
 		`卸载服务`,
-		`在成蹊路由器同一局域网内无需开启，仅外出离网使用时需要`,
+		`在路由器同一局域网内无需开启，仅外出离网使用时需要`,
 	} {
 		if !strings.Contains(settingsPane, requiredInSettings) {
 			t.Fatalf("Tab 3 (#paneSettings) missing required single-source-of-truth element %q", requiredInSettings)

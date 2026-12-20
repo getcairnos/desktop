@@ -223,7 +223,7 @@ func TestAntiRiskDnsHostsCardActions(t *testing.T) {
 			DNSServers: []string{"8.8.8.8"},
 		},
 	})
-	if len(respDNS.Alerts) != 1 || respDNS.Alerts[0].Title != "检测到本机 DNS 未指向成蹊路由器" {
+	if len(respDNS.Alerts) != 1 || respDNS.Alerts[0].Title != "检测到本机 DNS 未指向路由器" {
 		t.Fatalf("unexpected dns-only alert: %+v", respDNS.Alerts)
 	}
 	if len(respDNS.Alerts[0].Actions) != 3 ||

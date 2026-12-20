@@ -124,7 +124,7 @@ func ComputeTrayVisualState(in TrayVisualStateInput) TrayVisualState {
 	case in.BusState == BusStateConnecting:
 		pairing = true
 		statusLine = "◐ 正在连接路由..."
-		tooltip = fmt.Sprintf("%s - 正在连接成蹊路由器 (%s)...", AppNameCN, ip)
+		tooltip = fmt.Sprintf("%s - 正在连接路由器 (%s)...", AppNameCN, ip)
 	}
 
 	if ver := FormatAppVersionDisplay(); ver != "" && !strings.Contains(tooltip, ver) {

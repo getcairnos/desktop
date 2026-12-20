@@ -57,7 +57,7 @@ type HostLANToolsResponse struct {
 }
 
 var (
-	ErrLANToolsNotPaired  = errors.New("尚未连接成蹊路由器，请先完成接入配对")
+	ErrLANToolsNotPaired  = errors.New("尚未连接路由器，请先完成接入配对")
 	ErrLANToolsForbidden  = errors.New("当前为普通成员（只读）权限，仅管理员可执行远程开机操作")
 	strictMACRegex        = regexp.MustCompile(`^[0-9a-fA-F]{2}([:-][0-9a-fA-F]{2}){5}$`)
 	safeHostLabelRegex    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)

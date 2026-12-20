@@ -127,7 +127,7 @@ func BuildRoamingHomeProfileFromInvite(payload *RoamingInvitePayload) RoamingHom
 	}
 	routerName := strings.TrimSpace(payload.RouterName)
 	if routerName == "" {
-		routerName = "成蹊 AI 路由器"
+		routerName = "成蹊 CairnOS"
 	}
 
 	var peers []string

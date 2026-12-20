@@ -136,7 +136,7 @@ func estimateBase64DecodedLen(b64 string) int {
 func (a *AppController) resolveRouterEndpointForAI() (string, PairingCache, error) {
 	ip, port, c := a.getRouterConnSnapshot()
 	if c == nil || strings.TrimSpace(c.McpToken) == "" {
-		return "", PairingCache{}, fmt.Errorf("尚未配对成蹊路由器，请先完成配对后再使用 AI 诊断")
+		return "", PairingCache{}, fmt.Errorf("尚未配对路由器，请先完成配对后再使用 AI 诊断")
 	}
 	cp := *c
 	if cp.RouterIP == "" {
