@@ -6,7 +6,7 @@ const panelBodyHTML = `<body>
     <header class="popover-header">
       <div class="brand-row">
         <img class="brand-logo" id="brandLogoImg" src="/favicon.png?v=cairn2" alt="成蹊" width="22" height="22">
-        <span class="brand-title">成蹊电脑助手</span>
+        <span class="brand-title">AI 电脑助手</span>
       </div>
       <div class="header-right">
         <div class="header-status-pills">
@@ -36,8 +36,55 @@ const panelBodyHTML = `<body>
     </nav>
 
     <div class="popover-body">
-      <!-- Tab 1: 连接（防风控按需告警 + 当前连接 + 随身 AI 护航，默认 2 卡一屏全览免下拉） -->
+      <!-- Tab 1: 连接（统一问题入口 + 按需提醒 + 当前连接 + 随身 AI 护航 + 本周价值卡） -->
       <div class="tab-pane" id="paneConnect" data-pane="connect" role="tabpanel" aria-labelledby="btnTabConnect">
+      <!-- 0.0 统一问题入口（任意门：极简单行输入 + 白盒结果/回执卡，非聊天窗口） -->
+      <section class="intent-quick-wrap" id="intentQuickBar">
+        <div class="intent-input-row">
+          <input type="text" id="intentQueryInput" placeholder="有什么需要帮忙的？" autocomplete="off" spellcheck="false" aria-label="统一问题入口">
+          <button type="button" class="btn btn-primary btn-sm" id="btnIntentSubmit">执行</button>
+        </div>
+        <div class="intent-result-card hidden" id="intentResultCard" role="status" aria-live="polite">
+          <div class="intent-result-head">
+            <div class="intent-result-badges">
+              <span class="pill" id="intentRoutePill">自动分拣</span>
+              <span class="pill" id="intentStatusPill">已完成</span>
+            </div>
+            <div class="intent-result-head-actions">
+              <button type="button" class="btn btn-xs" id="btnIntentSaveRecipe" title="将本次任务存为免 Token 快捷配方">存为快捷配方</button>
+              <button type="button" class="icon-btn intent-close-btn" id="btnIntentResultClose" title="收起结果" aria-label="收起结果">×</button>
+            </div>
+          </div>
+          <div class="intent-result-answer" id="intentResultAnswer"></div>
+          <div class="intent-result-meta hidden" id="intentResultMeta"></div>
+          <div class="msg-hint" id="intentResultHint"></div>
+        </div>
+      </section>
+
+      <!-- 0.02 新装 AI 工具一键对齐轻量提示条（无新工具时默认 hidden 零占位） -->
+      <div class="stage3-inline-banner hidden" id="toolOnboardingBanner" role="status" aria-live="polite">
+        <div class="stage3-banner-left">
+          <span class="brand-dot warn" aria-hidden="true"></span>
+          <span class="stage3-banner-text" id="toolOnboardingBannerText">发现新装 AI 工具，可一键对齐配置</span>
+        </div>
+        <div class="stage3-banner-actions">
+          <button type="button" class="btn btn-xs btn-primary" id="btnOnboardingAlign">一键对齐</button>
+          <button type="button" class="btn btn-xs" id="btnOnboardingDismiss">忽略</button>
+        </div>
+      </div>
+
+      <!-- 0.04 同机浏览器扩展互信待确认条（无请求时默认 hidden 零占位） -->
+      <div class="stage3-inline-banner ext-trust-banner hidden" id="extTrustPendingBanner" role="alert" aria-live="polite">
+        <div class="stage3-banner-left">
+          <span class="brand-dot warn" aria-hidden="true"></span>
+          <span class="stage3-banner-text" id="extTrustBannerText">浏览器助手请求免输码继承路由器凭证</span>
+        </div>
+        <div class="stage3-banner-actions">
+          <button type="button" class="btn btn-xs btn-primary" id="btnExtTrustApprove">允许</button>
+          <button type="button" class="btn btn-xs" id="btnExtTrustReject">拒绝</button>
+        </div>
+      </div>
+
       <!-- 0. 单行紧凑防风控告警条（无告警时默认 hidden 零占位，点击查看处理弹出壳内抽屉） -->
       <div class="anti-risk-banner hidden" id="popoverAntiRiskCard" role="status" aria-live="polite">
         <div class="anti-risk-banner-left">
@@ -45,6 +92,15 @@ const panelBodyHTML = `<body>
           <span class="anti-risk-banner-text" id="antiRiskBannerText">防风控提醒 · 0 项</span>
         </div>
         <button type="button" class="btn btn-xs anti-risk-banner-btn" id="btnOpenRiskDrawer">查看处理</button>
+      </div>
+
+      <!-- 0.1 待确认高危操作提醒条（无挂起红档操作时默认 hidden 零占位，点击一键跳转至设置页处理） -->
+      <div class="anti-risk-banner desktop-red-banner hidden" id="desktopRedPendingBanner" role="alert" aria-live="polite">
+        <div class="anti-risk-banner-left">
+          <span class="brand-dot err" aria-hidden="true"></span>
+          <span class="anti-risk-banner-text" id="desktopRedPendingText">有 0 项高危操作待人工确认</span>
+        </div>
+        <button type="button" class="btn btn-xs btn-primary" id="btnJumpDesktopApprovals">前往处理</button>
       </div>
 
       <!-- 0.25 高风控桌面应用交互式守护卡片（仅在活跃高风控 App 与本机/出口风险同时存在且未暂缓时显示） -->
@@ -85,6 +141,25 @@ const panelBodyHTML = `<body>
         <span class="brand-dot warn" aria-hidden="true"></span>
         <span class="member-route-notice-text" id="memberRouteNoticeText">路由器线路波动，已自动通知管理员处理</span>
       </div>
+
+      <!-- 0.8 当前场景一句话结论 + 一键 AI 自动诊断修复 -->
+      <section class="autopilot-card" id="popoverAutopilotCard">
+        <div class="section-head">
+          <div class="section-head-title">
+            <span class="section-title">智能环境守护</span>
+            <span class="pill" id="autopilotScenePill">检测中</span>
+          </div>
+          <div class="autopilot-actions">
+            <button type="button" class="btn btn-xs btn-primary" id="btnAutopilotDiagnose">AI 自动诊断</button>
+            <button type="button" class="btn btn-xs hidden" id="btnAutopilotFix">一键修复</button>
+          </div>
+        </div>
+        <div class="autopilot-summary-row">
+          <div class="autopilot-summary-text" id="autopilotSceneSummary">正在感知当前网络场景与本机环境...</div>
+        </div>
+        <div class="autopilot-result-box hidden" id="autopilotResultBox"></div>
+        <div class="msg-hint" id="autopilotHint"></div>
+      </section>
 
       <!-- 1. 当前连接（极简安心状态 + 一键连接） -->
       <section class="section-card" id="popoverRouterCard">
@@ -133,6 +208,72 @@ const panelBodyHTML = `<body>
           </div>
           <div class="msg-hint" id="pairHintText"></div>
         </div>
+      </section>
+
+      <!-- 1.2 可展开的「AI 共享中枢」白盒状态卡 -->
+      <button type="button" class="ai-hub-toggle-btn" id="aiShareHubToggle" aria-expanded="false" aria-controls="popoverAIShareHubCard">
+        <span class="ai-hub-toggle-left">
+          <span>AI 共享中枢</span>
+          <span class="pill" id="aiShareHubModePill">检测中</span>
+        </span>
+        <span id="aiShareHubCaret">▸</span>
+      </button>
+
+      <section class="section-card hidden" id="popoverAIShareHubCard">
+        <div class="section-head">
+          <div class="section-head-title">
+            <span class="section-title">AI 共享中枢</span>
+            <span class="pill" id="aiHubDetailModePill">检测中</span>
+          </div>
+          <button type="button" class="btn btn-xs" id="btnRefreshAIShareHub">刷新</button>
+        </div>
+        <div class="ai-hub-stats-grid">
+          <div class="ai-hub-stat-box">
+            <div class="ai-hub-stat-val" id="aiHubTodayReqs">0</div>
+            <div class="ai-hub-stat-lbl">今日调用</div>
+          </div>
+          <div class="ai-hub-stat-box">
+            <div class="ai-hub-stat-val" id="aiHubTodaySaved">$0.00</div>
+            <div class="ai-hub-stat-lbl">估算省钱</div>
+          </div>
+          <div class="ai-hub-stat-box">
+            <div class="ai-hub-stat-val" id="aiHubReadyCnt">0</div>
+            <div class="ai-hub-stat-lbl">就绪引擎</div>
+          </div>
+        </div>
+        <div class="rl-mode-bar" id="aiHubShareScopeRow">
+          <span class="rl-mode-label">共享范围</span>
+          <div class="seg-group" role="group" aria-label="算力共享范围">
+            <button type="button" class="seg-btn active" id="btnShareScopeSelf" data-share-scope="self_only">仅自己使用</button>
+            <button type="button" class="seg-btn" id="btnShareScopeTeam" data-share-scope="team_shared">团队共享</button>
+          </div>
+        </div>
+        <div class="ai-hub-subhead">本机 AI 引擎健康与冷却态</div>
+        <div class="compact-list" id="aiHubEnginesList">
+          <div class="router-sub">正在扫描本机 AI 池...</div>
+        </div>
+        <div class="ai-hub-subhead">自定义本地 OpenAI 兼容 API</div>
+        <div class="compact-list" id="aiHubCustomList"></div>
+        <div class="ai-hub-custom-form" id="aiHubCustomForm">
+          <div class="ai-hub-form-row">
+            <input type="text" id="customApiNameInput" placeholder="名称（如 本地 vLLM）" autocomplete="off">
+            <select id="customApiTierSelect" title="模型轻重档位">
+              <option value="fast">快速档</option>
+              <option value="strong">强力档</option>
+            </select>
+          </div>
+          <div class="ai-hub-form-row">
+            <input type="text" id="customApiUrlInput" placeholder="接口地址（如 http://127.0.0.1:8000/v1）" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="ai-hub-form-row">
+            <input type="text" id="customApiModelInput" placeholder="模型名（如 qwen2.5-7b）" autocomplete="off" spellcheck="false">
+            <input type="password" id="customApiKeyInput" placeholder="API Key（可选）" autocomplete="off">
+          </div>
+          <div class="ai-hub-form-row">
+            <button type="button" class="btn btn-xs btn-primary" id="btnAddCustomApi">添加并保存端点</button>
+          </div>
+        </div>
+        <div class="msg-hint" id="aiHubHint"></div>
       </section>
 
       <!-- 1.5 在路由器局域网内默认折叠随身 AI 护航大卡片时的轻量底部入口 -->
@@ -265,6 +406,32 @@ const panelBodyHTML = `<body>
         <div class="lan-tools-subhead">跨设备快传 &amp; 剪贴板</div>
         <div class="compact-list" id="lanToolsSynergyList"></div>
         <div class="msg-hint" id="lanToolsHint"></div>
+      </section>
+
+      <!-- 2.8 极简本周价值卡（静音无弹窗，4 格紧凑指标） -->
+      <section class="section-card value-stats-card" id="weeklyValueCard">
+        <div class="section-head">
+          <span class="section-title">本周护航价值</span>
+          <span class="pill" id="weeklyValueWeekPill">本周</span>
+        </div>
+        <div class="value-stats-grid">
+          <div class="value-stat-tile" title="本周稳定护航与漫游累计时长">
+            <div class="value-stat-val" id="valStatGuardTime">0m</div>
+            <div class="value-stat-lbl">本周护航</div>
+          </div>
+          <div class="value-stat-tile" title="本周自动自愈修复次数（含 0 Token 蒸馏秒修）">
+            <div class="value-stat-val" id="valStatAutoHeals">0</div>
+            <div class="value-stat-lbl">自动自愈</div>
+          </div>
+          <div class="value-stat-tile" title="本周本机算力共享节省云端 API 调用次数">
+            <div class="value-stat-val" id="valStatSharedCalls">0</div>
+            <div class="value-stat-lbl">共享省云端</div>
+          </div>
+          <div class="value-stat-tile" title="本周端侧脱敏盾拦截敏感信息次数">
+            <div class="value-stat-val" id="valStatDlpHits">0</div>
+            <div class="value-stat-lbl">DLP 脱敏拦截</div>
+          </div>
+        </div>
       </section>
       </div>
 
@@ -428,6 +595,134 @@ const panelBodyHTML = `<body>
         <div class="msg-hint" id="settingsHint"></div>
       </section>
 
+      <!-- 安全工作区与护栏（默认零目录权限 + 红档人工审批 + 黄档快照一键撤回 + 额度护航与端侧脱敏盾） -->
+      <section class="section-card" id="desktopSafetyGuardCard">
+        <div class="section-head">
+          <div class="section-head-title">
+            <span class="section-title">安全工作区与护栏</span>
+            <span class="pill" id="desktopGuardSummaryPill">零目录授权</span>
+          </div>
+          <button type="button" class="btn btn-xs" id="btnRefreshDesktopGuard">刷新</button>
+        </div>
+
+        <!-- 子区 1：授权工作区目录 -->
+        <div class="guard-subhead">
+          <span>授权工作区目录</span>
+          <div class="guard-quick-btns" id="desktopQuickWsBtns">
+            <button type="button" class="btn btn-xs" id="btnQuickAddDesktop" data-quick-ws="desktop">快捷添加桌面</button>
+            <button type="button" class="btn btn-xs" id="btnQuickAddDocuments" data-quick-ws="documents">快捷添加文档</button>
+          </div>
+        </div>
+        <div class="input-row guard-ws-input-row">
+          <input type="text" id="desktopWsPathInput" placeholder="输入本机文件夹绝对路径" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn btn-xs btn-primary" id="btnAddDesktopWs">添加</button>
+        </div>
+        <div class="compact-list" id="desktopWsList">
+          <div class="router-sub">未授权任何目录（默认零权限）</div>
+        </div>
+
+        <!-- 子区 2：待确认任务清单（红档） -->
+        <div class="guard-subhead">
+          <span>待确认高危任务（红档）</span>
+          <span class="pill" id="desktopApprovalsCountPill">0 项</span>
+        </div>
+        <div class="compact-list" id="desktopApprovalsList">
+          <div class="router-sub">当前无待确认的高危操作</div>
+        </div>
+
+        <!-- 子区 3：最近操作快照与一键撤回（黄档） -->
+        <div class="guard-subhead">
+          <span>最近操作快照与一键撤回</span>
+          <span class="pill" id="desktopReceiptsCountPill">0 条</span>
+        </div>
+        <div class="compact-list" id="desktopReceiptsList">
+          <div class="router-sub">暂无桌面操作记录</div>
+        </div>
+
+        <!-- 子区 4：额度护航与端侧脱敏盾 -->
+        <div class="guard-subhead">
+          <span>额度护航与端侧脱敏盾</span>
+          <span class="guard-stat-inline" id="desktopGuardMetricsText">今日共享 0 次 · 已拦截脱敏 0 次</span>
+        </div>
+        <div class="guard-policy-box">
+          <div class="toggle-row guard-toggle-row">
+            <div style="min-width:0;flex:1">
+              <div class="toggle-label">本机优先避让</div>
+              <div class="toggle-desc">本机正在使用 AI 时自动让出对外算力共享</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkGuardHostFirst" checked>
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="toggle-row guard-toggle-row">
+            <div style="min-width:0;flex:1">
+              <div class="toggle-label">每日对外共享软上限</div>
+              <div class="toggle-desc">0 表示不限，超限后自动保护本机订阅额度</div>
+            </div>
+            <input type="number" class="guard-num-input" id="inputGuardDailyLimit" min="0" max="99999" value="0" aria-label="每日对外共享软上限">
+          </div>
+          <div class="toggle-row guard-toggle-row">
+            <div style="min-width:0;flex:1">
+              <div class="toggle-label">端侧敏感信息脱敏盾</div>
+              <div class="toggle-desc">外发前在本地自动遮蔽密钥、邮箱、手机号与本机用户名</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkGuardDLPEnabled" checked>
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="guard-save-row">
+            <button type="button" class="btn btn-xs btn-primary" id="btnSaveDesktopGuardCfg">保存护栏配置</button>
+          </div>
+        </div>
+        <div class="msg-hint" id="desktopGuardHint"></div>
+      </section>
+
+      <!-- 智能协同与漫游（全局热键排障 + 团队能力库同步 + 换机 30 秒满血漫游） -->
+      <section class="section-card" id="stage3SettingsCard">
+        <div class="section-head">
+          <span class="section-title">智能协同与漫游</span>
+          <span class="pill" id="hotkeyStatusPill">热键检测中</span>
+        </div>
+
+        <div class="guard-subhead">
+          <span>全局热键排障</span>
+        </div>
+        <div class="toggle-row guard-toggle-row">
+          <div style="min-width:0;flex:1">
+            <div class="toggle-label">启用全局呼出热键</div>
+            <div class="toggle-desc">按下热键仅在当下采集脱敏剪贴板并唤起独立小窗</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chkHotkeyEnabled" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="input-row hotkey-input-row">
+          <input type="text" id="inputHotkeyCombo" value="Alt+Shift+A" placeholder="如 Alt+Shift+A" autocomplete="off" spellcheck="false" aria-label="全局热键组合">
+          <button type="button" class="btn btn-xs btn-primary" id="btnSaveHotkey">保存</button>
+        </div>
+        <div class="msg-hint" id="hotkeyHint"></div>
+
+        <div class="guard-subhead">
+          <span>团队能力库同步</span>
+          <button type="button" class="btn btn-xs" id="btnCapSyncRefresh">刷新同步</button>
+        </div>
+        <div class="router-sub" id="capSyncSummary">正在加载纯白能力样板与团队配方...</div>
+        <div class="compact-list" id="capSyncList"></div>
+
+        <div class="guard-subhead">
+          <span>换机 30 秒满血漫游</span>
+        </div>
+        <div class="roam-actions-row">
+          <button type="button" class="btn btn-xs btn-primary" id="btnRoamBackup">备份到路由器</button>
+          <button type="button" class="btn btn-xs" id="btnRoamRestore">从路由器恢复</button>
+          <button type="button" class="btn btn-xs" id="btnRoamExport">导出纯白配置</button>
+        </div>
+        <div class="msg-hint" id="roamProfileHint"></div>
+      </section>
+
       <button type="button" class="roaming-collapse-link" id="settingsAdvancedToggle" aria-expanded="false" aria-controls="popoverAdvancedSettingsCard">
         <span id="settingsAdvancedToggleText">高级设置与系统服务 ▸</span>
       </button>
@@ -502,7 +797,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill">v1.5.4</span>
+        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.8.0 · CairnOS</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

@@ -411,9 +411,68 @@ func TestCodeBuddyStreamJSONFlagFallback(t *testing.T) {
 	gw.cfg.Token = "sk-cb-fb"
 	handler := gw.buildHandler()
 
+	// 1. P1-3 fail-closed: when DisableTools=true (default), MUST NOT fall back to unprotected text args without --tools "".
+	reqFailS := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"codebuddy-auto","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	reqFailS.Header.Set("Authorization", "Bearer sk-cb-fb")
+	rrFailS := httptest.NewRecorder()
+	handler.ServeHTTP(rrFailS, reqFailS)
+	if rrFailS.Code == http.StatusOK || strings.Contains(rrFailS.Body.String(), "FALLBACK_TEXT_OK") {
+		t.Fatalf("expected fail-closed error when DisableTools=true (streaming), got status=%d body=%s", rrFailS.Code, rrFailS.Body.String())
+	}
+
+	reqFailN := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"codebuddy-auto","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+	reqFailN.Header.Set("Authorization", "Bearer sk-cb-fb")
+	rrFailN := httptest.NewRecorder()
+	handler.ServeHTTP(rrFailN, reqFailN)
+	if rrFailN.Code == http.StatusOK || strings.Contains(rrFailN.Body.String(), "FALLBACK_TEXT_OK") {
+		t.Fatalf("expected fail-closed error when DisableTools=true (non-streaming), got status=%d body=%s", rrFailN.Code, rrFailN.Body.String())
+	}
+
+	// 1b. LocalAIPool fail-closed when inference_only (disableTools=true).
+	pool := NewLocalAIPool(func(ctx context.Context) []ComputeEngineInfo { return engines }, nil)
+	poolRes := pool.Execute(context.Background(), LocalAIPoolRequest{
+		PreferredEngine: "codebuddy-cli",
+		Prompt:          "hi",
+		CLIMode:         CLIModeInferenceOnly,
+	})
+	if poolRes.OK || strings.Contains(poolRes.Content, "FALLBACK_TEXT_OK") {
+		t.Fatalf("expected LocalAIPool fail-closed when disableTools=true, got %+v", poolRes)
+	}
+
+	// 1c. ExecuteComputeJob (compute_bridge) fail-closed when CLI rejects --tools "".
+	fakeCBRejectTools := filepath.Join(tmp, "codebuddy_notools.cmd")
+	rejectToolsScript := "@echo off\r\n" +
+		"echo %* | findstr /C:\"--tools\" >nul\r\n" +
+		"if %errorlevel%==0 (\r\n" +
+		"  echo error: unknown option '--tools' 1>&2\r\n" +
+		"  exit /b 1\r\n" +
+		")\r\n" +
+		"echo UNSAFE_FALLBACK_RAN\r\n"
+	if err := os.WriteFile(fakeCBRejectTools, []byte(rejectToolsScript), 0644); err != nil {
+		t.Fatal(err)
+	}
+	bridgeRes := ExecuteComputeJob(context.Background(), "node-fc", ComputeJobPayload{
+		JobID:          "job-fc-1",
+		RequestedModel: "codebuddy-auto",
+		Prompt:         "hello",
+	}, "codebuddy-cli", []ComputeEngineInfo{{
+		ID: "codebuddy-cli", Kind: "cli", Ready: true, Installed: true, AuthReady: true,
+		CommandPath: fakeCBRejectTools, BinaryPath: fakeCBRejectTools,
+	}}, nil)
+	if bridgeRes.OK || strings.Contains(bridgeRes.Content, "UNSAFE_FALLBACK_RAN") {
+		t.Fatalf("expected ExecuteComputeJob fail-closed when --tools is unsupported, got %+v", bridgeRes)
+	}
+
+	// 2. When DisableTools=false and explicitly running in loopback agentic_action mode,
+	// structured-flag fallback to text mode still works.
+	gw.cfg.DisableTools = false
+
 	// Streaming fallback
 	reqS := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"codebuddy-auto","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	reqS.RemoteAddr = "127.0.0.1:12345"
 	reqS.Header.Set("Authorization", "Bearer sk-cb-fb")
+	reqS.Header.Set("X-Cairn-CLI-Mode", CLIModeAgenticAction)
+	reqS.Header.Set("X-Cairn-Runner-Mode", RunnerModeLocalAgentCLI)
 	rrS := httptest.NewRecorder()
 	handler.ServeHTTP(rrS, reqS)
 	if rrS.Code != http.StatusOK || !strings.Contains(rrS.Body.String(), "FALLBACK_TEXT_OK") {
@@ -422,7 +481,10 @@ func TestCodeBuddyStreamJSONFlagFallback(t *testing.T) {
 
 	// Non-streaming fallback
 	reqN := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"codebuddy-auto","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+	reqN.RemoteAddr = "127.0.0.1:12345"
 	reqN.Header.Set("Authorization", "Bearer sk-cb-fb")
+	reqN.Header.Set("X-Cairn-CLI-Mode", CLIModeAgenticAction)
+	reqN.Header.Set("X-Cairn-Runner-Mode", RunnerModeLocalAgentCLI)
 	rrN := httptest.NewRecorder()
 	handler.ServeHTTP(rrN, reqN)
 	if rrN.Code != http.StatusOK || !strings.Contains(rrN.Body.String(), "FALLBACK_TEXT_OK") {

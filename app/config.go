@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,8 +15,8 @@ import (
 )
 
 const (
-	AppVersion        = "1.5.6"
-	AppNameCN         = "成蹊电脑助手"
+	AppVersion        = "1.8.0"
+	AppNameCN         = "AI 电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"
 	DefaultRouterPort = 80
@@ -94,7 +96,23 @@ const (
 	DefaultPreferredComputeEngine = "auto"
 	DefaultComputeGatewayPort     = 18787
 	DefaultRoamingLocalProxyPort  = 18080
+	ComputeShareScopeSelfOnly     = "self_only"
+	ComputeShareScopeTeamShared   = "team_shared"
 )
+
+func NormalizeComputeShareScope(raw string, legacyAuthorized bool) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ComputeShareScopeSelfOnly, "self", "private", "personal":
+		return ComputeShareScopeSelfOnly
+	case ComputeShareScopeTeamShared, "team", "shared", "lan":
+		return ComputeShareScopeTeamShared
+	default:
+		if legacyAuthorized {
+			return ComputeShareScopeTeamShared
+		}
+		return ComputeShareScopeSelfOnly
+	}
+}
 
 func NormalizeComputeGatewayPort(port int) int {
 	if port < 1 || port > 65535 {
@@ -145,8 +163,165 @@ func NormalizePreferredComputeEngine(raw string) string {
 	case "lm-studio", "lmstudio":
 		return "lm-studio"
 	default:
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if strings.HasPrefix(low, "custom-") && len(low) > len("custom-") && len(low) <= 48 {
+			return low
+		}
 		return DefaultPreferredComputeEngine
 	}
+}
+
+// CustomLocalAIEndpoint represents a user-configured local OpenAI-compatible HTTP endpoint
+// (e.g. vLLM, llama.cpp server, LocalAI, One-API, custom gateway). Always accessed with Proxy: nil.
+type CustomLocalAIEndpoint struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	BaseURL string `json:"base_url"`
+	APIKey  string `json:"api_key,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Tier    string `json:"tier,omitempty"` // "fast" | "strong"
+	Enabled bool   `json:"enabled"`
+}
+
+// CustomLocalAIEndpointSummary is the sanitized UI view (masks APIKey).
+type CustomLocalAIEndpointSummary struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	BaseURL      string `json:"base_url"`
+	HasAPIKey    bool   `json:"has_api_key"`
+	APIKeyMasked string `json:"api_key_masked,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Tier         string `json:"tier"`
+	Enabled      bool   `json:"enabled"`
+}
+
+func NormalizeCustomAIEndpointTier(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "strong", "heavy", "pro":
+		return "strong"
+	default:
+		return "fast"
+	}
+}
+
+var nonCustomEndpointIDChars = regexp.MustCompile(`[^a-z0-9-]`)
+
+func isAllowedLocalOrPrivateHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".lan") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() {
+		return true
+	}
+	// Allow CGNAT 100.64.0.0/10 (Tailscale / EasyTier mesh LAN)
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return true
+	}
+	return false
+}
+
+func NormalizeCustomLocalAIEndpoint(ep CustomLocalAIEndpoint) (CustomLocalAIEndpoint, bool) {
+	base := strings.TrimRight(strings.TrimSpace(ep.BaseURL), "/")
+	if base == "" {
+		return CustomLocalAIEndpoint{}, false
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return CustomLocalAIEndpoint{}, false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return CustomLocalAIEndpoint{}, false
+	}
+	if u.User != nil {
+		return CustomLocalAIEndpoint{}, false
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if !isAllowedLocalOrPrivateHost(host) {
+		return CustomLocalAIEndpoint{}, false
+	}
+	name := strings.TrimSpace(ep.Name)
+	if name == "" {
+		name = "自定义本地 API"
+	}
+	id := strings.ToLower(strings.TrimSpace(ep.ID))
+	id = strings.TrimPrefix(id, "custom-")
+	id = nonCustomEndpointIDChars.ReplaceAllString(id, "-")
+	id = strings.Trim(id, "-")
+	if id == "" {
+		slug := nonCustomEndpointIDChars.ReplaceAllString(strings.ToLower(name), "-")
+		slug = strings.Trim(slug, "-")
+		if slug == "" {
+			slug = fmt.Sprintf("ep-%d", time.Now().UnixNano()%100000)
+		}
+		id = slug
+	}
+	if len(id) > 32 {
+		id = strings.Trim(id[:32], "-")
+	}
+	return CustomLocalAIEndpoint{
+		ID:      id,
+		Name:    name,
+		BaseURL: base,
+		APIKey:  strings.TrimSpace(ep.APIKey),
+		Model:   strings.TrimSpace(ep.Model),
+		Tier:    NormalizeCustomAIEndpointTier(ep.Tier),
+		Enabled: ep.Enabled,
+	}, true
+}
+
+func NormalizeCustomLocalAIEndpoints(list []CustomLocalAIEndpoint) []CustomLocalAIEndpoint {
+	if len(list) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(list))
+	out := make([]CustomLocalAIEndpoint, 0, len(list))
+	for _, ep := range list {
+		norm, ok := NormalizeCustomLocalAIEndpoint(ep)
+		if !ok {
+			continue
+		}
+		if seen[norm.ID] {
+			continue
+		}
+		seen[norm.ID] = true
+		out = append(out, norm)
+		if len(out) >= 16 {
+			break
+		}
+	}
+	return out
+}
+
+func SummarizeCustomLocalAIEndpoints(list []CustomLocalAIEndpoint) []CustomLocalAIEndpointSummary {
+	out := make([]CustomLocalAIEndpointSummary, 0, len(list))
+	for _, ep := range list {
+		sum := CustomLocalAIEndpointSummary{
+			ID:        ep.ID,
+			Name:      ep.Name,
+			BaseURL:   ep.BaseURL,
+			HasAPIKey: strings.TrimSpace(ep.APIKey) != "",
+			Model:     ep.Model,
+			Tier:      NormalizeCustomAIEndpointTier(ep.Tier),
+			Enabled:   ep.Enabled,
+		}
+		if sum.HasAPIKey {
+			sum.APIKeyMasked = FormatMaskedToken(ep.APIKey)
+		}
+		out = append(out, sum)
+	}
+	return out
 }
 
 // SavedRouterProfile persists a paired Cairn router entry for quick multi-router switching
@@ -301,6 +476,7 @@ type HelperSettings struct {
 	MuteNotifications          bool                 `json:"mute_notifications"`
 	ComputeShareAuthorized     bool                 `json:"compute_share_authorized"`
 	ComputeShareUserToggled    bool                 `json:"compute_share_user_toggled,omitempty"`
+	ComputeShareScope          string               `json:"compute_share_scope,omitempty"`
 	PreferredComputeEngine     string               `json:"preferred_compute_engine"`
 	ComputeGatewayEnabled       bool                 `json:"compute_gateway_enabled"`
 	ComputeGatewayPort          int                  `json:"compute_gateway_port"`
@@ -308,8 +484,9 @@ type HelperSettings struct {
 	ComputeGatewayDisableTools  bool                 `json:"compute_gateway_disable_tools"`
 	ComputeGatewaySessionCache  bool                 `json:"compute_gateway_session_cache"`
 	ComputeGatewayKeepAwake     bool                 `json:"compute_gateway_keep_awake"`
-	ComputeGatewayMaxConcurrent int                  `json:"compute_gateway_max_concurrent,omitempty"`
-	PreflightGuardEnabled      bool                 `json:"preflight_guard_enabled"`
+	ComputeGatewayMaxConcurrent int                     `json:"compute_gateway_max_concurrent,omitempty"`
+	CustomAIEndpoints           []CustomLocalAIEndpoint `json:"custom_ai_endpoints,omitempty"`
+	PreflightGuardEnabled       bool                    `json:"preflight_guard_enabled"`
 	ProcessTelemetryEnabled    bool                 `json:"process_telemetry_enabled"`
 	AutoPurityPatrolEnabled    bool                 `json:"auto_purity_patrol_enabled"`
 	RoamingAutoTunnelEnabled   bool                 `json:"roaming_auto_tunnel_enabled"`
@@ -318,9 +495,31 @@ type HelperSettings struct {
 	RoamingSplitMode           string               `json:"roaming_split_mode,omitempty"`
 	RoamingFailClosedEnabled   bool                 `json:"roaming_fail_closed_enabled"`
 	AwayAIPromptDismissedUntil string               `json:"away_ai_prompt_dismissed_until,omitempty"`
-	Workspaces                 []WorkspaceProfile   `json:"workspaces"`
-	SavedRouters               []SavedRouterProfile `json:"saved_routers,omitempty"`
-	UpdatedAt                  string               `json:"updated_at,omitempty"`
+	Workspaces                  []WorkspaceProfile   `json:"workspaces"`
+	SavedRouters                []SavedRouterProfile `json:"saved_routers,omitempty"`
+	DesktopWorkspaces           []string             `json:"desktop_workspaces,omitempty"`
+	AIPoolHostFirstEnabled      *bool                `json:"ai_pool_host_first_enabled,omitempty"`
+	AIPoolDailyShareSoftLimit   int                  `json:"ai_pool_daily_share_soft_limit,omitempty"`
+	AIPoolFastTierProtectStrong *bool                `json:"ai_pool_fast_tier_protect_strong,omitempty"`
+	LocalDLPEnabled             *bool                `json:"local_dlp_enabled,omitempty"`
+	LocalDLPAlwaysMaskSecrets   *bool                `json:"local_dlp_always_mask_secrets,omitempty"`
+	LocalDLPMaskPII             *bool                `json:"local_dlp_mask_pii,omitempty"`
+	LocalDLPMaskUserPaths       *bool                `json:"local_dlp_mask_user_paths,omitempty"`
+	HotkeyEnabled               *bool                `json:"hotkey_enabled,omitempty"`
+	HotkeyCombo                 string               `json:"hotkey_combo,omitempty"`
+	UpdatedAt                   string               `json:"updated_at,omitempty"`
+}
+
+func boolPtrVal(v bool) *bool {
+	b := v
+	return &b
+}
+
+func boolOrDefault(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
 }
 
 func GetHelperSettingsPath() string {
@@ -336,6 +535,7 @@ func GetHelperSettingsPath() string {
 func ReadHelperSettingsAt(path string) HelperSettings {
 	out := HelperSettings{
 		TargetRegion:               DefaultTargetRegion,
+		ComputeShareScope:          ComputeShareScopeSelfOnly,
 		PreferredComputeEngine:     DefaultPreferredComputeEngine,
 		ComputeGatewayEnabled:      false,
 		ComputeGatewayPort:         DefaultComputeGatewayPort,
@@ -348,8 +548,18 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		RoamingTunMode:             true, // Original-IP TUN transparent direct defaults to ON
 		RoamingLocalProxyPort:      DefaultRoamingLocalProxyPort,
 		RoamingSplitMode:           RoamingSplitModeAIFocus, // ADR-014 default: AI 专注护航
-		RoamingFailClosedEnabled:   true,                    // ADR-014 default: Fail-Closed ON
-		Workspaces:                 DefaultWorkspaceTemplates(),
+		RoamingFailClosedEnabled:    true,                    // ADR-014 default: Fail-Closed ON
+		Workspaces:                  DefaultWorkspaceTemplates(),
+		DesktopWorkspaces:           nil,
+		AIPoolHostFirstEnabled:      boolPtrVal(true),
+		AIPoolDailyShareSoftLimit:   0,
+		AIPoolFastTierProtectStrong: boolPtrVal(true),
+		LocalDLPEnabled:             boolPtrVal(true),
+		LocalDLPAlwaysMaskSecrets:   boolPtrVal(true),
+		LocalDLPMaskPII:             boolPtrVal(true),
+		LocalDLPMaskUserPaths:       boolPtrVal(true),
+		HotkeyEnabled:               boolPtrVal(true),
+		HotkeyCombo:                 DefaultGlobalHotkey,
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -361,14 +571,16 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		MuteNotifications          bool                `json:"mute_notifications"`
 		ComputeShareAuthorized     bool                `json:"compute_share_authorized"`
 		ComputeShareUserToggled    bool                `json:"compute_share_user_toggled"`
+		ComputeShareScope          string              `json:"compute_share_scope"`
 		PreferredComputeEngine     string              `json:"preferred_compute_engine"`
 		ComputeGatewayEnabled      bool                `json:"compute_gateway_enabled"`
 		ComputeGatewayPort         int                 `json:"compute_gateway_port"`
 		ComputeGatewayToken        string              `json:"compute_gateway_token"`
 		ComputeGatewayDisableTools *bool               `json:"compute_gateway_disable_tools"`
 		ComputeGatewaySessionCache *bool               `json:"compute_gateway_session_cache"`
-		ComputeGatewayKeepAwake    *bool               `json:"compute_gateway_keep_awake"`
-		PreflightGuardEnabled      *bool               `json:"preflight_guard_enabled"`
+		ComputeGatewayKeepAwake    *bool                    `json:"compute_gateway_keep_awake"`
+		CustomAIEndpoints          *[]CustomLocalAIEndpoint `json:"custom_ai_endpoints"`
+		PreflightGuardEnabled      *bool                    `json:"preflight_guard_enabled"`
 		ProcessTelemetryEnabled    *bool               `json:"process_telemetry_enabled"`
 		AutoPurityPatrolEnabled    bool                `json:"auto_purity_patrol_enabled"`
 		RoamingAutoTunnelEnabled   *bool                 `json:"roaming_auto_tunnel_enabled"`
@@ -377,9 +589,19 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		RoamingSplitMode           string                `json:"roaming_split_mode"`
 		RoamingFailClosedEnabled   *bool                 `json:"roaming_fail_closed_enabled"`
 		AwayAIPromptDismissedUntil string                `json:"away_ai_prompt_dismissed_until"`
-		Workspaces                 *[]WorkspaceProfile   `json:"workspaces"`
-		SavedRouters               *[]SavedRouterProfile `json:"saved_routers"`
-		UpdatedAt                  string                `json:"updated_at"`
+		Workspaces                  *[]WorkspaceProfile   `json:"workspaces"`
+		SavedRouters                *[]SavedRouterProfile `json:"saved_routers"`
+		DesktopWorkspaces           *[]string             `json:"desktop_workspaces"`
+		AIPoolHostFirstEnabled      *bool                 `json:"ai_pool_host_first_enabled"`
+		AIPoolDailyShareSoftLimit   *int                  `json:"ai_pool_daily_share_soft_limit"`
+		AIPoolFastTierProtectStrong *bool                 `json:"ai_pool_fast_tier_protect_strong"`
+		LocalDLPEnabled             *bool                 `json:"local_dlp_enabled"`
+		LocalDLPAlwaysMaskSecrets   *bool                 `json:"local_dlp_always_mask_secrets"`
+		LocalDLPMaskPII             *bool                 `json:"local_dlp_mask_pii"`
+		LocalDLPMaskUserPaths       *bool                 `json:"local_dlp_mask_user_paths"`
+		HotkeyEnabled               *bool                 `json:"hotkey_enabled"`
+		HotkeyCombo                 string                `json:"hotkey_combo"`
+		UpdatedAt                   string                `json:"updated_at"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return out
@@ -399,6 +621,7 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		out.ComputeShareAuthorized = true
 		out.ComputeGatewayEnabled = true
 	}
+	out.ComputeShareScope = NormalizeComputeShareScope(parsed.ComputeShareScope, out.ComputeShareAuthorized)
 	if parsed.ComputeGatewayPort >= 1 && parsed.ComputeGatewayPort <= 65535 {
 		out.ComputeGatewayPort = parsed.ComputeGatewayPort
 	}
@@ -411,6 +634,9 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 	}
 	if parsed.ComputeGatewayKeepAwake != nil {
 		out.ComputeGatewayKeepAwake = *parsed.ComputeGatewayKeepAwake
+	}
+	if parsed.CustomAIEndpoints != nil {
+		out.CustomAIEndpoints = NormalizeCustomLocalAIEndpoints(*parsed.CustomAIEndpoints)
 	}
 	if parsed.PreflightGuardEnabled != nil {
 		out.PreflightGuardEnabled = *parsed.PreflightGuardEnabled
@@ -451,6 +677,43 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		}
 		out.SavedRouters = cleanRouters
 	}
+	if parsed.DesktopWorkspaces != nil {
+		cleanDirs := make([]string, 0, len(*parsed.DesktopWorkspaces))
+		for _, d := range *parsed.DesktopWorkspaces {
+			trimmed := strings.TrimSpace(d)
+			if trimmed != "" {
+				cleanDirs = append(cleanDirs, trimmed)
+			}
+		}
+		out.DesktopWorkspaces = cleanDirs
+	}
+	if parsed.AIPoolHostFirstEnabled != nil {
+		out.AIPoolHostFirstEnabled = boolPtrVal(*parsed.AIPoolHostFirstEnabled)
+	}
+	if parsed.AIPoolDailyShareSoftLimit != nil && *parsed.AIPoolDailyShareSoftLimit >= 0 {
+		out.AIPoolDailyShareSoftLimit = *parsed.AIPoolDailyShareSoftLimit
+	}
+	if parsed.AIPoolFastTierProtectStrong != nil {
+		out.AIPoolFastTierProtectStrong = boolPtrVal(*parsed.AIPoolFastTierProtectStrong)
+	}
+	if parsed.LocalDLPEnabled != nil {
+		out.LocalDLPEnabled = boolPtrVal(*parsed.LocalDLPEnabled)
+	}
+	if parsed.LocalDLPAlwaysMaskSecrets != nil {
+		out.LocalDLPAlwaysMaskSecrets = boolPtrVal(*parsed.LocalDLPAlwaysMaskSecrets)
+	}
+	if parsed.LocalDLPMaskPII != nil {
+		out.LocalDLPMaskPII = boolPtrVal(*parsed.LocalDLPMaskPII)
+	}
+	if parsed.LocalDLPMaskUserPaths != nil {
+		out.LocalDLPMaskUserPaths = boolPtrVal(*parsed.LocalDLPMaskUserPaths)
+	}
+	if parsed.HotkeyEnabled != nil {
+		out.HotkeyEnabled = boolPtrVal(*parsed.HotkeyEnabled)
+	}
+	if strings.TrimSpace(parsed.HotkeyCombo) != "" {
+		out.HotkeyCombo = strings.TrimSpace(parsed.HotkeyCombo)
+	}
 	out.UpdatedAt = strings.TrimSpace(parsed.UpdatedAt)
 	return out
 }
@@ -461,9 +724,11 @@ func SaveHelperSettingsAt(path string, s HelperSettings) error {
 		norm = DefaultTargetRegion
 	}
 	s.TargetRegion = norm
+	s.ComputeShareScope = NormalizeComputeShareScope(s.ComputeShareScope, s.ComputeShareAuthorized)
 	s.PreferredComputeEngine = NormalizePreferredComputeEngine(s.PreferredComputeEngine)
 	s.ComputeGatewayPort = NormalizeComputeGatewayPort(s.ComputeGatewayPort)
 	s.ComputeGatewayToken = strings.TrimSpace(s.ComputeGatewayToken)
+	s.CustomAIEndpoints = NormalizeCustomLocalAIEndpoints(s.CustomAIEndpoints)
 	s.RoamingLocalProxyPort = NormalizeRoamingLocalProxyPort(s.RoamingLocalProxyPort)
 	s.RoamingSplitMode = NormalizeRoamingSplitMode(s.RoamingSplitMode)
 	s.AwayAIPromptDismissedUntil = strings.TrimSpace(s.AwayAIPromptDismissedUntil)
@@ -484,6 +749,22 @@ func SaveHelperSettingsAt(path string, s HelperSettings) error {
 			cleanRouters = UpsertSavedRouter(cleanRouters, r)
 		}
 		s.SavedRouters = cleanRouters
+	}
+	if s.AIPoolDailyShareSoftLimit < 0 {
+		s.AIPoolDailyShareSoftLimit = 0
+	}
+	if len(s.DesktopWorkspaces) > 0 {
+		cleanDirs := make([]string, 0, len(s.DesktopWorkspaces))
+		for _, d := range s.DesktopWorkspaces {
+			trimmed := strings.TrimSpace(d)
+			if trimmed != "" {
+				cleanDirs = append(cleanDirs, trimmed)
+			}
+		}
+		s.DesktopWorkspaces = cleanDirs
+	}
+	if strings.TrimSpace(s.HotkeyCombo) == "" {
+		s.HotkeyCombo = DefaultGlobalHotkey
 	}
 	s.UpdatedAt = time.Now().Format(time.RFC3339)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {

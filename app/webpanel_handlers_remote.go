@@ -661,7 +661,7 @@ func (wp *WebPanelServer) handleManual(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNotFound)
-	_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>使用说明</title></head><body style="font-family:'Microsoft YaHei UI',sans-serif;max-width:680px;margin:48px auto;padding:0 20px;line-height:1.7;color:#0f172a"><h2>暂未在程序同级目录找到「使用说明.html」</h2><p>请返回成蹊电脑助手控制面板，点击右上角「检查更新」并执行「一键更新并重启」，助手将自动从路由器完整绿色包同步最新图文版《使用说明.html》。</p></body></html>`))
+	_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>使用说明</title></head><body style="font-family:'Microsoft YaHei UI',sans-serif;max-width:680px;margin:48px auto;padding:0 20px;line-height:1.7;color:#0f172a"><h2>暂未在程序同级目录找到「使用说明.html」</h2><p>请返回 AI 电脑助手控制面板，点击右上角「检查更新」并执行「一键更新并重启」，助手将自动从路由器完整绿色包同步最新图文版《使用说明.html》。</p></body></html>`))
 }
 
 func (wp *WebPanelServer) handleClientSyncOverview(w http.ResponseWriter, r *http.Request) {

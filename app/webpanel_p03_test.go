@@ -30,8 +30,8 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 
 	// 1. Brand copy & forbidden legacy/pinyin strings (ADR-001 / ADR-016)
 	for _, must := range []string{
-		`<title>成蹊电脑助手</title>`,
-		`<span class="brand-title">成蹊电脑助手</span>`,
+		`<title>AI 电脑助手</title>`,
+		`<span class="brand-title">AI 电脑助手</span>`,
 		`class="brand-logo"`,
 		`width="22" height="22"`,
 	} {

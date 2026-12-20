@@ -22,21 +22,56 @@ const (
 	DefaultLMStudioBaseURL       = "http://127.0.0.1:1234"
 	DefaultComputeHeartbeatEvery = 20 * time.Second
 	DefaultComputePollWaitMs     = 15000
+	DefaultComputeOfflineTimeout = 800 * time.Millisecond
 	MaxComputeAuditLogs          = 10
 )
 
+// EngineSupportsVision reports whether the specified engine/model supports multimodal vision input.
+func EngineSupportsVision(engineID, model string) bool {
+	id := strings.ToLower(strings.TrimSpace(engineID))
+	switch id {
+	case "claude-cli", "gemini-cli":
+		return true
+	case "codex-cli":
+		return false
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"qwen2.5-vl",
+		"minicpm-v",
+		"gpt-4o",
+		"llava",
+		"gemma3",
+		"vision",
+		"claude",
+		"gemini",
+		"vl",
+	} {
+		if strings.Contains(m, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // ComputeEngineInfo aligns 1:1 with router-side ComputeEngineCapability JSON contract.
 type ComputeEngineInfo struct {
-	ID          string   `json:"id"`                     // claude-cli | codex-cli | gemini-cli | codebuddy-cli | ollama | lm-studio
+	ID          string   `json:"id"`                     // claude-cli | codex-cli | gemini-cli | codebuddy-cli | ollama | lm-studio | custom-*
 	Label       string   `json:"label"`                  // Human-readable engine name
-	Kind        string   `json:"kind"`                   // cli | local_http
+	Kind        string   `json:"kind"`                   // cli | local_http | custom_http
+	Tier        string   `json:"tier,omitempty"`         // strong | fast
 	Model       string   `json:"model,omitempty"`        // Default active model
-	Models      []string `json:"models,omitempty"`       // Available local models (Ollama / LM Studio)
-	Ready       bool     `json:"ready"`                  // True iff binary/endpoint + auth/model are ready
-	Installed   bool     `json:"installed"`              // True iff CLI binary or local service is reachable
+	Models      []string `json:"models,omitempty"`       // Available local models (Ollama / LM Studio / Custom)
+	Ready          bool     `json:"ready"`                  // True iff binary/endpoint + auth/model are ready
+	SupportsVision bool     `json:"supports_vision"`        // True iff engine/model supports vision input
+	Installed      bool     `json:"installed"`              // True iff CLI binary or local service is reachable
 	AuthReady   bool     `json:"auth_ready"`             // True iff official auth credentials / local models exist
 	CommandPath string   `json:"command_path,omitempty"` // Resolved CLI path or local HTTP endpoint
 	BinaryPath  string   `json:"binary_path,omitempty"`  // Resolved absolute CLI binary path for direct exec
+	APIKey      string   `json:"-"`                      // Optional Bearer key for custom local OpenAI endpoints (never serialized)
 	InstallCmd  string   `json:"install_cmd,omitempty"`  // Official CLI install command for one-click copy onboarding
 	LoginCmd    string   `json:"login_cmd,omitempty"`    // Official CLI interactive login command
 	Detail      string   `json:"detail,omitempty"`       // Single-line status summary for white-box table
@@ -112,12 +147,27 @@ type ComputeGatewayHeartbeatInfo struct {
 	TodayRequests     int64    `json:"gateway_today_requests,omitempty"`
 }
 
+// ComputeNodeOfflinePayload is sent to POST /api/ai-butler/compute-node/offline for 0s draining.
+type ComputeNodeOfflinePayload struct {
+	NodeID        string `json:"node_id"`
+	DeviceName    string `json:"device_name,omitempty"`
+	Version       string `json:"version,omitempty"`
+	Reason        string `json:"reason"`
+	OfflineReason string `json:"offline_reason,omitempty"`
+	Draining      bool   `json:"draining"`
+	Offline       bool   `json:"offline"`
+}
+
 // ComputeNodeHeartbeatPayload is sent to POST /api/ai-butler/compute-node/heartbeat.
 type ComputeNodeHeartbeatPayload struct {
 	NodeID                   string              `json:"node_id"`
 	DeviceName               string              `json:"device_name"`
 	Version                  string              `json:"version"`
 	Authorized               bool                `json:"authorized"`
+	ShareScope               string              `json:"share_scope,omitempty"`
+	Draining                 bool                `json:"draining,omitempty"`
+	Offline                  bool                `json:"offline,omitempty"`
+	OfflineReason            string              `json:"offline_reason,omitempty"`
 	PreferredEngine          string              `json:"preferred_engine"`
 	Engines                  []ComputeEngineInfo `json:"engines"`
 	GatewayEnabled           bool                `json:"gateway_enabled,omitempty"`
@@ -147,9 +197,12 @@ type ComputeBridgeStatus struct {
 	ScannedAt           string               `json:"scanned_at"`
 	NodeID              string               `json:"node_id"`
 	Authorized          bool                 `json:"authorized"`
+	ShareScope          string               `json:"share_scope"`
 	PreferredEngine     string               `json:"preferred_engine"`
 	Supported           bool                 `json:"supported"`
 	Connected           bool                 `json:"connected"`
+	Draining            bool                 `json:"draining,omitempty"`
+	DrainingReason      string               `json:"draining_reason,omitempty"`
 	RouterPreferDesktop bool                 `json:"router_prefer_desktop"`
 	LastHeartbeatAt     string               `json:"last_heartbeat_at,omitempty"`
 	LastError           string               `json:"last_error,omitempty"`
@@ -164,6 +217,7 @@ type ComputeScannerOptions struct {
 	Env             PathsEnv
 	OllamaBaseURL   string
 	LMStudioBaseURL string
+	CustomEndpoints []CustomLocalAIEndpoint
 	LookPathFn      func(file string) (string, error)
 	HTTPClient      *http.Client
 	ExtraEnv        map[string]string
@@ -220,9 +274,16 @@ func ScanComputeEnginesWithOptions(ctx context.Context, opts ComputeScannerOptio
 		}
 	}
 
-	out := make([]ComputeEngineInfo, 6)
+	var enabledCustom []CustomLocalAIEndpoint
+	for _, ep := range opts.CustomEndpoints {
+		if ep.Enabled {
+			enabledCustom = append(enabledCustom, ep)
+		}
+	}
+
+	out := make([]ComputeEngineInfo, 6+len(enabledCustom))
 	var wg sync.WaitGroup
-	wg.Add(6)
+	wg.Add(6 + len(enabledCustom))
 
 	go func() {
 		defer wg.Done()
@@ -248,6 +309,14 @@ func ScanComputeEnginesWithOptions(ctx context.Context, opts ComputeScannerOptio
 		defer wg.Done()
 		out[5] = probeLMStudioHTTP(ctx, opts)
 	}()
+	for i, ep := range enabledCustom {
+		idx := 6 + i
+		endpoint := ep
+		go func() {
+			defer wg.Done()
+			out[idx] = probeCustomOpenAIHTTP(ctx, endpoint, opts.HTTPClient)
+		}()
+	}
 
 	wg.Wait()
 	return out
@@ -436,10 +505,12 @@ func probeClaudeCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 		getEnvWithOverride(opts, "ANTHROPIC_API_KEY") != ""
 
 	info := ComputeEngineInfo{
-		ID:          "claude-cli",
-		Label:       "Claude Code (官方 CLI)",
-		Kind:        "cli",
-		Installed:   binPath != "",
+		ID:             "claude-cli",
+		Label:          "Claude Code (官方 CLI)",
+		Kind:           "cli",
+		Tier:           "strong",
+		SupportsVision: EngineSupportsVision("claude-cli", ""),
+		Installed:      binPath != "",
 		AuthReady:   authReady,
 		Ready:       binPath != "" && authReady,
 		CommandPath: binPath,
@@ -465,10 +536,12 @@ func probeCodexCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 	authReady := nonEmptyJSONFile(authFile) || getEnvWithOverride(opts, "OPENAI_API_KEY") != ""
 
 	info := ComputeEngineInfo{
-		ID:          "codex-cli",
-		Label:       "OpenAI Codex (官方 CLI)",
-		Kind:        "cli",
-		Installed:   binPath != "",
+		ID:             "codex-cli",
+		Label:          "OpenAI Codex (官方 CLI)",
+		Kind:           "cli",
+		Tier:           "strong",
+		SupportsVision: EngineSupportsVision("codex-cli", ""),
+		Installed:      binPath != "",
 		AuthReady:   authReady,
 		Ready:       binPath != "" && authReady,
 		CommandPath: binPath,
@@ -498,10 +571,12 @@ func probeGeminiCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 		getEnvWithOverride(opts, "GOOGLE_API_KEY") != ""
 
 	info := ComputeEngineInfo{
-		ID:          "gemini-cli",
-		Label:       "Gemini CLI (官方 CLI)",
-		Kind:        "cli",
-		Installed:   binPath != "",
+		ID:             "gemini-cli",
+		Label:          "Gemini CLI (官方 CLI)",
+		Kind:           "cli",
+		Tier:           "fast",
+		SupportsVision: EngineSupportsVision("gemini-cli", ""),
+		Installed:      binPath != "",
 		AuthReady:   authReady,
 		Ready:       binPath != "" && authReady,
 		CommandPath: binPath,
@@ -558,12 +633,14 @@ func probeCodeBuddyCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 	discoveredModels, defaultModel := discoverCodeBuddyModels(cfgDir, env.UserProfile)
 
 	info := ComputeEngineInfo{
-		ID:          "codebuddy-cli",
-		Label:       "CodeBuddy (官方 CLI)",
-		Kind:        "cli",
-		Model:       defaultModel,
-		Models:      discoveredModels,
-		Installed:   binPath != "",
+		ID:             "codebuddy-cli",
+		Label:          "CodeBuddy (官方 CLI)",
+		Kind:           "cli",
+		Tier:           "fast",
+		Model:          defaultModel,
+		Models:         discoveredModels,
+		SupportsVision: EngineSupportsVision("codebuddy-cli", defaultModel),
+		Installed:      binPath != "",
 		AuthReady:   authReady,
 		Ready:       binPath != "" && authReady,
 		CommandPath: binPath,
@@ -849,6 +926,7 @@ func probeOllamaHTTP(ctx context.Context, opts ComputeScannerOptions) ComputeEng
 		ID:          "ollama",
 		Label:       "Ollama (本地模型)",
 		Kind:        "local_http",
+		Tier:        "fast",
 		CommandPath: base,
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
@@ -884,6 +962,7 @@ func probeOllamaHTTP(ctx context.Context, opts ComputeScannerOptions) ComputeEng
 	}
 	if len(info.Models) > 0 {
 		info.Model = info.Models[0]
+		info.SupportsVision = EngineSupportsVision(info.ID, info.Model)
 		info.AuthReady = true
 		info.Ready = true
 		info.Detail = fmt.Sprintf("已就绪 · %d 个模型（默认 %s）", len(info.Models), info.Model)
@@ -899,6 +978,7 @@ func probeLMStudioHTTP(ctx context.Context, opts ComputeScannerOptions) ComputeE
 		ID:          "lm-studio",
 		Label:       "LM Studio (本地模型)",
 		Kind:        "local_http",
+		Tier:        "fast",
 		CommandPath: base,
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
@@ -934,11 +1014,118 @@ func probeLMStudioHTTP(ctx context.Context, opts ComputeScannerOptions) ComputeE
 	}
 	if len(info.Models) > 0 {
 		info.Model = info.Models[0]
+		info.SupportsVision = EngineSupportsVision(info.ID, info.Model)
 		info.AuthReady = true
 		info.Ready = true
 		info.Detail = fmt.Sprintf("已就绪 · %d 个模型（默认 %s）", len(info.Models), info.Model)
 	} else {
 		info.Detail = "LM Studio 服务已开启，但尚未加载模型"
+	}
+	return info
+}
+
+func customOpenAIEndpointURL(baseURL, suffix string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasSuffix(strings.ToLower(base), "/v1") {
+		return base + suffix
+	}
+	return base + "/v1" + suffix
+}
+
+func probeCustomOpenAIHTTP(ctx context.Context, ep CustomLocalAIEndpoint, client *http.Client) ComputeEngineInfo {
+	id := "custom-" + ep.ID
+	info := ComputeEngineInfo{
+		ID:          id,
+		Label:       ep.Name + " (本地 API)",
+		Kind:        "custom_http",
+		Tier:        NormalizeCustomAIEndpointTier(ep.Tier),
+		Model:       strings.TrimSpace(ep.Model),
+		CommandPath: ep.BaseURL,
+		APIKey:      ep.APIKey,
+	}
+	if client == nil {
+		client = &http.Client{
+			Timeout:   600 * time.Millisecond,
+			Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		}
+	}
+	// Clone client with redirect disabled to prevent 3xx SSRF/header-leak redirects.
+	noRedirClient := *client
+	noRedirClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	defer cancel()
+
+	modelsURL := customOpenAIEndpointURL(ep.BaseURL, "/models")
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, modelsURL, nil)
+	if err != nil {
+		info.Detail = "地址格式无效"
+		return info
+	}
+	if strings.TrimSpace(ep.APIKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(ep.APIKey))
+	}
+	resp, err := noRedirClient.Do(req)
+	if err != nil {
+		info.Detail = "本地端点暂不可达"
+		return info
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		info.Installed = true
+		info.Detail = fmt.Sprintf("鉴权失败 (HTTP %d)，请检查 API Key", resp.StatusCode)
+		return info
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Some OpenAI-compatible servers omit /v1/models; if a model is explicitly configured, treat as reachable when HTTP responds.
+		if info.Model != "" && resp.StatusCode == http.StatusNotFound {
+			info.Installed = true
+			info.AuthReady = true
+			info.Ready = true
+			info.SupportsVision = EngineSupportsVision(info.ID, info.Model)
+			info.Models = []string{info.Model}
+			info.Detail = fmt.Sprintf("已配置端点（默认模型 %s）", info.Model)
+			return info
+		}
+		info.Installed = true
+		info.Detail = fmt.Sprintf("端点响应异常 (HTTP %d)", resp.StatusCode)
+		return info
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+	info.Installed = true
+	for _, m := range parsed.Data {
+		if mid := strings.TrimSpace(m.ID); mid != "" {
+			info.Models = append(info.Models, mid)
+		}
+	}
+	if info.Model == "" && len(info.Models) > 0 {
+		info.Model = info.Models[0]
+	} else if info.Model != "" {
+		found := false
+		for _, m := range info.Models {
+			if strings.EqualFold(m, info.Model) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			info.Models = append([]string{info.Model}, info.Models...)
+		}
+	}
+	if info.Model != "" {
+		info.SupportsVision = EngineSupportsVision(info.ID, info.Model)
+		info.AuthReady = true
+		info.Ready = true
+		info.Detail = fmt.Sprintf("已就绪 · %d 个模型（默认 %s）", len(info.Models), info.Model)
+	} else {
+		info.Detail = "端点已连通，请填写默认模型名称"
 	}
 	return info
 }
@@ -1114,14 +1301,18 @@ func ExecuteComputeJob(ctx context.Context, nodeID string, job ComputeJobPayload
 		cbArgs := append(buildCodeBuddyCLIArgs(chosenModel), "--max-turns", "1", "--tools", "")
 		content, err = runNonInteractiveCLIInDir(execCtx, cbBin, cbArgs, cbPrompt, GetCodeBuddySandboxDir())
 		if err != nil && execCtx.Err() == nil && isCodeBuddyStructuredFlagError(err) {
-			content, err = runNonInteractiveCLIInDir(execCtx, cbBin, buildCodeBuddyCLIArgs(chosenModel), cbPrompt, GetCodeBuddySandboxDir())
+			err = fmt.Errorf("codebuddy-cli 在无工具隔离模式下不支持 --tools \"\" 参数，安全护栏已拒绝降级执行（fail-closed）：%w", err)
 		}
 	case "ollama":
 		content, err = runOllamaChat(execCtx, engine.CommandPath, chosenModel, buildJobChatMessages(job), httpClient)
 	case "lm-studio":
 		content, err = runLMStudioChat(execCtx, engine.CommandPath, chosenModel, buildJobChatMessages(job), httpClient)
 	default:
-		err = fmt.Errorf("不支持的推理引擎 %s", engine.ID)
+		if engine.Kind == "custom_http" || strings.HasPrefix(strings.ToLower(engine.ID), "custom-") {
+			content, _, err = runCustomOpenAIChat(execCtx, engine.CommandPath, engine.APIKey, chosenModel, buildJobChatMessages(job), httpClient)
+		} else {
+			err = fmt.Errorf("不支持的推理引擎 %s", engine.ID)
+		}
 	}
 
 	res.DurationMs = time.Since(start).Milliseconds()
@@ -1271,6 +1462,67 @@ func runLMStudioChat(ctx context.Context, baseURL, model string, msgs []ComputeC
 	return "", fmt.Errorf("LM Studio 未返回 choices")
 }
 
+// runCustomOpenAIChat calls any local OpenAI-compatible /v1/chat/completions endpoint
+// with Proxy: nil strictly enforced to prevent OS proxy loopbacks.
+func runCustomOpenAIChat(ctx context.Context, baseURL, apiKey, model string, msgs []ComputeChatMessage, client *http.Client) (string, ClaudeTokenUsage, error) {
+	if strings.TrimSpace(model) == "" {
+		return "", ClaudeTokenUsage{}, fmt.Errorf("自定义本地 API 未指定可用模型")
+	}
+	if client == nil {
+		client = &http.Client{Transport: &http.Transport{Proxy: nil}}
+	}
+	noRedirClient := *client
+	noRedirClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	payload := map[string]any{
+		"model":    model,
+		"messages": msgs,
+		"stream":   false,
+	}
+	b, _ := json.Marshal(payload)
+	chatURL := customOpenAIEndpointURL(baseURL, "/chat/completions")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatURL, bytes.NewReader(b))
+	if err != nil {
+		return "", ClaudeTokenUsage{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if strings.TrimSpace(apiKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
+	}
+	resp, err := noRedirClient.Do(req)
+	if err != nil {
+		return "", ClaudeTokenUsage{}, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", ClaudeTokenUsage{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, summarizeSingleLine(string(raw), 140))
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", ClaudeTokenUsage{}, err
+	}
+	usage := ClaudeTokenUsage{
+		InputTokens:  parsed.Usage.PromptTokens,
+		OutputTokens: parsed.Usage.CompletionTokens,
+	}
+	if len(parsed.Choices) > 0 {
+		return strings.TrimSpace(parsed.Choices[0].Message.Content), usage, nil
+	}
+	return "", usage, fmt.Errorf("自定义本地 API 未返回 choices")
+}
+
 // ComputeBridgeManager manages engine scanning, white-box authorization state,
 // outbound router heartbeat + long-poll job execution, and the 10-entry audit ring buffer.
 type ComputeBridgeManager struct {
@@ -1287,11 +1539,15 @@ type ComputeBridgeManager struct {
 	creds               *PairingCache
 	clientOverride      *RouterClient
 	getConfig           func() (authorized bool, preferredEngine string)
+	getShareScope       func() string
 	getGatewayInfo      func(engines []ComputeEngineInfo) ComputeGatewayHeartbeatInfo
 	engines             []ComputeEngineInfo
 	scannedAt           string
 	supported           bool
 	connected           bool
+	draining            bool
+	drainingReason      string
+	drainingAt          time.Time
 	routerPreferDesktop bool
 	lastHeartbeatAt     string
 	lastError           string
@@ -1328,6 +1584,126 @@ func (m *ComputeBridgeManager) SetGatewayInfoProvider(fn func(engines []ComputeE
 	m.mu.Unlock()
 }
 
+func (m *ComputeBridgeManager) SetShareScopeProvider(fn func() string) {
+	m.mu.Lock()
+	m.getShareScope = fn
+	m.mu.Unlock()
+}
+
+func (m *ComputeBridgeManager) effectiveShareScope(auth bool) string {
+	m.mu.Lock()
+	fn := m.getShareScope
+	m.mu.Unlock()
+	if fn != nil {
+		return NormalizeComputeShareScope(fn(), auth)
+	}
+	return NormalizeComputeShareScope("", auth)
+}
+
+func (m *ComputeBridgeManager) SetCustomEndpoints(list []CustomLocalAIEndpoint) {
+	norm := NormalizeCustomLocalAIEndpoints(list)
+	m.mu.Lock()
+	m.scannerOpts.CustomEndpoints = norm
+	m.mu.Unlock()
+}
+
+func (m *ComputeBridgeManager) TriggerHeartbeatNow() {
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// NotifyPowerDraining immediately notifies the paired router that this desktop node is
+// suspending or shutting down (draining: true, offline: true) so the router can fail over
+// to its lightweight API in 0 seconds instead of waiting for heartbeat TTL expiry.
+func (m *ComputeBridgeManager) NotifyPowerDraining(ctx context.Context, reason string) error {
+	r := strings.TrimSpace(reason)
+	if r == "" {
+		r = "suspend"
+	}
+	m.mu.Lock()
+	// Idempotent deduplication: avoid double-blocking when WM_QUERYENDSESSION and app shutdown fire back-to-back.
+	if m.draining && time.Since(m.drainingAt) < 5*time.Second {
+		m.mu.Unlock()
+		return nil
+	}
+	m.draining = true
+	m.drainingReason = r
+	m.drainingAt = time.Now()
+	var creds *PairingCache
+	if m.creds != nil {
+		cp := *m.creds
+		creds = &cp
+	}
+	override := m.clientOverride
+	engines := make([]ComputeEngineInfo, len(m.engines))
+	copy(engines, m.engines)
+	m.mu.Unlock()
+
+	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
+		return nil
+	}
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	rc := m.routerClient(*creds, override)
+
+	// Priority 1: call dedicated POST /api/ai-butler/compute-node/offline with bounded 800ms timeout.
+	offlineURL := rc.baseURL() + "/api/ai-butler/compute-node/offline"
+	offlinePayload := ComputeNodeOfflinePayload{
+		NodeID:        m.nodeID,
+		DeviceName:    m.deviceName,
+		Version:       AppVersion,
+		Reason:        r,
+		OfflineReason: r,
+		Draining:      true,
+		Offline:       true,
+	}
+	offlineCtx, offlineCancel := context.WithTimeout(baseCtx, DefaultComputeOfflineTimeout)
+	_, _, _, err := rc.doJSON(offlineCtx, http.MethodPost, offlineURL, creds.McpToken, offlinePayload, DefaultComputeOfflineTimeout)
+	offlineCancel()
+	if err == nil {
+		return nil
+	}
+	// Compatibility fallback for older routers that return HTTP 404 or 405 on /offline.
+	if !IsHTTPStatus(err, http.StatusNotFound) && !IsHTTPStatus(err, http.StatusMethodNotAllowed) {
+		return err
+	}
+
+	hbURL := rc.baseURL() + "/api/ai-butler/compute-node/heartbeat"
+	hbPayload := ComputeNodeHeartbeatPayload{
+		NodeID:        m.nodeID,
+		DeviceName:    m.deviceName,
+		Version:       AppVersion,
+		Authorized:    false,
+		ShareScope:    m.effectiveShareScope(false),
+		Draining:      true,
+		Offline:       true,
+		OfflineReason: r,
+		Engines:       engines,
+	}
+	fbCtx, fbCancel := context.WithTimeout(baseCtx, DefaultComputeOfflineTimeout)
+	_, _, _, fbErr := rc.doJSON(fbCtx, http.MethodPost, hbURL, creds.McpToken, hbPayload, DefaultComputeOfflineTimeout)
+	fbCancel()
+	if fbErr != nil && IsHTTPStatus(fbErr, http.StatusNotFound) {
+		return nil
+	}
+	return fbErr
+}
+
+// NotifyPowerResumed clears the draining flag after OS wake (or cancelled shutdown) and immediately triggers a fresh heartbeat.
+func (m *ComputeBridgeManager) NotifyPowerResumed() {
+	m.mu.Lock()
+	m.draining = false
+	m.drainingReason = ""
+	m.drainingAt = time.Time{}
+	m.mu.Unlock()
+	m.TriggerHeartbeatNow()
+	m.NotifyConfigChanged()
+}
+
 func (m *ComputeBridgeManager) RefreshEngines(ctx context.Context) []ComputeEngineInfo {
 	m.mu.Lock()
 	opts := m.scannerOpts
@@ -1355,6 +1731,7 @@ func (m *ComputeBridgeManager) Status(ctx context.Context, rescan bool) ComputeB
 	if m.getConfig != nil {
 		auth, pref = m.getConfig()
 	}
+	shareScope := m.effectiveShareScope(auth)
 	pref = NormalizePreferredComputeEngine(pref)
 
 	m.mu.Lock()
@@ -1375,9 +1752,12 @@ func (m *ComputeBridgeManager) Status(ctx context.Context, rescan bool) ComputeB
 		ScannedAt:           m.scannedAt,
 		NodeID:              m.nodeID,
 		Authorized:          auth,
+		ShareScope:          shareScope,
 		PreferredEngine:     pref,
 		Supported:           m.supported,
 		Connected:           m.connected,
+		Draining:            m.draining,
+		DrainingReason:      m.drainingReason,
 		RouterPreferDesktop: m.routerPreferDesktop,
 		LastHeartbeatAt:     m.lastHeartbeatAt,
 		LastError:           m.lastError,
@@ -1512,11 +1892,23 @@ func (m *ComputeBridgeManager) SendHeartbeatOnce(ctx context.Context, creds Pair
 	if strings.TrimSpace(creds.McpToken) == "" {
 		return nil
 	}
+	m.mu.Lock()
+	draining := m.draining
+	m.mu.Unlock()
+	if draining {
+		return nil
+	}
 	engines := m.RefreshEngines(ctx)
+	for i := range engines {
+		if !engines[i].SupportsVision {
+			engines[i].SupportsVision = EngineSupportsVision(engines[i].ID, engines[i].Model)
+		}
+	}
 	auth, pref := false, DefaultPreferredComputeEngine
 	if m.getConfig != nil {
 		auth, pref = m.getConfig()
 	}
+	shareScope := m.effectiveShareScope(auth)
 	pref = NormalizePreferredComputeEngine(pref)
 	wirePref := pref
 	if wirePref == DefaultPreferredComputeEngine {
@@ -1530,6 +1922,7 @@ func (m *ComputeBridgeManager) SendHeartbeatOnce(ctx context.Context, creds Pair
 		DeviceName:      m.deviceName,
 		Version:         AppVersion,
 		Authorized:      auth,
+		ShareScope:      shareScope,
 		PreferredEngine: wirePref,
 		Engines:         engines,
 	}
@@ -1564,6 +1957,15 @@ func (m *ComputeBridgeManager) SendHeartbeatOnce(ctx context.Context, creds Pair
 			}
 		}
 	}
+
+	// Re-check draining right before sending online heartbeat to prevent TOCTOU overwrite
+	// if OS suspend fired during RefreshEngines.
+	m.mu.Lock()
+	if m.draining {
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
 
 	parsed, _, _, err := rc.doJSON(ctx, http.MethodPost, hbURL, creds.McpToken, payload, 6*time.Second)
 	if err != nil {
@@ -1718,8 +2120,8 @@ func (m *ComputeBridgeManager) RunSelfTest(ctx context.Context, engineOverride s
 		JobID:           fmt.Sprintf("selftest-%d", time.Now().UnixMilli()),
 		TimeoutMs:       25000,
 		PreferredEngine: pref,
-		SystemPrompt:    "你是成蹊电脑助手本地算力协处理器自测探针，请用一句话简短确认推理链路正常。",
-		Prompt:          "请用不超过 20 个字回复：成蹊本地算力协处理自测通过。",
+		SystemPrompt:    "你是 AI 电脑助手本地算力协处理器自测探针，请用一句话简短确认推理链路正常。",
+		Prompt:          "请用不超过 20 个字回复：本地算力协处理自测通过。",
 	}
 	inferHTTP := &http.Client{
 		Timeout:   30 * time.Second,

@@ -105,6 +105,17 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/desktop/feed", wp.handleDesktopFeed)
 	mux.HandleFunc("/api/desktop/action", wp.handleDesktopAction)
 	mux.HandleFunc("/api/desktop/dnd", wp.handleDesktopDND)
+	mux.HandleFunc("/api/desktop/v1/primitives", wp.handleDesktopV1Primitives)
+	mux.HandleFunc("/api/desktop/v1/openai-tools", wp.handleDesktopV1OpenAITools)
+	mux.HandleFunc("/api/desktop/v1/execute", wp.handleDesktopV1Execute)
+	mux.HandleFunc("/api/desktop/v1/workspaces", wp.handleDesktopV1Workspaces)
+	mux.HandleFunc("/api/desktop/v1/approvals", wp.handleDesktopV1Approvals)
+	mux.HandleFunc("/api/desktop/v1/approvals/decide", wp.handleDesktopV1ApprovalsDecide)
+	mux.HandleFunc("/api/desktop/v1/snapshots", wp.handleDesktopV1Snapshots)
+	mux.HandleFunc("/api/desktop/v1/snapshots/rollback", wp.handleDesktopV1SnapshotsRollback)
+	mux.HandleFunc("/api/desktop/v1/guard/status", wp.handleDesktopV1GuardStatus)
+	mux.HandleFunc("/api/desktop/v1/guard/config", wp.handleDesktopV1GuardConfig)
+	mux.HandleFunc("/mcp/local", wp.handleMCPLocal)
 	mux.HandleFunc("/api/compute/status", wp.handleComputeStatus)
 	mux.HandleFunc("/api/compute/config", wp.handleComputeConfig)
 	mux.HandleFunc("/api/compute/selftest", wp.handleComputeSelfTest)
@@ -112,6 +123,11 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/compute-gateway/status", wp.handleComputeGatewayStatus)
 	mux.HandleFunc("/api/compute-gateway/config", wp.handleComputeGatewayConfig)
 	mux.HandleFunc("/api/compute-gateway/reset-token", wp.handleComputeGatewayResetToken)
+	mux.HandleFunc("/api/ai-pool/status", wp.handleAIPoolStatus)
+	mux.HandleFunc("/api/ai-pool/custom-endpoints", wp.handleAIPoolCustomEndpoints)
+	mux.HandleFunc("/api/autopilot/status", wp.handleAutopilotStatus)
+	mux.HandleFunc("/api/autopilot/diagnose", wp.handleAutopilotDiagnose)
+	mux.HandleFunc("/api/autopilot/fix", wp.handleAutopilotFix)
 	mux.HandleFunc("/api/preflight/status", wp.handlePreflightStatus)
 	mux.HandleFunc("/api/preflight/config", wp.handlePreflightConfig)
 	mux.HandleFunc("/api/preflight/check", wp.handlePreflightCheck)
@@ -205,12 +221,45 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/synergy/clipboard/pull", wp.handleSynergyClipboardPull)
 	mux.HandleFunc("/api/synergy/wol/wake", wp.handleSynergyWolWake)
 	mux.HandleFunc("/api/synergy/quickdrop/upload", wp.handleSynergyQuickDropUpload)
+	mux.HandleFunc("/api/intent/plan", wp.handleIntentPlan)
+	mux.HandleFunc("/api/intent/quick-recipes", wp.handleIntentQuickRecipes)
+	mux.HandleFunc("/api/intent/quick-recipes/run", wp.handleIntentQuickRecipeRun)
+	mux.HandleFunc("/api/sandbox/offload", wp.handleSandboxOffload)
+	mux.HandleFunc("/api/sandbox/run", wp.handleSandboxRun)
+	mux.HandleFunc("/api/ext/inherit-trust", wp.handleExtInheritTrust)
+	mux.HandleFunc("/api/ext/trust/pending", wp.handleExtTrustPending)
+	mux.HandleFunc("/api/ext/trust/decide", wp.handleExtTrustDecide)
+	mux.HandleFunc("/api/handoff/local", wp.handleHandoffLocal)
+	mux.HandleFunc("/api/handoff/status", wp.handleHandoffStatus)
+	mux.HandleFunc("/api/capabilities/recipes", wp.handleCapabilitiesRecipes)
+	mux.HandleFunc("/api/capabilities/samples", wp.handleCapabilitiesSamples)
+	mux.HandleFunc("/api/capabilities/health", wp.handleCapabilitiesHealth)
+	mux.HandleFunc("/api/distiller/rules", wp.handleDistillerRules)
+	mux.HandleFunc("/api/hotkey/status", wp.handleHotkeyStatus)
+	mux.HandleFunc("/api/hotkey/config", wp.handleHotkeyConfig)
+	mux.HandleFunc("/api/onboarding/status", wp.handleOnboardingStatus)
+	mux.HandleFunc("/api/onboarding/scan", wp.handleOnboardingScan)
+	mux.HandleFunc("/api/onboarding/align", wp.handleOnboardingAlign)
+	mux.HandleFunc("/api/onboarding/dismiss", wp.handleOnboardingDismiss)
+	mux.HandleFunc("/api/value-stats", wp.handleValueStats)
+	mux.HandleFunc("/api/profile/roam/export", wp.handleProfileRoamExport)
+	mux.HandleFunc("/api/profile/roam/backup", wp.handleProfileRoamBackup)
+	mux.HandleFunc("/api/profile/roam/restore", wp.handleProfileRoamRestore)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Global write-request guard: enforce loopback RemoteAddr, loopback Host (anti-DNS-rebinding),
 		// and exact same-origin check when Origin header is present.
+		// For /api/desktop/v1/* and /mcp/local, also allow local loopback clients carrying a valid Bearer token
+		// while strictly rejecting non-loopback or cross-site malicious Origin.
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			if !wp.requireLocalControlOrigin(w, r) {
+			if r.URL.Path == "/api/ext/inherit-trust" || r.URL.Path == "/api/handoff/local" {
+				// Delegated to strict loopback + official browser extension Origin / Bearer Token
+				// guards inside handleExtInheritTrust / handleHandoffLocal.
+			} else if isDesktopOpenAPIPath(r.URL.Path) {
+				if !wp.requireDesktopAPIAuth(w, r) {
+					return
+				}
+			} else if !wp.requireLocalControlOrigin(w, r) {
 				return
 			}
 		}
@@ -550,6 +599,7 @@ func (wp *WebPanelServer) handleComputeConfig(w http.ResponseWriter, r *http.Req
 	var req struct {
 		Authorized      *bool   `json:"authorized"`
 		PreferredEngine *string `json:"preferred_engine"`
+		ShareScope      *string `json:"share_scope"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
@@ -557,9 +607,10 @@ func (wp *WebPanelServer) handleComputeConfig(w http.ResponseWriter, r *http.Req
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
-	st := wp.app.SetComputeConfig(ctx, req.Authorized, req.PreferredEngine)
+	st := wp.app.SetComputeConfigWithScope(ctx, req.Authorized, req.PreferredEngine, req.ShareScope)
 	gwSt := wp.app.GetComputeGatewayStatus(ctx)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "gateway_status": gwSt})
+	poolSt := wp.app.GetLocalAIPoolStatus(ctx, false)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "gateway_status": gwSt, "pool": poolSt})
 }
 
 func (wp *WebPanelServer) handleComputeSelfTest(w http.ResponseWriter, r *http.Request) {
@@ -1082,6 +1133,150 @@ func (wp *WebPanelServer) handleAntiRiskCleanHosts(w http.ResponseWriter, r *htt
 		"message": res.Message,
 		"result":  res,
 		"alerts":  wp.app.GetAntiRiskAlerts(),
+	})
+}
+
+func (wp *WebPanelServer) handleAIPoolStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	rescan := r.URL.Query().Get("rescan") == "1" || r.URL.Query().Get("rescan") == "true"
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	st := wp.app.GetLocalAIPoolStatus(ctx, rescan)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"pool": st,
+	})
+}
+
+func (wp *WebPanelServer) handleAIPoolCustomEndpoints(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
+	}
+	var req struct {
+		Action   string `json:"action"` // "upsert" | "delete" | "replace"
+		ID       string `json:"id"`
+		Endpoint *struct {
+			ID      string `json:"id"`
+			Name    string `json:"name"`
+			BaseURL string `json:"base_url"`
+			APIKey  string `json:"api_key,omitempty"`
+			Model   string `json:"model,omitempty"`
+			Tier    string `json:"tier,omitempty"`
+			Enabled *bool  `json:"enabled,omitempty"`
+		} `json:"endpoint"`
+		Endpoints []CustomLocalAIEndpoint `json:"endpoints"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+
+	var (
+		st  LocalAIPoolStatus
+		err error
+	)
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "delete":
+		st, err = wp.app.DeleteCustomAIEndpoint(ctx, req.ID)
+	case "replace":
+		st, err = wp.app.SaveCustomAIEndpoints(ctx, req.Endpoints)
+	default:
+		if req.Endpoint == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "endpoint is required"})
+			return
+		}
+		enabled := true
+		if req.Endpoint.Enabled != nil {
+			enabled = *req.Endpoint.Enabled
+		}
+		ep := CustomLocalAIEndpoint{
+			ID:      req.Endpoint.ID,
+			Name:    req.Endpoint.Name,
+			BaseURL: req.Endpoint.BaseURL,
+			APIKey:  req.Endpoint.APIKey,
+			Model:   req.Endpoint.Model,
+			Tier:    req.Endpoint.Tier,
+			Enabled: enabled,
+		}
+		st, err = wp.app.UpsertCustomAIEndpoint(ctx, ep)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "pool": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"pool": st,
+	})
+}
+
+func (wp *WebPanelServer) handleAutopilotStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	st := wp.app.GetAutopilotStatus()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"autopilot": st,
+	})
+}
+
+func (wp *WebPanelServer) handleAutopilotDiagnose(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
+	}
+	var req struct {
+		AutoFix bool   `json:"auto_fix"`
+		Trigger string `json:"trigger"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res := wp.app.RunAutopilotDiagnosis(ctx, firstNonEmptyStr(req.Trigger, "manual"), req.AutoFix)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        res.OK,
+		"result":    res,
+		"autopilot": wp.app.GetAutopilotStatus(),
+	})
+}
+
+func (wp *WebPanelServer) handleAutopilotFix(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
+	}
+	var req struct {
+		Actions []string `json:"actions"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res := wp.app.RunAutopilotFix(ctx, req.Actions)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        res.OK,
+		"result":    res,
+		"autopilot": wp.app.GetAutopilotStatus(),
 	})
 }
 

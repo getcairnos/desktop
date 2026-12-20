@@ -396,6 +396,7 @@ type ComputeGatewayServer struct {
 	onAudit        func(rec ComputeAuditRecord)
 	httpClient     *http.Client
 	sessionCache   *claudeSessionCache
+	quotaGuard     *LocalAIPool
 
 	listener                   net.Listener
 	server                     *http.Server
@@ -449,7 +450,10 @@ func NewComputeGatewayServer(
 		onAudit:        onAudit,
 		httpClient: &http.Client{
 			Transport: &http.Transport{
-				Proxy: nil, // Strict direct localhost forwarding for Ollama / LM Studio
+				Proxy: nil, // Strict direct localhost forwarding for Ollama / LM Studio / Custom local API
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
 			},
 		},
 		sessionCache:      newClaudeSessionCache(DefaultClaudeSessionCacheMaxEntries, DefaultClaudeSessionCacheTTL),
@@ -602,6 +606,14 @@ func cloneRouterTokensMap(in map[string]string) map[string]string {
 func (s *ComputeGatewayServer) SetRouterTokens(tokens map[string]string) {
 	s.mu.Lock()
 	s.cfg.RouterTokens = cloneRouterTokensMap(tokens)
+	s.mu.Unlock()
+}
+
+// SetQuotaPool binds an optional LocalAIPool quota guard so external sharing requests respect
+// daily soft limits and gracefully yield back to the router lightweight API.
+func (s *ComputeGatewayServer) SetQuotaPool(p *LocalAIPool) {
+	s.mu.Lock()
+	s.quotaGuard = p
 	s.mu.Unlock()
 }
 
@@ -979,7 +991,7 @@ func (s *ComputeGatewayServer) buildHandler() http.Handler {
 func (s *ComputeGatewayServer) withCORS(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Cairn-CLI-Mode, X-Cairn-Runner-Mode, X-Cairn-Untrusted-Web-Data")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -1114,10 +1126,19 @@ func buildOpenAIModelList(engines []ComputeEngineInfo) []openAIModelObject {
 			for _, m := range e.Models {
 				add("lm-studio:"+m, "lm-studio")
 			}
+		default:
+			if e.Kind == "custom_http" || strings.HasPrefix(strings.ToLower(e.ID), "custom-") {
+				add(e.ID, "custom-local-api")
+				for _, m := range e.Models {
+					add(e.ID+":"+m, "custom-local-api")
+				}
+			}
 		}
 	}
 	if readyCount > 0 {
 		add("cairn-auto", "cairn-host-helper")
+		add("cairn-fast", "cairn-host-helper")
+		add("cairn-strong", "cairn-host-helper")
 		add("auto", "cairn-host-helper")
 	}
 	return out
@@ -1151,13 +1172,16 @@ type openAIStreamOptions struct {
 }
 
 type openAIChatRequest struct {
-	Model           string               `json:"model"`
-	Messages        []openAIChatMessage  `json:"messages"`
-	Stream          bool                 `json:"stream"`
-	StreamOptions   *openAIStreamOptions `json:"stream_options,omitempty"`
-	ReasoningEffort string               `json:"reasoning_effort,omitempty"`
-	Tools           []openAIToolDef      `json:"tools,omitempty"`
-	ToolChoice      any                  `json:"tool_choice,omitempty"`
+	Model               string               `json:"model"`
+	Messages            []openAIChatMessage  `json:"messages"`
+	Stream              bool                 `json:"stream"`
+	StreamOptions       *openAIStreamOptions `json:"stream_options,omitempty"`
+	ReasoningEffort     string               `json:"reasoning_effort,omitempty"`
+	Tools               []openAIToolDef      `json:"tools,omitempty"`
+	ToolChoice          any                  `json:"tool_choice,omitempty"`
+	CLIMode             string               `json:"cli_mode,omitempty"`
+	RunnerMode          string               `json:"runner_mode,omitempty"`
+	HasUntrustedWebData bool                 `json:"has_untrusted_web_data,omitempty"`
 }
 
 // normalizeClaudeEffort maps OpenAI reasoning_effort values to official Claude CLI --effort levels.
@@ -1342,6 +1366,17 @@ func resolveGatewayModelRoute(requestedModel string, engines []ComputeEngineInfo
 				sub = e.Model
 			}
 			return gatewayModelRoute{Engine: e, LocalModel: sub, ResponseModel: req}, nil
+		default:
+			if strings.HasPrefix(prefix, "custom-") {
+				e, err := requireReady(prefix)
+				if err != nil {
+					return gatewayModelRoute{}, err
+				}
+				if sub == "" {
+					sub = e.Model
+				}
+				return gatewayModelRoute{Engine: e, LocalModel: sub, ResponseModel: req}, nil
+			}
 		}
 	}
 
@@ -1424,6 +1459,11 @@ func resolveGatewayModelRoute(requestedModel string, engines []ComputeEngineInfo
 		}
 		return gatewayModelRoute{Engine: e, LocalModel: e.Model, ResponseModel: req}, nil
 	}
+	if strings.HasPrefix(lower, "custom-") {
+		if e, ok := byID[lower]; ok && e.Ready {
+			return gatewayModelRoute{Engine: e, LocalModel: e.Model, ResponseModel: req}, nil
+		}
+	}
 	if strings.HasPrefix(lower, "codebuddy-") {
 		e, err := requireReady("codebuddy-cli")
 		if err != nil {
@@ -1451,19 +1491,43 @@ func resolveGatewayModelRoute(requestedModel string, engines []ComputeEngineInfo
 		}
 	}
 
-	// 5. Auto / empty / cairn-auto -> deterministic priority
-	if lower == "" || lower == "auto" || lower == "cairn-auto" {
-		for _, id := range []string{"claude-cli", "codex-cli", "gemini-cli", "codebuddy-cli", "ollama", "lm-studio"} {
+	// 5. Auto / tier aliases (cairn-auto / cairn-fast / cairn-strong) -> deterministic priority
+	if lower == "" || lower == "auto" || lower == "cairn-auto" || lower == "fast" || lower == "cairn-fast" || lower == "strong" || lower == "cairn-strong" {
+		order := []string{"claude-cli", "codex-cli", "gemini-cli", "codebuddy-cli", "ollama", "lm-studio"}
+		if lower == "fast" || lower == "cairn-fast" {
+			order = []string{"codebuddy-cli", "gemini-cli", "claude-cli", "codex-cli", "ollama", "lm-studio"}
+		}
+		for _, id := range order {
 			if e, ok := byID[id]; ok && e.Ready {
 				respModel := id
+				cliArg := ""
 				if id == "claude-cli" {
 					respModel = "claude-code"
+					if lower == "fast" || lower == "cairn-fast" {
+						cliArg = "haiku"
+					}
 				}
 				return gatewayModelRoute{
 					Engine:        e,
+					CLIModelArg:   cliArg,
 					LocalModel:    e.Model,
 					ResponseModel: respModel,
 				}, nil
+			}
+		}
+		// Prefer custom endpoints matching requested tier before falling back to readyList[0]
+		wantTier := ""
+		if lower == "fast" || lower == "cairn-fast" {
+			wantTier = LocalAITierFast
+		} else if lower == "strong" || lower == "cairn-strong" {
+			wantTier = LocalAITierStrong
+		}
+		if wantTier != "" {
+			for _, e := range readyList {
+				if (e.Kind == "custom_http" || strings.HasPrefix(strings.ToLower(e.ID), "custom-")) &&
+					NormalizeCustomAIEndpointTier(e.Tier) == wantTier {
+					return gatewayModelRoute{Engine: e, LocalModel: e.Model, ResponseModel: e.ID}, nil
+				}
 			}
 		}
 		e := readyList[0]
@@ -2005,6 +2069,28 @@ func (s *ComputeGatewayServer) handleChatCompletions(w http.ResponseWriter, r *h
 		routerID = "default"
 	}
 
+	// Host-first subscription quota soft-limit guard for external sharing requests
+	s.mu.Lock()
+	qg := s.quotaGuard
+	s.mu.Unlock()
+	if qg != nil {
+		if allowed, reason := qg.CheckExternalShareAllowed(); !allowed {
+			w.Header().Set("X-Cairn-Quota-Yielded", "1")
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"quota_yielded": true,
+				"fallback_hint": "router_lightweight_api",
+				"error": map[string]any{
+					"message": reason,
+					"type":    "rate_limit_error",
+					"code":    "quota_yielded",
+				},
+			})
+			s.recordRouterRequest(routerID, clientIP, http.StatusTooManyRequests, false)
+			s.recordAudit(clientIP, "", "quota_guard", false, http.StatusTooManyRequests, time.Since(start).Milliseconds(), false, "", "", reason)
+			return
+		}
+	}
+
 	// Concurrency semaphore with optional bounded queueing
 	releaseSlot, disableTools, sessionCacheEnabled, timeout, _, _, slotErr := s.acquireConcurrencySlot(r.Context())
 	if slotErr != nil {
@@ -2034,11 +2120,33 @@ func (s *ComputeGatewayServer) handleChatCompletions(w http.ResponseWriter, r *h
 		return
 	}
 
+	// ADR-045: Enforce dual-mode CLI safety boundary before any model routing or process spawn.
+	rawCLIMode := firstNonEmptyStr(req.CLIMode, r.Header.Get("X-Cairn-CLI-Mode"))
+	rawRunnerMode := firstNonEmptyStr(req.RunnerMode, r.Header.Get("X-Cairn-Runner-Mode"))
+	untrustedHdr := strings.TrimSpace(r.Header.Get("X-Cairn-Untrusted-Web-Data"))
+	hasUntrustedWebData := req.HasUntrustedWebData || strings.EqualFold(untrustedHdr, "true") || untrustedHdr == "1"
+	cliMode := NormalizeCLIMode(rawCLIMode)
+	if accessErr := ValidateCLIModeAccess(cliMode, rawRunnerMode, r.RemoteAddr); accessErr != nil {
+		writeOpenAIError(w, http.StatusForbidden, "permission_error", "cli_mode_forbidden", accessErr.Error())
+		s.recordRouterRequest(routerID, clientIP, http.StatusForbidden, false)
+		s.recordAudit(clientIP, req.Model, "cli_safety_guard", req.Stream, http.StatusForbidden, time.Since(start).Milliseconds(), false, "", "", accessErr.Error())
+		return
+	}
+	// Physically lock disableTools=true in inference_only mode or whenever untrusted web data is present.
+	disableTools = ResolveEffectiveDisableTools(cliMode, disableTools, hasUntrustedWebData)
+
 	msgs := parseOpenAIChatMessages(req.Messages)
 	if len(msgs) == 0 {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "empty_messages", "messages must contain at least one non-empty text message.")
 		s.recordAudit(clientIP, req.Model, "none", req.Stream, http.StatusBadRequest, time.Since(start).Milliseconds(), false, "", "", "empty messages")
 		return
+	}
+	if hasUntrustedWebData {
+		for i := range msgs {
+			if msgs[i].Role == "user" || msgs[i].Role == "" {
+				msgs[i].Content = WrapUntrustedWebData(msgs[i].Content)
+			}
+		}
 	}
 
 	lastPrompt := msgs[len(msgs)-1].Content
@@ -2047,7 +2155,23 @@ func (s *ComputeGatewayServer) handleChatCompletions(w http.ResponseWriter, r *h
 	if s.getEngines != nil {
 		engines = s.getEngines(r.Context())
 	}
-	route, err := resolveGatewayModelRoute(req.Model, engines)
+	// For auto / tier requests, filter out engines currently in 429 cooldown so traffic
+	// seamlessly fails over to the next healthy engine in the pool.
+	reqLower := strings.ToLower(strings.TrimSpace(req.Model))
+	isAutoTierReq := reqLower == "" || reqLower == "auto" || reqLower == "cairn-auto" || reqLower == "fast" || reqLower == "cairn-fast" || reqLower == "strong" || reqLower == "cairn-strong"
+	routeEngines := engines
+	if isAutoTierReq {
+		var nonCooling []ComputeEngineInfo
+		for _, e := range engines {
+			if cooling, _ := s.checkEngineCooldown(e.ID); !cooling {
+				nonCooling = append(nonCooling, e)
+			}
+		}
+		if len(nonCooling) > 0 {
+			routeEngines = nonCooling
+		}
+	}
+	route, err := resolveGatewayModelRoute(req.Model, routeEngines)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "model_not_available", err.Error())
 		s.recordAudit(clientIP, req.Model, "none", req.Stream, http.StatusBadRequest, time.Since(start).Milliseconds(), false, lastPrompt, "", err.Error())
@@ -2062,12 +2186,20 @@ func (s *ComputeGatewayServer) handleChatCompletions(w http.ResponseWriter, r *h
 		return
 	}
 
+	// Request admitted to execution: count towards today's external sharing quota
+	if qg != nil {
+		qg.RecordExternalShare()
+	}
+
 	execCtx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
-	// Local HTTP engines (Ollama / LM Studio): reverse-proxy /v1/chat/completions with rewritten model name
-	if route.Engine.ID == "ollama" || route.Engine.ID == "lm-studio" {
+	// Local HTTP engines (Ollama / LM Studio / Custom local OpenAI API): reverse-proxy /v1/chat/completions
+	if route.Engine.ID == "ollama" || route.Engine.ID == "lm-studio" || route.Engine.Kind == "custom_http" || strings.HasPrefix(strings.ToLower(route.Engine.ID), "custom-") {
 		statusCode, replyPreview, proxyErr := s.forwardLocalOpenAIHTTP(execCtx, w, route, rawBody, req.Stream)
+		if statusCode == http.StatusTooManyRequests {
+			s.markEngineCooldown(route.Engine.ID, "http_429")
+		}
 		ok := proxyErr == nil && statusCode >= 200 && statusCode < 300
 		errStr := ""
 		if proxyErr != nil {
@@ -2384,6 +2516,9 @@ func (s *ComputeGatewayServer) buildCLICommandWithFallback(
 	case "codebuddy-cli":
 		workDir = GetCodeBuddySandboxDir()
 		if codeBuddyForceText {
+			if disableTools {
+				return nil, errors.New("codebuddy-cli 在 disable_tools=true 模式下禁止降级为无工具隔离的纯文本命令（fail-closed）")
+			}
 			args = buildCodeBuddyCLIArgs(route.CLIModelArg)
 		} else {
 			args = buildCodeBuddyCLIGatewayArgs(stream, route.CLIModelArg, disableTools)
@@ -2508,7 +2643,11 @@ func (s *ComputeGatewayServer) executeCLINonStreaming(
 	}
 	reply, sid, usage, err := runOnce("", fullPrompt, false)
 	if err != nil && route.Engine.ID == "codebuddy-cli" && ctx.Err() == nil && isCodeBuddyStructuredFlagError(err) {
-		reply, sid, usage, err = runOnce("", fullPrompt, true)
+		if disableTools {
+			err = fmt.Errorf("codebuddy-cli 在 disable_tools=true 模式下不支持结构化/禁工具参数，安全护栏已拒绝降级执行（fail-closed）：%w", err)
+		} else {
+			reply, sid, usage, err = runOnce("", fullPrompt, true)
+		}
 	}
 	return reply, sid, false, usage, err
 }
@@ -2685,7 +2824,11 @@ func (s *ComputeGatewayServer) executeCLIStreaming(
 	}
 	reply, sid, usage, emitted, err := runStreamAttempt("", fullPrompt, false)
 	if err != nil && !emitted && route.Engine.ID == "codebuddy-cli" && ctx.Err() == nil && isCodeBuddyStructuredFlagError(err) {
-		reply, sid, usage, emitted, err = runStreamAttempt("", fullPrompt, true)
+		if disableTools {
+			err = fmt.Errorf("codebuddy-cli 在 disable_tools=true 模式下不支持结构化/禁工具参数，安全护栏已拒绝降级执行（fail-closed）：%w", err)
+		} else {
+			reply, sid, usage, emitted, err = runStreamAttempt("", fullPrompt, true)
+		}
 	}
 	if err != nil && !emitted {
 		if isRL, rlCode, rlMsg := classifyCLIRateLimitError(err); isRL {
@@ -2715,7 +2858,7 @@ func (s *ComputeGatewayServer) forwardLocalOpenAIHTTP(
 			baseURL = DefaultLMStudioBaseURL
 		}
 	}
-	targetURL := baseURL + "/v1/chat/completions"
+	targetURL := customOpenAIEndpointURL(baseURL, "/chat/completions")
 
 	// Rewrite model field to the resolved local model name while preserving all other OpenAI params.
 	var bodyMap map[string]any
@@ -2734,6 +2877,9 @@ func (s *ComputeGatewayServer) forwardLocalOpenAIHTTP(
 		return http.StatusBadGateway, "", err
 	}
 	upReq.Header.Set("Content-Type", "application/json")
+	if strings.TrimSpace(route.Engine.APIKey) != "" {
+		upReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(route.Engine.APIKey))
+	}
 
 	client := s.httpClient
 	if client == nil {

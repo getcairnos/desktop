@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +26,7 @@ type AppController struct {
 	muteNotif        bool
 	computeAuth             bool
 	computeShareUserToggled bool
+	computeShareScope       string
 	preferredEngine         string
 	computeGwEnabled       bool
 	computeGwPort          int
@@ -31,6 +35,7 @@ type AppController struct {
 	computeGwSessionCache  bool
 	computeGwKeepAwake     bool
 	computeGwMaxConcurrent int
+	customAIEndpoints      []CustomLocalAIEndpoint
 	preflightEnabled      bool
 	procTelEnabled   bool
 	autoPurityPatrol  bool
@@ -62,7 +67,29 @@ type AppController struct {
 	antiBan        *AntiBanGuardManager
 	compute        *ComputeBridgeManager
 	computeGateway *ComputeGatewayServer
-	keepAwake      *KeepAwakeGuard
+	aiPool         *LocalAIPool
+	autopilot      *EnvAutopilotManager
+	dlpShield         *LocalDLPShield
+	snapshotStore     *SnapshotStore
+	safetyGuard       *SafetyGuard
+	desktopPrimitives *DesktopPrimitivesEngine
+	roamingSentinel   *RoamingSentinel
+	keepAwake         *KeepAwakeGuard
+	intentRouter      *IntentRouter
+	reactLoop         *LocalReActLoop
+	sandboxOffloader  *RemoteSandboxOffloader
+	sandboxRunner     *EphemeralSandboxRunner
+	extTrustBridge    *ExtTrustBridge
+	handoffReceiver   *HandoffReceiver
+	capabilitySync    *CapabilitySyncManager
+	fixDistiller      *FixDistiller
+	hotkeyMgr         *GlobalHotkeyManager
+	toolOnboarding    *ToolOnboardingManager
+	valueStats        *ValueStatsTracker
+	profileRoam       *ProfileRoamManager
+	hotkeyEnabled     bool
+	hotkeyCombo       string
+	lastHotkeyPayload *HotkeyTriggerPayload
 	preflight      *PreflightGuardManager
 	workspaces *WorkspaceManager
 	procTel    *ProcessTelemetryManager
@@ -73,6 +100,7 @@ type AppController struct {
 	roamingIngress         *RoamingIngressClient
 	roamingPolicy          *RoamingPolicySyncer
 	wfpPushMu                  sync.Mutex
+	customEndpointsMu          sync.Mutex
 	roamingSvcOpBusy           atomic.Bool
 	hostsCleanOpBusy           atomic.Bool
 	awayAIPromptDismissedUntil time.Time
@@ -128,6 +156,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		muteNotif:             savedSettings.MuteNotifications,
 		computeAuth:             savedSettings.ComputeShareAuthorized,
 		computeShareUserToggled: savedSettings.ComputeShareUserToggled,
+		computeShareScope:       NormalizeComputeShareScope(savedSettings.ComputeShareScope, savedSettings.ComputeShareAuthorized),
 		preferredEngine:         savedSettings.PreferredComputeEngine,
 		computeGwEnabled:       savedSettings.ComputeGatewayEnabled,
 		computeGwPort:          NormalizeComputeGatewayPort(savedSettings.ComputeGatewayPort),
@@ -136,6 +165,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		computeGwSessionCache:  savedSettings.ComputeGatewaySessionCache,
 		computeGwKeepAwake:     savedSettings.ComputeGatewayKeepAwake,
 		computeGwMaxConcurrent: NormalizeComputeGatewayMaxConcurrent(savedSettings.ComputeGatewayMaxConcurrent),
+		customAIEndpoints:      NormalizeCustomLocalAIEndpoints(savedSettings.CustomAIEndpoints),
 		preflightEnabled:      savedSettings.PreflightGuardEnabled,
 		procTelEnabled:        savedSettings.ProcessTelemetryEnabled,
 		autoPurityPatrol:      savedSettings.AutoPurityPatrolEnabled,
@@ -146,6 +176,8 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		roamingFailClosed:     savedSettings.RoamingFailClosedEnabled,
 		workspacesCfg:         savedSettings.Workspaces,
 		savedRouters:          savedSettings.SavedRouters,
+		hotkeyEnabled:         boolOrDefault(savedSettings.HotkeyEnabled, true),
+		hotkeyCombo:           firstNonEmptyStr(strings.TrimSpace(savedSettings.HotkeyCombo), DefaultGlobalHotkey),
 		busState:              BusStateDisconnected,
 		busDetail:             "未连接路由器",
 	}
@@ -199,7 +231,54 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	})
 	a.antiBan = NewAntiBanGuardManager()
 	a.compute = NewComputeBridgeManager(a.clientID, a.clientName, a.GetComputeConfig)
+	a.compute.SetShareScopeProvider(a.GetComputeShareScope)
+	a.compute.SetCustomEndpoints(a.customAIEndpoints)
 	a.computeGateway = NewComputeGatewayServer(a.compute.EnginesSnapshot, a.compute.RecordExternalAudit)
+	a.dlpShield = NewLocalDLPShield(LocalDLPConfig{
+		Enabled:           boolOrDefault(savedSettings.LocalDLPEnabled, true),
+		AlwaysMaskSecrets: boolOrDefault(savedSettings.LocalDLPAlwaysMaskSecrets, true),
+		MaskPII:           boolOrDefault(savedSettings.LocalDLPMaskPII, true),
+		MaskUserPaths:     boolOrDefault(savedSettings.LocalDLPMaskUserPaths, true),
+	})
+	a.aiPool = NewLocalAIPool(a.compute.EnginesSnapshot, a.resolveRouterEndpointForAI)
+	a.aiPool.SetDLPShield(a.dlpShield)
+	a.aiPool.SetQuotaConfig(LocalAIQuotaConfig{
+		HostFirstEnabled:      boolOrDefault(savedSettings.AIPoolHostFirstEnabled, true),
+		DailyShareSoftLimit:   savedSettings.AIPoolDailyShareSoftLimit,
+		FastTierProtectStrong: boolOrDefault(savedSettings.AIPoolFastTierProtectStrong, true),
+	})
+	a.aiPool.SetOnUsage(a.computeGateway.recordClaudeUsageForModel)
+	a.computeGateway.SetQuotaPool(a.aiPool)
+	snapDir := ""
+	if strings.TrimSpace(sPath) != "" {
+		snapDir = filepath.Join(filepath.Dir(sPath), "desktop_snapshots")
+	}
+	a.snapshotStore = NewSnapshotStore(snapDir, defaultSnapshotMaxEntries, defaultSnapshotMaxTotalBytes)
+	a.safetyGuard = NewSafetyGuard(savedSettings.DesktopWorkspaces)
+	a.safetyGuard.SetOnRedPending(func(pa PendingApproval) {
+		title := AppNameCN + " · 待确认高危操作"
+		msg := strings.TrimSpace(pa.Summary)
+		if msg == "" {
+			msg = fmt.Sprintf("操作 %s.%s 需要人工确认", pa.Primitive, pa.Action)
+		}
+		a.onFeedBalloon(title, msg)
+	})
+	a.desktopPrimitives = NewDesktopPrimitivesEngine(a.safetyGuard, a.snapshotStore, a.dlpShield)
+	a.desktopPrimitives.SetNotifyTrayFunc(func(title, message string) error {
+		if strings.TrimSpace(title) == "" {
+			title = AppNameCN
+		}
+		a.onFeedBalloon(title, message)
+		return nil
+	})
+	a.autopilot = NewEnvAutopilotManager(a, a.aiPool)
+	a.roamingSentinel = NewRoamingSentinel(func() error {
+		enable := true
+		_, err := a.SetRoamingTunnelConfig(&enable, nil, nil)
+		return err
+	})
+	a.roamingSentinel.SetAutoGuardEnabled(a.roamingAutoTunnel)
+	a.autopilot.SetRoamingSentinel(a.roamingSentinel)
 	a.keepAwake = NewKeepAwakeGuard(nil)
 	a.compute.SetGatewayInfoProvider(a.computeGateway.HeartbeatInfo)
 	a.computeGateway.SetOnStatsUpdated(a.triggerComputeHeartbeatAsync)
@@ -282,10 +361,20 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		if a.handshakeMgr != nil {
 			a.handshakeMgr.TriggerRefresh()
 		}
+		if a.autopilot != nil {
+			a.runAsync(func(_ context.Context) {
+				a.autopilot.OnEnvironmentChanged("home_lan_entered")
+			})
+		}
 	}
 	a.roaming.onNetChange = func() {
 		if a.deviceEnv != nil {
 			a.deviceEnv.TriggerReport()
+		}
+		if a.autopilot != nil {
+			a.runAsync(func(_ context.Context) {
+				a.autopilot.OnEnvironmentChanged("network_change")
+			})
 		}
 	}
 	a.roaming.localTunnelCheckFn = a.roamingTunnel.TunnelReachability
@@ -461,6 +550,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.getRoamingProxyPort,
 	)
 	a.remoteLan = NewRemoteLanManager("", a.clientName, a.onFeedBalloon)
+	a.initStage3Modules(sPath)
 	return a
 }
 
@@ -504,11 +594,30 @@ func (a *AppController) currentSettingsLocked() HelperSettings {
 	copy(wsCopy, a.workspacesCfg)
 	srCopy := make([]SavedRouterProfile, len(a.savedRouters))
 	copy(srCopy, a.savedRouters)
+	ceCopy := make([]CustomLocalAIEndpoint, len(a.customAIEndpoints))
+	copy(ceCopy, a.customAIEndpoints)
+	var desktopWorkspaces []string
+	if a.safetyGuard != nil {
+		desktopWorkspaces = a.safetyGuard.Workspaces()
+	}
+	quotaCfg := LocalAIQuotaConfig{
+		HostFirstEnabled:      true,
+		DailyShareSoftLimit:   0,
+		FastTierProtectStrong: true,
+	}
+	if a.aiPool != nil {
+		quotaCfg = a.aiPool.QuotaConfig()
+	}
+	dlpCfg := DefaultLocalDLPConfig()
+	if a.dlpShield != nil {
+		dlpCfg = a.dlpShield.Config()
+	}
 	return HelperSettings{
 		TargetRegion:               a.targetRegion,
 		MuteNotifications:          a.muteNotif,
 		ComputeShareAuthorized:     a.computeAuth,
 		ComputeShareUserToggled:    a.computeShareUserToggled,
+		ComputeShareScope:          NormalizeComputeShareScope(a.computeShareScope, a.computeAuth),
 		PreferredComputeEngine:     a.preferredEngine,
 		ComputeGatewayEnabled:       a.computeGwEnabled,
 		ComputeGatewayPort:          NormalizeComputeGatewayPort(a.computeGwPort),
@@ -517,6 +626,7 @@ func (a *AppController) currentSettingsLocked() HelperSettings {
 		ComputeGatewaySessionCache:  a.computeGwSessionCache,
 		ComputeGatewayKeepAwake:     a.computeGwKeepAwake,
 		ComputeGatewayMaxConcurrent: NormalizeComputeGatewayMaxConcurrent(a.computeGwMaxConcurrent),
+		CustomAIEndpoints:           ceCopy,
 		PreflightGuardEnabled:      a.preflightEnabled,
 		ProcessTelemetryEnabled:    a.procTelEnabled,
 		AutoPurityPatrolEnabled:    a.autoPurityPatrol,
@@ -531,8 +641,18 @@ func (a *AppController) currentSettingsLocked() HelperSettings {
 			}
 			return a.awayAIPromptDismissedUntil.UTC().Format(time.RFC3339)
 		}(),
-		Workspaces:                 wsCopy,
-		SavedRouters:               srCopy,
+		Workspaces:                  wsCopy,
+		SavedRouters:                srCopy,
+		DesktopWorkspaces:           desktopWorkspaces,
+		AIPoolHostFirstEnabled:      boolPtrVal(quotaCfg.HostFirstEnabled),
+		AIPoolDailyShareSoftLimit:   quotaCfg.DailyShareSoftLimit,
+		AIPoolFastTierProtectStrong: boolPtrVal(quotaCfg.FastTierProtectStrong),
+		LocalDLPEnabled:             boolPtrVal(dlpCfg.Enabled),
+		LocalDLPAlwaysMaskSecrets:   boolPtrVal(dlpCfg.AlwaysMaskSecrets),
+		LocalDLPMaskPII:             boolPtrVal(dlpCfg.MaskPII),
+		LocalDLPMaskUserPaths:       boolPtrVal(dlpCfg.MaskUserPaths),
+		HotkeyEnabled:               boolPtrVal(a.hotkeyEnabled),
+		HotkeyCombo:                 firstNonEmptyStr(strings.TrimSpace(a.hotkeyCombo), DefaultGlobalHotkey),
 	}
 }
 
@@ -778,6 +898,7 @@ func (a *AppController) LoadCacheAndConnect() bool {
 	a.roaming.Start()
 	a.procTel.Start()
 	a.purity.Start()
+	a.startStage3Services()
 
 	a.mu.RLock()
 	gwCfg := a.buildComputeGatewayConfigLocked(a.computeGwEnabled)
@@ -1528,7 +1649,19 @@ func (a *AppController) GetComputeConfig() (bool, string) {
 	return auth, NormalizePreferredComputeEngine(pref)
 }
 
+func (a *AppController) GetComputeShareScope() string {
+	a.mu.RLock()
+	scope := a.computeShareScope
+	auth := a.computeAuth
+	a.mu.RUnlock()
+	return NormalizeComputeShareScope(scope, auth)
+}
+
 func (a *AppController) SetComputeConfig(ctx context.Context, authorized *bool, preferredEngine *string) ComputeBridgeStatus {
+	return a.SetComputeConfigWithScope(ctx, authorized, preferredEngine, nil)
+}
+
+func (a *AppController) SetComputeConfigWithScope(ctx context.Context, authorized *bool, preferredEngine *string, shareScope *string) ComputeBridgeStatus {
 	a.mu.Lock()
 	masterChanged := false
 	if authorized != nil {
@@ -1542,6 +1675,9 @@ func (a *AppController) SetComputeConfig(ctx context.Context, authorized *bool, 
 	}
 	if preferredEngine != nil {
 		a.preferredEngine = NormalizePreferredComputeEngine(*preferredEngine)
+	}
+	if shareScope != nil {
+		a.computeShareScope = NormalizeComputeShareScope(*shareScope, a.computeAuth)
 	}
 	sPath := a.settingsPath
 	settings := a.currentSettingsLocked()
@@ -2038,9 +2174,27 @@ func (a *AppController) SetRoamingGuardConfig(splitMode *string, failClosedEnabl
 	return a.GetRoamingGuardStatus(), nil
 }
 
-// OnPowerResume reacts to Windows WM_POWERBROADCAST suspend/resume at 0ms by forcing
-// ROAMING_FAIL_CLOSED and tearing down all live protected AI connections before any background
-// AI client can leak direct SYN packets.
+// OnPowerSuspend reacts to Windows WM_POWERBROADCAST(PBT_APMSUSPEND) or WM_QUERYENDSESSION
+// at 0ms: arms Fail-Closed guard and immediately sends a draining/offline heartbeat to the
+// paired router so it can fail over to its lightweight API without waiting for TTL expiry.
+func (a *AppController) OnPowerSuspend(reason string) {
+	if a.aiGuard != nil {
+		a.aiGuard.OnPowerResume()
+		a.triggerPushWFPPolicyAsync()
+	}
+	if a.roamingIngress != nil {
+		a.roamingIngress.ResetActiveProtectedConns()
+	}
+	if a.compute != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		_ = a.compute.NotifyPowerDraining(ctx, reason)
+		cancel()
+	}
+	a.requestTrayRefresh()
+}
+
+// OnPowerResume reacts to Windows WM_POWERBROADCAST resume at 0ms by forcing
+// ROAMING_FAIL_CLOSED, restoring compute bridge online heartbeat, and triggering environment sensing.
 func (a *AppController) OnPowerResume() {
 	if a.aiGuard != nil {
 		a.aiGuard.OnPowerResume()
@@ -2052,10 +2206,250 @@ func (a *AppController) OnPowerResume() {
 	if a.roaming != nil {
 		a.roaming.OnPowerResume()
 	}
+	if a.compute != nil {
+		a.compute.NotifyPowerResumed()
+	}
 	if a.deviceEnv != nil {
 		a.deviceEnv.TriggerReport()
 	}
+	if a.autopilot != nil {
+		a.runAsync(func(_ context.Context) {
+			a.autopilot.OnEnvironmentChanged("power_resume")
+		})
+	}
 	a.requestTrayRefresh()
+}
+
+// GetLocalAIPoolStatus returns the unified white-box status of the local AI pool,
+// custom OpenAI-compatible endpoints, cooldown states, and today's usage/savings.
+func (a *AppController) GetLocalAIPoolStatus(ctx context.Context, rescan bool) LocalAIPoolStatus {
+	var bridgeSt ComputeBridgeStatus
+	if a.compute != nil {
+		bridgeSt = a.compute.Status(ctx, rescan)
+	}
+	a.mu.RLock()
+	customCopy := make([]CustomLocalAIEndpoint, len(a.customAIEndpoints))
+	copy(customCopy, a.customAIEndpoints)
+	a.mu.RUnlock()
+
+	var gwSt ComputeGatewayStatus
+	if a.computeGateway != nil {
+		gwSt = a.computeGateway.Status(ctx)
+	}
+
+	views := make([]LocalAIPoolEngineView, 0, len(bridgeSt.Engines))
+	readyCnt := 0
+	activeCnt := 0
+	for _, e := range bridgeSt.Engines {
+		cooling := false
+		coolSec := 0
+		coolReason := ""
+		if a.aiPool != nil {
+			cooling, coolSec, coolReason = a.aiPool.EngineCooldownState(e.ID)
+		}
+		if !cooling && gwSt.EngineCooldowns != nil {
+			if msg, ok := gwSt.EngineCooldowns[strings.ToLower(e.ID)]; ok && msg != "" {
+				cooling = true
+				coolReason = msg
+			}
+		}
+		tier := e.Tier
+		if tier == "" {
+			if e.ID == "claude-cli" || e.ID == "codex-cli" {
+				tier = LocalAITierStrong
+			} else {
+				tier = LocalAITierFast
+			}
+		}
+		if e.Ready {
+			readyCnt++
+			if !cooling {
+				activeCnt++
+			}
+		}
+		views = append(views, LocalAIPoolEngineView{
+			ID:             e.ID,
+			Label:          e.Label,
+			Kind:           e.Kind,
+			Tier:           tier,
+			Model:          e.Model,
+			Models:         e.Models,
+			Ready:          e.Ready,
+			SupportsVision: e.SupportsVision || EngineSupportsVision(e.ID, e.Model),
+			Installed:      e.Installed,
+			AuthReady:      e.AuthReady,
+			CoolingDown:    cooling,
+			CooldownSec:    coolSec,
+			CooldownReason: coolReason,
+			Detail:         e.Detail,
+			InstallCmd:     e.InstallCmd,
+			LoginCmd:       e.LoginCmd,
+		})
+	}
+
+	mode := "router_fallback"
+	modeLabel := "回退路由器轻量 API"
+	switch {
+	case bridgeSt.Draining:
+		mode = "draining_fallback"
+		modeLabel = "休眠回退轻量 API"
+	case bridgeSt.Authorized && gwSt.Running && activeCnt > 0:
+		mode = "pc_cli_sharing"
+		modeLabel = "PC 订阅 CLI 共享中"
+	case activeCnt > 0:
+		mode = "local_ready"
+		modeLabel = fmt.Sprintf("本机 AI 池就绪（%d 个引擎）", activeCnt)
+	}
+
+	return LocalAIPoolStatus{
+		Mode:              mode,
+		ModeLabel:         modeLabel,
+		Draining:          bridgeSt.Draining,
+		DrainingReason:    bridgeSt.DrainingReason,
+		Authorized:        bridgeSt.Authorized,
+		ShareScope:        a.GetComputeShareScope(),
+		GatewayRunning:    gwSt.Running,
+		ReadyEngineCount:  readyCnt,
+		ActiveEngineCount: activeCnt,
+		TodayRequests:     gwSt.TodayRequests,
+		TodaySavedUSD:     gwSt.TodaySavedUSD,
+		TodayCostUSD:      gwSt.TodayCostUSD,
+		Engines:           views,
+		CustomEndpoints:   SummarizeCustomLocalAIEndpoints(customCopy),
+	}
+}
+
+func isSelfGatewayLoopbackEndpoint(baseURL string, gwPort int) bool {
+	if gwPort <= 0 {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	portStr := strings.TrimSpace(u.Port())
+	if portStr == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port != gwPort {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func (a *AppController) commitCustomAIEndpointsLocked(ctx context.Context, list []CustomLocalAIEndpoint) (LocalAIPoolStatus, error) {
+	norm := NormalizeCustomLocalAIEndpoints(list)
+
+	a.mu.RLock()
+	gwPort := NormalizeComputeGatewayPort(a.computeGwPort)
+	sPath := a.settingsPath
+	candidateSettings := a.currentSettingsLocked()
+	a.mu.RUnlock()
+
+	for _, ep := range norm {
+		if isSelfGatewayLoopbackEndpoint(ep.BaseURL, gwPort) {
+			return a.GetLocalAIPoolStatus(ctx, false), fmt.Errorf("接口地址不能指向本机 AI 共享网关自身端口 (%d)，否则会形成自环回", gwPort)
+		}
+	}
+
+	candidateSettings.CustomAIEndpoints = norm
+	if strings.TrimSpace(sPath) != "" {
+		if err := SaveHelperSettingsAt(sPath, candidateSettings); err != nil {
+			return a.GetLocalAIPoolStatus(ctx, false), err
+		}
+	}
+
+	a.mu.Lock()
+	a.customAIEndpoints = norm
+	a.mu.Unlock()
+
+	if a.compute != nil {
+		a.compute.SetCustomEndpoints(norm)
+		a.compute.RefreshEngines(ctx)
+		a.compute.TriggerHeartbeatNow()
+	}
+	return a.GetLocalAIPoolStatus(ctx, false), nil
+}
+
+func (a *AppController) SaveCustomAIEndpoints(ctx context.Context, list []CustomLocalAIEndpoint) (LocalAIPoolStatus, error) {
+	a.customEndpointsMu.Lock()
+	defer a.customEndpointsMu.Unlock()
+	return a.commitCustomAIEndpointsLocked(ctx, list)
+}
+
+func (a *AppController) UpsertCustomAIEndpoint(ctx context.Context, ep CustomLocalAIEndpoint) (LocalAIPoolStatus, error) {
+	norm, ok := NormalizeCustomLocalAIEndpoint(ep)
+	if !ok {
+		return a.GetLocalAIPoolStatus(ctx, false), fmt.Errorf("请输入有效的本机或内网 http:// 或 https:// 接口地址")
+	}
+	a.customEndpointsMu.Lock()
+	defer a.customEndpointsMu.Unlock()
+
+	a.mu.RLock()
+	existing := make([]CustomLocalAIEndpoint, 0, len(a.customAIEndpoints)+1)
+	replaced := false
+	for _, item := range a.customAIEndpoints {
+		if strings.EqualFold(item.ID, norm.ID) {
+			if norm.APIKey == "" && item.APIKey != "" {
+				norm.APIKey = item.APIKey
+			}
+			existing = append(existing, norm)
+			replaced = true
+		} else {
+			existing = append(existing, item)
+		}
+	}
+	a.mu.RUnlock()
+	if !replaced {
+		existing = append(existing, norm)
+	}
+	return a.commitCustomAIEndpointsLocked(ctx, existing)
+}
+
+func (a *AppController) DeleteCustomAIEndpoint(ctx context.Context, id string) (LocalAIPoolStatus, error) {
+	target := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(id), "custom-"))
+	if target == "" {
+		return a.GetLocalAIPoolStatus(ctx, false), fmt.Errorf("缺少端点 ID")
+	}
+	a.customEndpointsMu.Lock()
+	defer a.customEndpointsMu.Unlock()
+
+	a.mu.RLock()
+	filtered := make([]CustomLocalAIEndpoint, 0, len(a.customAIEndpoints))
+	for _, item := range a.customAIEndpoints {
+		if !strings.EqualFold(item.ID, target) {
+			filtered = append(filtered, item)
+		}
+	}
+	a.mu.RUnlock()
+	return a.commitCustomAIEndpointsLocked(ctx, filtered)
+}
+
+func (a *AppController) GetAutopilotStatus() AutopilotStatusSnapshot {
+	if a.autopilot == nil {
+		return AutopilotStatusSnapshot{
+			Scene:        SceneDomesticNetwork,
+			SceneLabel:   "本机网络",
+			SceneSummary: "环境感知引擎初始化中",
+		}
+	}
+	return a.autopilot.Status()
+}
+
+func (a *AppController) RunAutopilotDiagnosis(ctx context.Context, trigger string, autoFix bool) AutopilotDiagResult {
+	return a.runAutopilotDiagnosisWithStage3(ctx, trigger, autoFix)
+}
+
+func (a *AppController) RunAutopilotFix(ctx context.Context, actions []string) AutopilotDiagResult {
+	return a.runAutopilotFixWithStage3(ctx, actions)
 }
 
 func (a *AppController) syncAIGuardFromRoamingState(st RoamingStatus) {
@@ -2205,6 +2599,9 @@ func (a *AppController) SetRoamingTunnelConfig(autoEnabled *bool, tunMode *bool,
 	settings := a.currentSettingsLocked()
 	a.mu.Unlock()
 
+	if autoEnabled != nil && a.roamingSentinel != nil {
+		a.roamingSentinel.SetAutoGuardEnabled(*autoEnabled)
+	}
 	if strings.TrimSpace(sPath) != "" {
 		_ = SaveHelperSettingsAt(sPath, settings)
 	}
@@ -2897,6 +3294,11 @@ func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
 		a.feed.Stop()
 	}
 	if a.compute != nil {
+		if !isSelfUpdateHandoff {
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+			_ = a.compute.NotifyPowerDraining(drainCtx, "app_exit")
+			drainCancel()
+		}
 		a.compute.Stop()
 	}
 	if a.computeGateway != nil {
@@ -2951,6 +3353,7 @@ func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
 	if a.workspaces != nil {
 		a.workspaces.Shutdown()
 	}
+	a.stopStage3Services()
 }
 
 func (a *AppController) GetRemoteLanStatus() RemoteLanStatusSnapshot {

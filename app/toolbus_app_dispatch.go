@@ -57,9 +57,47 @@ func (a *AppController) dispatchBusTool(ctx context.Context, toolName string, ar
 		return a.dispatchPurityManage(ctx, args)
 	case "process_telemetry_manage":
 		return a.dispatchProcessTelemetryManage(ctx, args)
+	case "desktop_fs_table":
+		return a.dispatchDesktopPrimitiveTool(ctx, PrimitiveFSTable, "", args)
+	case "desktop_tool_exec":
+		return a.dispatchDesktopPrimitiveTool(ctx, PrimitiveToolExec, "run", args)
+	case "desktop_synergy":
+		return a.dispatchDesktopPrimitiveTool(ctx, PrimitiveDesktopSynergy, "", args)
+	case "desktop_recipe_run":
+		return a.dispatchDesktopPrimitiveTool(ctx, PrimitiveRecipeRun, "run", args)
 	default:
 		return DispatchBusTool(ctx, toolName, args, routerIP, routerPort)
 	}
+}
+
+func (a *AppController) dispatchDesktopPrimitiveTool(ctx context.Context, primitive, defaultAction string, args map[string]any) ToolExecResult {
+	if a.desktopPrimitives == nil {
+		return ToolExecResult{OK: false, Result: map[string]any{}, Error: "桌面原语引擎未初始化"}
+	}
+	req := extractDesktopPrimitiveReq(primitive, defaultAction, args)
+	req.SanitizeForAI = true
+	resp := a.desktopPrimitives.Execute(ctx, req)
+	ok := resp.OK || resp.Status == "pending_approval"
+	out := ToolExecResult{
+		OK:              ok,
+		Status:          resp.Status,
+		Result:          resp,
+		Error:           resp.Error,
+		RiskLevel:       string(resp.RiskLevel),
+		WhiteBoxReceipt: resp.Receipt,
+	}
+	if resp.Receipt != nil {
+		out.Summary = resp.Receipt.Summary
+	}
+	if resp.Status == "pending_approval" {
+		out.ApprovalTimeoutSec = 300
+		if resp.Approval != nil {
+			out.ApprovalID = resp.Approval.ID
+			out.Summary = firstNonEmptyStr(resp.Approval.Summary, out.Summary)
+			out.ActionPreview = firstNonEmptyStr(resp.Approval.TargetPath, resp.Approval.Action)
+		}
+	}
+	return out
 }
 
 func (a *AppController) dispatchMCPManage(ctx context.Context, args map[string]any) ToolExecResult {

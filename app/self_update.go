@@ -1009,7 +1009,7 @@ func (m *SelfUpdateManager) CheckForUpdate(ctx context.Context, manual bool) (Se
 	m.mu.Unlock()
 
 	if shouldNotify && balloonFn != nil {
-		balloonFn(AppNameCN+"发现新版", "发现成蹊电脑助手新版，打开面板可一键更新并重启")
+		balloonFn(AppNameCN+"发现新版", "发现 AI 电脑助手新版，打开面板可一键更新并重启")
 	}
 	return m.StatusSnapshot(), nil
 }

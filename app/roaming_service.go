@@ -29,7 +29,7 @@ import (
 const (
 	RoamingServiceName          = "CairnRoamingSvc"
 	RoamingServiceDisplayName   = "成蹊零感漫游服务 (Cairn Roaming Service)"
-	RoamingServiceDescription   = "成蹊电脑助手轻量后台漫游服务，用于离家时免弹窗创建虚拟网卡原 IP 直连公司内网。"
+	RoamingServiceDescription   = "AI 电脑助手轻量后台漫游服务，用于离家时免弹窗创建虚拟网卡原 IP 直连公司内网。"
 	RoamingServiceListenAddr    = "127.0.0.1:18089"
 	RoamingServiceInstallFlag   = "--install-roaming-service"
 	RoamingServiceUninstallFlag = "--uninstall-roaming-service"

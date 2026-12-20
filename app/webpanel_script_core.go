@@ -59,7 +59,13 @@ const panelScriptHTML = `<script>
     lanToolsLoaded: false,
     lanToolsData: null,
     memberNotifySentAt: 0,
-    autoFixBusy: false
+    autoFixBusy: false,
+    aiHubExpanded: false,
+    aiHubLastFetchMs: 0,
+    aiPoolSnap: null,
+    autopilotSnap: null,
+    autopilotBusy: false,
+    autopilotLastRecActions: []
   };
 
   var THEME_ICONS = {
@@ -1501,6 +1507,10 @@ const panelScriptHTML = `<script>
     } catch (_) {}
     refreshLanDevices(false);
     refreshComputeEngines(false);
+    refreshAutopilotStatus();
+    refreshAIShareHub(false);
+    refreshDesktopGuardStatus(false);
+    refreshStage3Status(false);
     refreshIsolationPorts(false);
     refreshSynergyPlugins(false);
     if (!skipUpdatePoll) {
@@ -4894,6 +4904,1300 @@ const panelScriptHTML = `<script>
         setHint($('synergyPluginsHint'), '上传失败：' + e.message, 'err');
       }
     });
+  }
+
+  function renderAutopilotResult(res) {
+    var box = $('autopilotResultBox');
+    if (!box) return;
+    if (!res) {
+      box.className = 'autopilot-result-box hidden';
+      box.innerHTML = '';
+      return;
+    }
+    var html = '<div class="autopilot-result-diag">' + escHTML(res.diagnosis || res.receipt_message || '') + '</div>';
+    if (res.root_cause && res.root_cause !== res.diagnosis) {
+      html += '<div class="router-sub" style="margin-bottom:4px">原因：' + escHTML(res.root_cause) + '</div>';
+    }
+    var steps = (Array.isArray(res.executed_actions) && res.executed_actions.length > 0)
+      ? res.executed_actions
+      : (Array.isArray(res.recommended_actions) ? res.recommended_actions : []);
+    if (steps.length > 0) {
+      html += steps.map(function (st) {
+        var badge = st.applied
+          ? (st.ok ? '<span class="pill ok">已完成</span>' : '<span class="pill err">失败</span>')
+          : '<span class="pill warn">建议修复</span>';
+        var tip = escHTML(st.detail || st.reason || st.title || '');
+        return '<div class="autopilot-step-row" title="' + tip + '">'
+          + '<span class="autopilot-step-title">' + escHTML(st.title || st.key) + '</span>'
+          + badge
+          + '</div>';
+      }).join('');
+    }
+    if (res.receipt_message && res.receipt_message !== res.diagnosis) {
+      html += '<div class="msg-hint ok" style="margin-top:4px">' + escHTML(res.receipt_message) + '</div>';
+    }
+    box.className = 'autopilot-result-box';
+    box.innerHTML = html;
+  }
+
+  function renderAutopilotStatus(snap) {
+    if (!snap) return;
+    state.autopilotSnap = snap;
+    var pill = $('autopilotScenePill');
+    var sumEl = $('autopilotSceneSummary');
+    var fixBtn = $('btnAutopilotFix');
+    var hasIssues = Number(snap.issue_count || 0) > 0;
+    if (pill) {
+      var cls = hasIssues ? 'warn' : (snap.scene === 'company_cairn_lan' || snap.scene === 'roaming_guard' ? 'ok' : '');
+      setPill(pill, snap.scene_label || '本机网络', cls);
+    }
+    if (sumEl) {
+      sumEl.textContent = snap.scene_summary || '本机网络环境运行中';
+    }
+    if (fixBtn) {
+      if (hasIssues || (state.autopilotLastRecActions && state.autopilotLastRecActions.length > 0)) {
+        fixBtn.classList.remove('hidden');
+      } else {
+        fixBtn.classList.add('hidden');
+      }
+    }
+    if (snap.last_result) {
+      if (Array.isArray(snap.last_result.recommended_actions)) {
+        state.autopilotLastRecActions = snap.last_result.recommended_actions.map(function (a) { return a.key; });
+      }
+      renderAutopilotResult(snap.last_result);
+    }
+  }
+
+  async function refreshAutopilotStatus() {
+    try {
+      var res = await apiJSON('/api/autopilot/status');
+      if (res.ok && res.data && res.data.autopilot) {
+        renderAutopilotStatus(res.data.autopilot);
+      }
+    } catch (_) {}
+  }
+
+  function renderAIShareHub(pool) {
+    if (!pool) return;
+    state.aiPoolSnap = pool;
+    var modePill = $('aiShareHubModePill');
+    var detailPill = $('aiHubDetailModePill');
+    var pillCls = pool.mode === 'pc_cli_sharing' ? 'ok' : (pool.mode === 'draining_fallback' ? 'warn' : (pool.mode === 'local_ready' ? 'ok' : ''));
+    var modeText = pool.mode_label || '检测中';
+    if (modePill) setPill(modePill, modeText, pillCls);
+    if (detailPill) setPill(detailPill, modeText, pillCls);
+
+    var reqsEl = $('aiHubTodayReqs');
+    var savedEl = $('aiHubTodaySaved');
+    var readyEl = $('aiHubReadyCnt');
+    if (reqsEl) reqsEl.textContent = String(pool.today_requests || 0);
+    if (savedEl) savedEl.textContent = '$' + Number(pool.today_saved_usd || 0).toFixed(2);
+    if (readyEl) readyEl.textContent = String(pool.ready_engine_count || 0);
+
+    var shareScope = pool.share_scope === 'team_shared' ? 'team_shared' : 'self_only';
+    var btnSelf = $('btnShareScopeSelf');
+    var btnTeam = $('btnShareScopeTeam');
+    if (btnSelf) btnSelf.classList.toggle('active', shareScope === 'self_only');
+    if (btnTeam) btnTeam.classList.toggle('active', shareScope === 'team_shared');
+
+    var engBox = $('aiHubEnginesList');
+    if (engBox) {
+      var list = Array.isArray(pool.engines) ? pool.engines : [];
+      if (list.length === 0) {
+        engBox.innerHTML = '<div class="router-sub">暂无已检测引擎</div>';
+      } else {
+        engBox.innerHTML = list.map(function (e) {
+          var tierTag = e.tier === 'strong' ? '强' : '快';
+          var stPill = '<span class="pill">未就绪</span>';
+          if (e.cooling_down) {
+            stPill = '<span class="pill warn" title="' + escHTML(e.cooldown_reason || '限流冷却中') + '">冷却 ' + (e.cooldown_sec || 60) + 's</span>';
+          } else if (e.ready) {
+            stPill = '<span class="pill ok">就绪</span>';
+          } else if (e.installed) {
+            stPill = '<span class="pill warn">待登录</span>';
+          }
+          return '<div class="compact-row" title="' + escHTML(e.detail || e.label) + '">'
+            + '<span class="row-dot' + (e.ready && !e.cooling_down ? ' on' : '') + '"></span>'
+            + '<span class="row-name">' + escHTML(e.label || e.id) + '</span>'
+            + '<span class="pill" style="flex-shrink:0">' + tierTag + '</span>'
+            + stPill
+            + '</div>';
+        }).join('');
+      }
+    }
+
+    var customBox = $('aiHubCustomList');
+    if (customBox) {
+      var eps = Array.isArray(pool.custom_endpoints) ? pool.custom_endpoints : [];
+      if (eps.length === 0) {
+        customBox.innerHTML = '<div class="router-sub">尚未添加自定义本地 OpenAI 兼容 API（如 vLLM / llama.cpp）</div>';
+      } else {
+        customBox.innerHTML = eps.map(function (ep) {
+          var id = escHTML(ep.id);
+          var tierLabel = ep.tier === 'strong' ? '强力' : '快速';
+          var tip = escHTML((ep.base_url || '') + (ep.model ? (' · 模型 ' + ep.model) : ''));
+          return '<div class="compact-row" title="' + tip + '">'
+            + '<span class="row-dot on"></span>'
+            + '<span class="row-name">' + escHTML(ep.name) + '</span>'
+            + '<span class="row-ip">' + escHTML(ep.model || tierLabel) + '</span>'
+            + '<button type="button" class="btn btn-xs" data-del-custom-api="' + id + '">删除</button>'
+            + '</div>';
+        }).join('');
+      }
+    }
+  }
+
+  async function refreshAIShareHub(forceRescan) {
+    var now = Date.now();
+    if (!forceRescan && state.aiPoolSnap && (now - state.aiHubLastFetchMs) < 15000) {
+      return;
+    }
+    state.aiHubLastFetchMs = now;
+    try {
+      var res = await apiJSON('/api/ai-pool/status' + (forceRescan ? '?rescan=1' : ''));
+      if (res.ok && res.data && res.data.pool) {
+        renderAIShareHub(res.data.pool);
+      }
+    } catch (_) {}
+  }
+
+  var btnAutopilotDiag = $('btnAutopilotDiagnose');
+  if (btnAutopilotDiag) {
+    btnAutopilotDiag.addEventListener('click', async function () {
+      if (state.autopilotBusy) return;
+      state.autopilotBusy = true;
+      btnAutopilotDiag.disabled = true;
+      btnAutopilotDiag.textContent = '诊断中...';
+      setHint($('autopilotHint'), '正在采集脱敏环境快照并调用本机 AI 池分析...', '');
+      try {
+        var res = await apiJSON('/api/autopilot/diagnose', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ trigger: 'manual', auto_fix: false })
+        });
+        if (res.data && res.data.autopilot) {
+          renderAutopilotStatus(res.data.autopilot);
+        }
+        if (res.data && res.data.result) {
+          if (Array.isArray(res.data.result.recommended_actions)) {
+            state.autopilotLastRecActions = res.data.result.recommended_actions.map(function (a) { return a.key; });
+          }
+          renderAutopilotResult(res.data.result);
+          var fixBtn = $('btnAutopilotFix');
+          if (fixBtn) fixBtn.classList.remove('hidden');
+          setHint($('autopilotHint'), '诊断完成（耗时 ' + (res.data.result.duration_ms || 0) + 'ms）', 'ok');
+        } else {
+          setHint($('autopilotHint'), (res.data && res.data.error) || '诊断失败', 'err');
+        }
+      } catch (e) {
+        setHint($('autopilotHint'), '诊断异常：' + e.message, 'err');
+      } finally {
+        state.autopilotBusy = false;
+        btnAutopilotDiag.disabled = false;
+        btnAutopilotDiag.textContent = 'AI 自动诊断';
+      }
+    });
+  }
+
+  var btnAutopilotFix = $('btnAutopilotFix');
+  if (btnAutopilotFix) {
+    btnAutopilotFix.addEventListener('click', async function () {
+      if (state.autopilotBusy) return;
+      state.autopilotBusy = true;
+      btnAutopilotFix.disabled = true;
+      btnAutopilotFix.textContent = '修复中...';
+      setHint($('autopilotHint'), '正在执行安全自动修复...', '');
+      try {
+        var res = await apiJSON('/api/autopilot/fix', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ actions: state.autopilotLastRecActions || [] })
+        });
+        if (res.data && res.data.autopilot) {
+          renderAutopilotStatus(res.data.autopilot);
+        }
+        if (res.data && res.data.result) {
+          renderAutopilotResult(res.data.result);
+          setHint($('autopilotHint'), res.data.result.receipt_message || '修复完成', res.data.result.ok ? 'ok' : 'warn');
+        } else {
+          setHint($('autopilotHint'), (res.data && res.data.error) || '修复失败', 'err');
+        }
+      } catch (e) {
+        setHint($('autopilotHint'), '修复异常：' + e.message, 'err');
+      } finally {
+        state.autopilotBusy = false;
+        btnAutopilotFix.disabled = false;
+        btnAutopilotFix.textContent = '一键修复';
+      }
+    });
+  }
+
+  var aiHubToggle = $('aiShareHubToggle');
+  if (aiHubToggle) {
+    aiHubToggle.addEventListener('click', function () {
+      state.aiHubExpanded = !state.aiHubExpanded;
+      var card = $('popoverAIShareHubCard');
+      var caret = $('aiShareHubCaret');
+      if (card) card.classList.toggle('hidden', !state.aiHubExpanded);
+      if (caret) caret.textContent = state.aiHubExpanded ? '▾' : '▸';
+      aiHubToggle.setAttribute('aria-expanded', state.aiHubExpanded ? 'true' : 'false');
+      if (state.aiHubExpanded) {
+        refreshAIShareHub(false);
+      }
+    });
+  }
+
+  var btnRefreshHub = $('btnRefreshAIShareHub');
+  if (btnRefreshHub) {
+    btnRefreshHub.addEventListener('click', async function () {
+      btnRefreshHub.disabled = true;
+      setHint($('aiHubHint'), '正在重新探测本机 AI 引擎...', '');
+      try {
+        await refreshAIShareHub(true);
+        setHint($('aiHubHint'), '已更新本机 AI 池状态', 'ok');
+      } finally {
+        btnRefreshHub.disabled = false;
+      }
+    });
+  }
+
+  ['btnShareScopeSelf', 'btnShareScopeTeam'].forEach(function (btnId) {
+    var btn = $(btnId);
+    if (!btn) return;
+    btn.addEventListener('click', async function () {
+      var scope = btn.getAttribute('data-share-scope') || 'self_only';
+      var bSelf = $('btnShareScopeSelf');
+      var bTeam = $('btnShareScopeTeam');
+      if (bSelf) bSelf.disabled = true;
+      if (bTeam) bTeam.disabled = true;
+      setHint($('aiHubHint'), '正在保存共享范围设置...', '');
+      try {
+        var res = await apiJSON('/api/compute/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ share_scope: scope })
+        });
+        if (res.ok && res.data && res.data.pool) {
+          renderAIShareHub(res.data.pool);
+          setHint($('aiHubHint'), scope === 'team_shared' ? '已切换为「团队共享」并同步至路由器' : '已切换为「仅自己使用」并同步至路由器', 'ok');
+        } else {
+          setHint($('aiHubHint'), (res.data && res.data.error) || '共享范围保存失败', 'err');
+        }
+      } catch (e) {
+        setHint($('aiHubHint'), '共享范围保存失败：' + e.message, 'err');
+      } finally {
+        if (bSelf) bSelf.disabled = false;
+        if (bTeam) bTeam.disabled = false;
+      }
+    });
+  });
+
+  var btnAddCustomApi = $('btnAddCustomApi');
+  if (btnAddCustomApi) {
+    btnAddCustomApi.addEventListener('click', async function () {
+      var nameEl = $('customApiNameInput');
+      var urlEl = $('customApiUrlInput');
+      var modelEl = $('customApiModelInput');
+      var keyEl = $('customApiKeyInput');
+      var tierEl = $('customApiTierSelect');
+      var baseUrl = urlEl ? String(urlEl.value || '').trim() : '';
+      if (!/^https?:\/\//i.test(baseUrl)) {
+        setHint($('aiHubHint'), '请填写以 http:// 或 https:// 开头的本地接口地址', 'err');
+        return;
+      }
+      btnAddCustomApi.disabled = true;
+      setHint($('aiHubHint'), '正在保存并探测端点...', '');
+      try {
+        var res = await apiJSON('/api/ai-pool/custom-endpoints', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'upsert',
+            endpoint: {
+              name: nameEl ? String(nameEl.value || '').trim() : '',
+              base_url: baseUrl,
+              model: modelEl ? String(modelEl.value || '').trim() : '',
+              api_key: keyEl ? String(keyEl.value || '').trim() : '',
+              tier: tierEl ? String(tierEl.value || 'fast') : 'fast',
+              enabled: true
+            }
+          })
+        });
+        if (res.ok && res.data && res.data.pool) {
+          renderAIShareHub(res.data.pool);
+          if (nameEl) nameEl.value = '';
+          if (urlEl) urlEl.value = '';
+          if (modelEl) modelEl.value = '';
+          if (keyEl) keyEl.value = '';
+          setHint($('aiHubHint'), '已保存自定义本地 API 端点并同步至本机 AI 池', 'ok');
+        } else {
+          setHint($('aiHubHint'), (res.data && res.data.error) || '保存失败', 'err');
+        }
+      } catch (e) {
+        setHint($('aiHubHint'), '保存失败：' + e.message, 'err');
+      } finally {
+        btnAddCustomApi.disabled = false;
+      }
+    });
+  }
+
+  var customListEl = $('aiHubCustomList');
+  if (customListEl) {
+    customListEl.addEventListener('click', async function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('[data-del-custom-api]') : null;
+      if (!btn) return;
+      var id = btn.getAttribute('data-del-custom-api') || '';
+      if (!id) return;
+      btn.disabled = true;
+      try {
+        var res = await apiJSON('/api/ai-pool/custom-endpoints', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete', id: id })
+        });
+        if (res.ok && res.data && res.data.pool) {
+          renderAIShareHub(res.data.pool);
+          setHint($('aiHubHint'), '已删除自定义本地 API 端点', 'ok');
+        } else {
+          setHint($('aiHubHint'), (res.data && res.data.error) || '删除失败', 'err');
+        }
+      } catch (e) {
+        setHint($('aiHubHint'), '删除失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // --- Stage 2: Desktop Safety Guard, Workspaces, Approvals, Rollback & Quota/DLP ---
+  var desktopGuardState = {
+    snap: null,
+    lastFetchMs: 0,
+    busy: false
+  };
+
+  function formatShortReceiptTime(ts) {
+    if (!ts) return '';
+    try {
+      var d = new Date(ts);
+      if (!isNaN(d.getTime())) {
+        var hh = String(d.getHours()).padStart(2, '0');
+        var mm = String(d.getMinutes()).padStart(2, '0');
+        var ss = String(d.getSeconds()).padStart(2, '0');
+        return hh + ':' + mm + ':' + ss;
+      }
+    } catch (_) {}
+    return String(ts).slice(11, 19) || String(ts);
+  }
+
+  function riskBadgeHTML(level) {
+    var lv = String(level || '').toLowerCase();
+    if (lv === 'red') return '<span class="pill err">红档</span>';
+    if (lv === 'yellow') return '<span class="pill warn">黄档</span>';
+    return '<span class="pill ok">绿档</span>';
+  }
+
+  function renderDesktopGuardStatus(guard) {
+    if (!guard) return;
+    desktopGuardState.snap = guard;
+
+    var workspaces = Array.isArray(guard.workspaces) ? guard.workspaces : [];
+    var candidates = Array.isArray(guard.quick_candidates) ? guard.quick_candidates : [];
+    var pending = Array.isArray(guard.pending_approvals) ? guard.pending_approvals : [];
+    var receipts = Array.isArray(guard.recent_receipts) ? guard.recent_receipts : [];
+    var redCount = Number(guard.pending_red_count || pending.length || 0);
+
+    // 1. Connect-tab Red pending banner (Zero-CLS hidden when 0)
+    var redBanner = $('desktopRedPendingBanner');
+    var redText = $('desktopRedPendingText');
+    if (redBanner) {
+      redBanner.classList.toggle('hidden', redCount <= 0);
+    }
+    if (redText && redCount > 0) {
+      redText.textContent = '有 ' + redCount + ' 项高危操作待人工确认';
+    }
+
+    // 2. Summary pill
+    var sumPill = $('desktopGuardSummaryPill');
+    if (sumPill) {
+      if (redCount > 0) {
+        setPill(sumPill, '待确认 ' + redCount + ' 项', 'err');
+      } else if (workspaces.length === 0) {
+        setPill(sumPill, '零目录授权', '');
+      } else {
+        setPill(sumPill, '已授权 ' + workspaces.length + ' 个目录', 'ok');
+      }
+    }
+
+    // 3. Quick workspace buttons
+    var candByKey = {};
+    candidates.forEach(function (c) {
+      if (c && c.key) candByKey[c.key] = c;
+    });
+    var quickMap = [
+      { id: 'btnQuickAddDesktop', key: 'desktop', baseLabel: '快捷添加桌面' },
+      { id: 'btnQuickAddDocuments', key: 'documents', baseLabel: '快捷添加文档' }
+    ];
+    quickMap.forEach(function (item) {
+      var btn = $(item.id);
+      if (!btn) return;
+      var c = candByKey[item.key];
+      if (!c || !c.exists) {
+        btn.classList.add('hidden');
+        return;
+      }
+      btn.classList.remove('hidden');
+      btn.setAttribute('data-quick-path', c.path || '');
+      btn.title = c.path || '';
+      if (c.added) {
+        btn.disabled = true;
+        btn.textContent = c.label + '已授权';
+      } else {
+        btn.disabled = false;
+        btn.textContent = item.baseLabel;
+      }
+    });
+
+    // 4. Authorized workspaces list
+    var wsListEl = $('desktopWsList');
+    if (wsListEl) {
+      if (workspaces.length === 0) {
+        wsListEl.innerHTML = '<div class="router-sub">未授权任何目录（默认零权限）</div>';
+      } else {
+        wsListEl.innerHTML = workspaces.map(function (p) {
+          var escP = escHTML(p);
+          return '<div class="compact-row" title="' + escP + '">'
+            + '<span class="row-dot on"></span>'
+            + '<span class="guard-ws-path">' + escP + '</span>'
+            + '<button type="button" class="btn btn-xs" data-remove-desktop-ws="' + escP + '">移除</button>'
+            + '</div>';
+        }).join('');
+      }
+    }
+
+    // 5. Pending Red approvals list
+    var appCntPill = $('desktopApprovalsCountPill');
+    if (appCntPill) {
+      setPill(appCntPill, redCount + ' 项', redCount > 0 ? 'err' : '');
+    }
+    var appListEl = $('desktopApprovalsList');
+    if (appListEl) {
+      if (pending.length === 0) {
+        appListEl.innerHTML = '<div class="router-sub">当前无待确认的高危操作</div>';
+      } else {
+        appListEl.innerHTML = pending.map(function (pa) {
+          var id = escHTML(pa.id || '');
+          var op = escHTML((pa.primitive || '') + '.' + (pa.action || ''));
+          var summary = escHTML(pa.summary || op);
+          var pathText = escHTML(pa.target_path || '');
+          var scopeText = escHTML(pa.impact_scope || '');
+          var meta = [pathText, scopeText].filter(Boolean).join(' · ');
+          return '<div class="guard-approval-item">'
+            + '<div class="guard-item-top">'
+            + '<span class="guard-item-title" title="' + summary + '">' + summary + '</span>'
+            + '<span class="pill err">' + op + '</span>'
+            + '</div>'
+            + (meta ? '<div class="guard-item-meta" title="' + meta + '">' + meta + '</div>' : '')
+            + '<div class="guard-item-actions">'
+            + '<button type="button" class="btn btn-xs" data-decide-approval="' + id + '" data-approve="0">拒绝</button>'
+            + '<button type="button" class="btn btn-xs btn-primary" data-decide-approval="' + id + '" data-approve="1">批准执行</button>'
+            + '</div>'
+            + '</div>';
+        }).join('');
+      }
+    }
+
+    // 6. Recent receipts & one-click rollback
+    var rcptCntPill = $('desktopReceiptsCountPill');
+    if (rcptCntPill) {
+      setPill(rcptCntPill, receipts.length + ' 条', '');
+    }
+    var rcptListEl = $('desktopReceiptsList');
+    if (rcptListEl) {
+      if (receipts.length === 0) {
+        rcptListEl.innerHTML = '<div class="router-sub">暂无桌面操作记录</div>';
+      } else {
+        rcptListEl.innerHTML = receipts.slice(0, 10).map(function (r) {
+          var summary = escHTML(r.summary || ((r.primitive || '') + '.' + (r.action || '')));
+          var target = escHTML(r.target_path || '');
+          var tm = escHTML(formatShortReceiptTime(r.timestamp));
+          var snapId = escHTML(r.snapshot_id || '');
+          var actionHTML = '';
+          if (r.can_rollback && !r.rolled_back && snapId) {
+            actionHTML = '<button type="button" class="btn btn-xs" data-rollback-snap="' + snapId + '">一键撤回</button>';
+          } else if (r.rolled_back) {
+            actionHTML = '<span class="pill">已撤回</span>';
+          }
+          var metaLine = [tm, target].filter(Boolean).join(' · ');
+          return '<div class="guard-receipt-item">'
+            + '<div class="guard-item-top">'
+            + riskBadgeHTML(r.risk_level)
+            + '<span class="guard-item-title" title="' + summary + '">' + summary + '</span>'
+            + actionHTML
+            + '</div>'
+            + (metaLine ? '<div class="guard-item-meta" title="' + metaLine + '">' + metaLine + '</div>' : '')
+            + '</div>';
+        }).join('');
+      }
+    }
+
+    // 7. Quota guard & local DLP controls + counters
+    var quota = guard.quota || {};
+    var dlp = guard.dlp || {};
+    var metricsEl = $('desktopGuardMetricsText');
+    if (metricsEl) {
+      var sharedCnt = Number(quota.today_external_shares || 0);
+      var dlpCnt = Number(dlp.intercepted_count || quota.dlp_intercepted_count || 0);
+      metricsEl.textContent = '今日共享 ' + sharedCnt + ' 次 · 已拦截脱敏 ' + dlpCnt + ' 次';
+    }
+    var chkHostFirst = $('chkGuardHostFirst');
+    if (chkHostFirst && !desktopGuardState.busy) {
+      chkHostFirst.checked = quota.host_first_enabled !== false;
+    }
+    var limitInput = $('inputGuardDailyLimit');
+    if (limitInput && !desktopGuardState.busy && document.activeElement !== limitInput) {
+      limitInput.value = String(Number(quota.daily_share_soft_limit || 0));
+    }
+    var chkDlp = $('chkGuardDLPEnabled');
+    if (chkDlp && !desktopGuardState.busy) {
+      chkDlp.checked = dlp.enabled !== false;
+    }
+  }
+
+  async function refreshDesktopGuardStatus(force) {
+    var now = Date.now();
+    if (!force && desktopGuardState.snap && (now - desktopGuardState.lastFetchMs) < 4000) {
+      return;
+    }
+    desktopGuardState.lastFetchMs = now;
+    try {
+      var res = await apiJSON('/api/desktop/v1/guard/status');
+      if (res.ok && res.data && res.data.guard) {
+        renderDesktopGuardStatus(res.data.guard);
+      }
+    } catch (_) {}
+  }
+
+  var btnJumpApprovals = $('btnJumpDesktopApprovals');
+  if (btnJumpApprovals) {
+    btnJumpApprovals.addEventListener('click', function () {
+      setActiveTab('settings', true);
+      refreshDesktopGuardStatus(true);
+      var card = $('desktopSafetyGuardCard');
+      if (card && card.scrollIntoView) {
+        card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  }
+
+  var btnRefreshGuard = $('btnRefreshDesktopGuard');
+  if (btnRefreshGuard) {
+    btnRefreshGuard.addEventListener('click', async function () {
+      btnRefreshGuard.disabled = true;
+      setHint($('desktopGuardHint'), '正在刷新安全护栏状态...', '');
+      try {
+        await refreshDesktopGuardStatus(true);
+        setHint($('desktopGuardHint'), '已更新工作区、待确认任务与脱敏统计', 'ok');
+      } finally {
+        btnRefreshGuard.disabled = false;
+      }
+    });
+  }
+
+  async function addDesktopWorkspacePath(rawPath) {
+    var p = String(rawPath || '').trim();
+    if (!p) {
+      setHint($('desktopGuardHint'), '请先填写要授权的本机文件夹绝对路径', 'err');
+      return;
+    }
+    setHint($('desktopGuardHint'), '正在校验并添加授权目录...', '');
+    try {
+      var res = await apiJSON('/api/desktop/v1/workspaces', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'add', path: p })
+      });
+      if (res.ok && res.data && res.data.ok) {
+        var inp = $('desktopWsPathInput');
+        if (inp) inp.value = '';
+        await refreshDesktopGuardStatus(true);
+        setHint($('desktopGuardHint'), '已添加授权工作区并保存生效', 'ok');
+      } else {
+        setHint($('desktopGuardHint'), (res.data && res.data.error) || '添加失败，请确认目录存在且不在系统黑名单中', 'err');
+      }
+    } catch (e) {
+      setHint($('desktopGuardHint'), '添加失败：' + e.message, 'err');
+    }
+  }
+
+  var btnAddWs = $('btnAddDesktopWs');
+  if (btnAddWs) {
+    btnAddWs.addEventListener('click', async function () {
+      var inp = $('desktopWsPathInput');
+      btnAddWs.disabled = true;
+      try {
+        await addDesktopWorkspacePath(inp ? inp.value : '');
+      } finally {
+        btnAddWs.disabled = false;
+      }
+    });
+  }
+
+  var quickWsBox = $('desktopQuickWsBtns');
+  if (quickWsBox) {
+    quickWsBox.addEventListener('click', async function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('[data-quick-ws]') : null;
+      if (!btn || btn.disabled) return;
+      var p = btn.getAttribute('data-quick-path') || '';
+      btn.disabled = true;
+      try {
+        await addDesktopWorkspacePath(p);
+      } finally {
+        await refreshDesktopGuardStatus(true);
+      }
+    });
+  }
+
+  var wsListBox = $('desktopWsList');
+  if (wsListBox) {
+    wsListBox.addEventListener('click', async function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('[data-remove-desktop-ws]') : null;
+      if (!btn) return;
+      var p = btn.getAttribute('data-remove-desktop-ws') || '';
+      if (!p) return;
+      btn.disabled = true;
+      try {
+        var res = await apiJSON('/api/desktop/v1/workspaces', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'remove', path: p })
+        });
+        await refreshDesktopGuardStatus(true);
+        if (res.ok && res.data && res.data.ok) {
+          setHint($('desktopGuardHint'), '已移除该授权目录并保存', 'ok');
+        } else {
+          setHint($('desktopGuardHint'), (res.data && res.data.error) || '移除失败', 'err');
+        }
+      } catch (e) {
+        setHint($('desktopGuardHint'), '移除失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  var appListBox = $('desktopApprovalsList');
+  if (appListBox) {
+    appListBox.addEventListener('click', async function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('[data-decide-approval]') : null;
+      if (!btn) return;
+      var id = btn.getAttribute('data-decide-approval') || '';
+      var approve = btn.getAttribute('data-approve') === '1';
+      if (!id) return;
+      btn.disabled = true;
+      setHint($('desktopGuardHint'), approve ? '正在批准并执行高危操作...' : '正在拒绝该高危操作...', '');
+      try {
+        var res = await apiJSON('/api/desktop/v1/approvals/decide', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ approval_id: id, approve: approve })
+        });
+        if (res.data && res.data.guard) {
+          renderDesktopGuardStatus(res.data.guard);
+        } else {
+          await refreshDesktopGuardStatus(true);
+        }
+        if (res.ok && res.data && res.data.ok) {
+          var msg = (res.data.receipt && res.data.receipt.summary) || (approve ? '已批准并完成执行' : '已拒绝该操作');
+          setHint($('desktopGuardHint'), msg, 'ok');
+        } else {
+          setHint($('desktopGuardHint'), (res.data && res.data.error) || '处理失败', 'err');
+        }
+      } catch (e) {
+        setHint($('desktopGuardHint'), '处理异常：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  var rcptListBox = $('desktopReceiptsList');
+  if (rcptListBox) {
+    rcptListBox.addEventListener('click', async function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('[data-rollback-snap]') : null;
+      if (!btn) return;
+      var snapId = btn.getAttribute('data-rollback-snap') || '';
+      if (!snapId) return;
+      btn.disabled = true;
+      setHint($('desktopGuardHint'), '正在从快照恢复修改前状态...', '');
+      try {
+        var res = await apiJSON('/api/desktop/v1/snapshots/rollback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ snapshot_id: snapId })
+        });
+        if (res.data && res.data.guard) {
+          renderDesktopGuardStatus(res.data.guard);
+        } else {
+          await refreshDesktopGuardStatus(true);
+        }
+        if (res.ok && res.data && res.data.ok) {
+          var msg = (res.data.receipt && res.data.receipt.after_summary) || '已一键撤回至修改前状态';
+          setHint($('desktopGuardHint'), msg, 'ok');
+        } else {
+          setHint($('desktopGuardHint'), (res.data && res.data.error) || '撤回失败', 'err');
+        }
+      } catch (e) {
+        setHint($('desktopGuardHint'), '撤回异常：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  var btnSaveGuardCfg = $('btnSaveDesktopGuardCfg');
+  if (btnSaveGuardCfg) {
+    btnSaveGuardCfg.addEventListener('click', async function () {
+      var chkHost = $('chkGuardHostFirst');
+      var limitInp = $('inputGuardDailyLimit');
+      var chkDlp = $('chkGuardDLPEnabled');
+      var dailyLimit = parseInt(limitInp ? String(limitInp.value || '0') : '0', 10);
+      if (isNaN(dailyLimit) || dailyLimit < 0) {
+        setHint($('desktopGuardHint'), '每日对外共享软上限必须为大于等于 0 的整数', 'err');
+        return;
+      }
+      desktopGuardState.busy = true;
+      btnSaveGuardCfg.disabled = true;
+      setHint($('desktopGuardHint'), '正在保存护栏配置...', '');
+      try {
+        var res = await apiJSON('/api/desktop/v1/guard/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host_first_enabled: chkHost ? !!chkHost.checked : true,
+            daily_share_soft_limit: dailyLimit,
+            dlp_enabled: chkDlp ? !!chkDlp.checked : true
+          })
+        });
+        if (res.ok && res.data && res.data.guard) {
+          desktopGuardState.busy = false;
+          renderDesktopGuardStatus(res.data.guard);
+          setHint($('desktopGuardHint'), '护栏配置已保存并持久化生效', 'ok');
+        } else {
+          setHint($('desktopGuardHint'), (res.data && res.data.error) || '保存失败', 'err');
+        }
+      } catch (e) {
+        setHint($('desktopGuardHint'), '保存失败：' + e.message, 'err');
+      } finally {
+        desktopGuardState.busy = false;
+        btnSaveGuardCfg.disabled = false;
+      }
+    });
+  }
+
+  // ========================= Stage 3 (v1.8.0): Unified Intent, Onboarding, Ext Trust, Value Stats, Hotkey, CapSync & Roam =========================
+  var stage3State = {
+    lastIntentResult: null,
+    lastIntentQuery: '',
+    pendingOnboardingKey: '',
+    pendingExtTrustId: '',
+    hotkeyBusy: false,
+    capSyncLoaded: false
+  };
+
+  function routeDisplayLabel(route) {
+    switch (String(route || '').toLowerCase()) {
+      case 'browser': return '浏览器协同';
+      case 'router': return '路由器配置';
+      case 'desktop': return '本机工作区';
+      case 'local_agent_cli': return '本机智能体';
+      default: return route || '自动分拣';
+    }
+  }
+
+  function formatGuardMinutes(mins) {
+    var n = parseInt(mins, 10) || 0;
+    if (n <= 0) return '0m';
+    if (n < 60) return n + 'm';
+    var h = Math.floor(n / 60);
+    var m = n % 60;
+    return m > 0 ? (h + 'h ' + m + 'm') : (h + 'h');
+  }
+
+  function renderIntentResult(res) {
+    var card = $('intentResultCard');
+    var routePill = $('intentRoutePill');
+    var statusPill = $('intentStatusPill');
+    var ansEl = $('intentResultAnswer');
+    var metaEl = $('intentResultMeta');
+    var saveBtn = $('btnIntentSaveRecipe');
+    if (!card) return;
+
+    stage3State.lastIntentResult = res || null;
+    card.classList.remove('hidden');
+
+    var route = (res && (res.route || (res.plan && res.plan.route))) || '';
+    if (routePill) {
+      routePill.textContent = routeDisplayLabel(route);
+      routePill.className = 'pill';
+    }
+
+    var st = (res && res.status) || (res && res.ok ? 'executed' : 'failed');
+    if (statusPill) {
+      if (st === 'executed') {
+        statusPill.textContent = '已完成';
+        statusPill.className = 'pill ok';
+      } else if (st === 'dry_run') {
+        statusPill.textContent = 'Dry-Run 预览';
+        statusPill.className = 'pill warn';
+      } else if (st === 'pending_approval') {
+        statusPill.textContent = '待人工确认';
+        statusPill.className = 'pill warn';
+      } else {
+        statusPill.textContent = '执行受阻';
+        statusPill.className = 'pill err';
+      }
+    }
+
+    var answerText = (res && (res.answer || res.error)) || '已完成处理';
+    if (ansEl) ansEl.textContent = answerText;
+
+    var metaParts = [];
+    if (res && res.receipt && res.receipt.receipt_id) {
+      metaParts.push('回执 ' + res.receipt.receipt_id);
+    }
+    if (res && res.receipt && res.receipt.snapshot_id) {
+      metaParts.push('已留存快照（可撤回）');
+    }
+    if (res && res.pending_approval && res.pending_approval.id) {
+      metaParts.push('红档审批 ' + res.pending_approval.id + '（请前往设置页确认）');
+    }
+    if (res && res.dlp_hits > 0) {
+      metaParts.push('端侧脱敏 ' + res.dlp_hits + ' 处');
+    }
+    if (res && res.duration_ms > 0) {
+      metaParts.push(res.duration_ms + 'ms');
+    }
+    if (metaEl) {
+      if (metaParts.length > 0) {
+        metaEl.textContent = metaParts.join(' · ');
+        metaEl.title = metaEl.textContent;
+        metaEl.classList.remove('hidden');
+      } else {
+        metaEl.textContent = '';
+        metaEl.classList.add('hidden');
+      }
+    }
+    if (saveBtn) {
+      saveBtn.disabled = !(res && res.ok);
+    }
+    setHint($('intentResultHint'), '', '');
+  }
+
+  async function submitIntentQuery() {
+    var inp = $('intentQueryInput');
+    var btn = $('btnIntentSubmit');
+    if (!inp || !btn) return;
+    var q = String(inp.value || '').trim();
+    if (!q) {
+      inp.focus();
+      return;
+    }
+    stage3State.lastIntentQuery = q;
+    btn.disabled = true;
+    btn.textContent = '处理中...';
+    try {
+      var res = await apiJSON('/api/intent/plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q })
+      });
+      renderIntentResult(res.data || { ok: false, status: 'failed', error: '请求失败' });
+      refreshDesktopGuardStatus(true);
+    } catch (e) {
+      renderIntentResult({ ok: false, status: 'failed', error: '执行失败：' + e.message });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '执行';
+    }
+  }
+
+  if ($('btnIntentSubmit')) {
+    $('btnIntentSubmit').addEventListener('click', submitIntentQuery);
+  }
+  if ($('intentQueryInput')) {
+    $('intentQueryInput').addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        submitIntentQuery();
+      }
+    });
+  }
+  if ($('btnIntentResultClose')) {
+    $('btnIntentResultClose').addEventListener('click', function () {
+      var card = $('intentResultCard');
+      if (card) card.classList.add('hidden');
+    });
+  }
+  if ($('btnIntentSaveRecipe')) {
+    $('btnIntentSaveRecipe').addEventListener('click', async function () {
+      var btn = this;
+      var last = stage3State.lastIntentResult;
+      var q = stage3State.lastIntentQuery || ($('intentQueryInput') ? String($('intentQueryInput').value || '').trim() : '');
+      if (!q && (!last || !last.recipe_json)) return;
+      btn.disabled = true;
+      try {
+        var name = q ? q.slice(0, 24) : '快捷配方';
+        var res = await apiJSON('/api/intent/quick-recipes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: name,
+            query: q,
+            route: (last && last.route) || '',
+            recipe_json: (last && last.recipe_json) || ''
+          })
+        });
+        if (res.ok && res.data && res.data.ok) {
+          setHint($('intentResultHint'), '已存为免 Token 快捷配方，下次可直接复用', 'ok');
+        } else {
+          setHint($('intentResultHint'), (res.data && res.data.error) || '保存快捷配方失败', 'err');
+        }
+      } catch (e) {
+        setHint($('intentResultHint'), '保存失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function renderToolOnboardingBanner(status) {
+    var banner = $('toolOnboardingBanner');
+    var txt = $('toolOnboardingBannerText');
+    if (!banner || !txt) return;
+    var items = (status && Array.isArray(status.new_tools)) ? status.new_tools.filter(function (t) { return t && !t.aligned; }) : [];
+    if (items.length === 0) {
+      stage3State.pendingOnboardingKey = '';
+      banner.classList.add('hidden');
+      return;
+    }
+    var first = items[0];
+    stage3State.pendingOnboardingKey = first.key || '';
+    var label = first.name || first.key || 'AI 工具';
+    txt.textContent = items.length > 1
+      ? ('检测到新装 ' + label + ' 等 ' + items.length + ' 个 AI 工具，可一键对齐')
+      : ('检测到新装 ' + label + '，可一键对齐 MCP 与防风控基线');
+    txt.title = txt.textContent;
+    banner.classList.remove('hidden');
+  }
+
+  if ($('btnOnboardingAlign')) {
+    $('btnOnboardingAlign').addEventListener('click', async function () {
+      var key = stage3State.pendingOnboardingKey;
+      if (!key) return;
+      var btn = this;
+      btn.disabled = true;
+      try {
+        var res = await apiJSON('/api/onboarding/align', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: key })
+        });
+        if (res.data && res.data.status) {
+          renderToolOnboardingBanner(res.data.status);
+        }
+        refreshDesktopGuardStatus(true);
+      } catch (_) {
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($('btnOnboardingDismiss')) {
+    $('btnOnboardingDismiss').addEventListener('click', async function () {
+      var key = stage3State.pendingOnboardingKey;
+      if (!key) return;
+      var btn = this;
+      btn.disabled = true;
+      try {
+        var res = await apiJSON('/api/onboarding/dismiss', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: key })
+        });
+        if (res.data && res.data.status) {
+          renderToolOnboardingBanner(res.data.status);
+        }
+      } catch (_) {
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function renderExtTrustPending(list) {
+    var banner = $('extTrustPendingBanner');
+    var txt = $('extTrustBannerText');
+    if (!banner || !txt) return;
+    if (!Array.isArray(list) || list.length === 0) {
+      stage3State.pendingExtTrustId = '';
+      banner.classList.add('hidden');
+      return;
+    }
+    var first = list[0];
+    stage3State.pendingExtTrustId = first.request_id || '';
+    var src = first.source_label || '本机浏览器助手';
+    txt.textContent = src + ' 请求免输码继承路由器凭证，是否允许？';
+    txt.title = txt.textContent;
+    banner.classList.remove('hidden');
+  }
+
+  async function decideExtTrust(approve) {
+    var reqId = stage3State.pendingExtTrustId;
+    if (!reqId) return;
+    var b1 = $('btnExtTrustApprove');
+    var b2 = $('btnExtTrustReject');
+    if (b1) b1.disabled = true;
+    if (b2) b2.disabled = true;
+    try {
+      await apiJSON('/api/ext/trust/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ request_id: reqId, approve: !!approve })
+      });
+      var pend = await apiJSON('/api/ext/trust/pending');
+      renderExtTrustPending(pend.data && pend.data.pending);
+    } catch (_) {
+    } finally {
+      if (b1) b1.disabled = false;
+      if (b2) b2.disabled = false;
+    }
+  }
+  if ($('btnExtTrustApprove')) {
+    $('btnExtTrustApprove').addEventListener('click', function () { decideExtTrust(true); });
+  }
+  if ($('btnExtTrustReject')) {
+    $('btnExtTrustReject').addEventListener('click', function () { decideExtTrust(false); });
+  }
+
+  function renderWeeklyValueStats(stats) {
+    if (!stats) return;
+    if ($('weeklyValueWeekPill') && stats.week_key) {
+      $('weeklyValueWeekPill').textContent = stats.week_key;
+    }
+    if ($('valStatGuardTime')) $('valStatGuardTime').textContent = formatGuardMinutes(stats.guard_minutes);
+    if ($('valStatAutoHeals')) $('valStatAutoHeals').textContent = String(stats.auto_heals || 0);
+    if ($('valStatSharedCalls')) $('valStatSharedCalls').textContent = String(stats.shared_cli_saved_calls || 0);
+    if ($('valStatDlpHits')) $('valStatDlpHits').textContent = String(stats.dlp_interceptions || 0);
+  }
+
+  function renderHotkeyStatus(st) {
+    if (!st) return;
+    var pill = $('hotkeyStatusPill');
+    var chk = $('chkHotkeyEnabled');
+    var inp = $('inputHotkeyCombo');
+    if (pill) {
+      if (!st.enabled) {
+        pill.textContent = '热键未启用';
+        pill.className = 'pill';
+      } else if (st.conflict) {
+        pill.textContent = '热键冲突';
+        pill.className = 'pill err';
+      } else if (st.active) {
+        pill.textContent = '热键已生效';
+        pill.className = 'pill ok';
+      } else {
+        pill.textContent = '热键待命';
+        pill.className = 'pill';
+      }
+      pill.title = st.message || '';
+    }
+    if (!stage3State.hotkeyBusy) {
+      if (chk) chk.checked = !!st.enabled;
+      if (inp && document.activeElement !== inp && st.combo) {
+        inp.value = st.combo;
+      }
+    }
+  }
+
+  if ($('btnSaveHotkey')) {
+    $('btnSaveHotkey').addEventListener('click', async function () {
+      var btn = this;
+      var chk = $('chkHotkeyEnabled');
+      var inp = $('inputHotkeyCombo');
+      var combo = inp ? String(inp.value || '').trim() : 'Alt+Shift+A';
+      stage3State.hotkeyBusy = true;
+      btn.disabled = true;
+      setHint($('hotkeyHint'), '正在保存并应用全局热键...', '');
+      try {
+        var res = await apiJSON('/api/hotkey/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled: chk ? !!chk.checked : true,
+            combo: combo
+          })
+        });
+        if (res.ok && res.data && res.data.ok) {
+          stage3State.hotkeyBusy = false;
+          renderHotkeyStatus(res.data.status);
+          var msg = (res.data.status && res.data.status.message) || '全局热键已保存并持久化';
+          setHint($('hotkeyHint'), msg, (res.data.status && res.data.status.conflict) ? 'warn' : 'ok');
+        } else {
+          setHint($('hotkeyHint'), (res.data && res.data.error) || '保存热键失败', 'err');
+        }
+      } catch (e) {
+        setHint($('hotkeyHint'), '保存热键失败：' + e.message, 'err');
+      } finally {
+        stage3State.hotkeyBusy = false;
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function renderCapabilitySync(recipes, samples, offline) {
+    var sumEl = $('capSyncSummary');
+    var listEl = $('capSyncList');
+    var teamList = Array.isArray(recipes) ? recipes : [];
+    var sampleList = Array.isArray(samples) ? samples : [];
+    if (sumEl) {
+      sumEl.textContent = '团队配方 ' + teamList.length + ' 条 · 纯白内置样板 ' + sampleList.length + ' 条' + (offline ? '（离线缓存态）' : '（已同步）');
+    }
+    if (!listEl) return;
+    var combined = teamList.length > 0 ? teamList.slice(0, 4) : sampleList.slice(0, 4);
+    if (combined.length === 0) {
+      listEl.innerHTML = '<div class="router-sub">暂无同步配方</div>';
+      return;
+    }
+    listEl.innerHTML = combined.map(function (item) {
+      var targetTag = routeDisplayLabel(item.target || 'desktop');
+      var name = escHTML(item.name || item.id || '未命名配方');
+      var desc = escHTML(item.description || '');
+      return '<div class="compact-row" title="' + desc + '">' +
+        '<span class="row-dot on"></span>' +
+        '<span class="row-name">' + name + '</span>' +
+        '<span class="pill">' + escHTML(targetTag) + '</span>' +
+        '</div>';
+    }).join('');
+  }
+
+  async function refreshCapabilitySync() {
+    try {
+      var r1 = await apiJSON('/api/capabilities/recipes');
+      var r2 = await apiJSON('/api/capabilities/samples');
+      var recipes = (r1.data && Array.isArray(r1.data.recipes)) ? r1.data.recipes : [];
+      var samples = (r2.data && Array.isArray(r2.data.samples)) ? r2.data.samples : [];
+      renderCapabilitySync(recipes, samples, !!(r1.data && r1.data.offline));
+      stage3State.capSyncLoaded = true;
+    } catch (_) {}
+  }
+
+  if ($('btnCapSyncRefresh')) {
+    $('btnCapSyncRefresh').addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      try {
+        await refreshCapabilitySync();
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if ($('btnRoamBackup')) {
+    $('btnRoamBackup').addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      setHint($('roamProfileHint'), '正在打包纯白偏好并备份到路由器...', '');
+      try {
+        var res = await apiJSON('/api/profile/roam/backup', { method: 'POST' });
+        if (res.ok && res.data && res.data.ok) {
+          setHint($('roamProfileHint'), res.data.message || '已备份到路由器', 'ok');
+        } else {
+          setHint($('roamProfileHint'), (res.data && res.data.error) || '备份失败', 'err');
+        }
+      } catch (e) {
+        setHint($('roamProfileHint'), '备份失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($('btnRoamRestore')) {
+    $('btnRoamRestore').addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      setHint($('roamProfileHint'), '正在从路由器拉取并校验纯白漫游配置...', '');
+      try {
+        var res = await apiJSON('/api/profile/roam/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        if (res.ok && res.data && res.data.ok) {
+          setHint($('roamProfileHint'), res.data.message || '已从路由器恢复配置', 'ok');
+          refreshStage3Status(true);
+          refreshDesktopGuardStatus(true);
+        } else {
+          setHint($('roamProfileHint'), (res.data && res.data.error) || '恢复失败', 'err');
+        }
+      } catch (e) {
+        setHint($('roamProfileHint'), '恢复失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($('btnRoamExport')) {
+    $('btnRoamExport').addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      setHint($('roamProfileHint'), '正在生成纯白漫游配置包...', '');
+      try {
+        var res = await apiJSON('/api/profile/roam/export');
+        if (res.ok && res.data && res.data.json) {
+          var blob = new Blob([res.data.json], { type: 'application/json;charset=utf-8' });
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement('a');
+          a.href = url;
+          a.download = 'cairn-profile-roam.json';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+          setHint($('roamProfileHint'), '已导出纯白配置文件 cairn-profile-roam.json（零密钥、零路径）', 'ok');
+        } else {
+          setHint($('roamProfileHint'), (res.data && res.data.error) || '导出失败', 'err');
+        }
+      } catch (e) {
+        setHint($('roamProfileHint'), '导出失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  async function refreshStage3Status(forceCapSync) {
+    try {
+      var vs = await apiJSON('/api/value-stats');
+      if (vs.ok && vs.data && vs.data.stats) renderWeeklyValueStats(vs.data.stats);
+    } catch (_) {}
+    try {
+      var ob = await apiJSON('/api/onboarding/status');
+      if (ob.ok && ob.data && ob.data.status) renderToolOnboardingBanner(ob.data.status);
+    } catch (_) {}
+    try {
+      var et = await apiJSON('/api/ext/trust/pending');
+      if (et.ok && et.data) renderExtTrustPending(et.data.pending);
+    } catch (_) {}
+    try {
+      var hk = await apiJSON('/api/hotkey/status');
+      if (hk.ok && hk.data && hk.data.status) renderHotkeyStatus(hk.data.status);
+    } catch (_) {}
+    if (forceCapSync || !stage3State.capSyncLoaded) {
+      refreshCapabilitySync();
+    }
   }
 
   refreshAll(true);

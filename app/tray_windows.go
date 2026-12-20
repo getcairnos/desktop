@@ -34,9 +34,11 @@ var (
 )
 
 const (
-	wmNull          = 0x0000
-	wmDestroy       = 0x0002
-	wmCommand       = 0x0111
+	wmNull            = 0x0000
+	wmDestroy         = 0x0002
+	wmQueryEndSession = 0x0011
+	wmEndSession      = 0x0016
+	wmCommand         = 0x0111
 	wmLButtonDblClk  = 0x0203
 	wmRButtonUp      = 0x0205
 	wmPowerBroadcast = 0x0218
@@ -172,6 +174,7 @@ type TrayCallbacks struct {
 	OnToggleAuto           func()
 	OnToggleRoamingService func(running bool)
 	OnOpenRouter           func()
+	OnPowerSuspend         func(reason string)
 	OnPowerResume          func()
 	OnExit                 func()
 }
@@ -633,12 +636,26 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		case wmPowerBroadcast:
 			switch uint32(wParam) {
-			case pbtAPMSuspend, pbtAPMResumeSuspend, pbtAPMResumeAutomatic:
+			case pbtAPMSuspend:
+				if t.cb.OnPowerSuspend != nil {
+					t.cb.OnPowerSuspend("suspend")
+				}
+			case pbtAPMResumeSuspend, pbtAPMResumeAutomatic:
 				if t.cb.OnPowerResume != nil {
 					go t.cb.OnPowerResume()
 				}
 			}
 			return 1
+		case wmQueryEndSession:
+			if t.cb.OnPowerSuspend != nil {
+				t.cb.OnPowerSuspend("shutdown")
+			}
+			return 1
+		case wmEndSession:
+			if wParam == 0 && t.cb.OnPowerResume != nil {
+				go t.cb.OnPowerResume()
+			}
+			return 0
 		case wmCairnQuit:
 			_, _, _ = procDestroyWindow.Call(hwnd)
 			return 0

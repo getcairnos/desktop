@@ -19,6 +19,7 @@ func main() {
 	doctorJSON := flag.Bool("doctor-json", false, "仅执行只读本机网络体检并输出 JSON 后退出")
 	envStatusJSON := flag.Bool("env-status-json", false, "仅执行只读本机环境（时区/区域/出口一致度）查询并输出 JSON 后退出")
 	mcpStdio := flag.Bool("mcp-stdio", false, "以标准 MCP stdio JSON-RPC 桥接模式运行，转发至已配对成蹊路由器 /mcp")
+	mcpLocalStdio := flag.Bool("mcp-local-stdio", false, "以标准本机桌面原语 MCP stdio JSON-RPC 模式运行（受安全工作区、快照与端侧脱敏盾保护）")
 	mcpURL := flag.String("mcp-url", "", "MCP stdio 模式可选覆盖的目标 /mcp URL")
 	mcpToken := flag.String("mcp-token", "", "MCP stdio 模式可选覆盖的 Bearer Token")
 	applyEnvSystem := flag.String("apply-env-system", "", "内部提权子进程参数：应用系统级环境配置 JSON 文件路径")
@@ -30,7 +31,7 @@ func main() {
 	uninstallRoamingSvcAlias := flag.Bool("uninstall-roaming-svc", false, "停止并彻底卸载 CairnRoamingSvc 轻量系统服务（需管理员权限，简写）")
 	cleanHostsConflicts := flag.Bool("clean-hosts-conflicts", false, "内部提权参数：备份并注释本机 hosts 中的 AI 域名冲突条目后退出（需管理员权限）")
 	doInstall := flag.Bool("install", false, "无 UAC 安装至当前用户目录并创建快捷方式与标准卸载项")
-	doUninstall := flag.Bool("uninstall", false, "彻底卸载当前用户安装的成蹊电脑助手（零残留）")
+	doUninstall := flag.Bool("uninstall", false, "彻底卸载当前用户安装的 AI 电脑助手（零残留）")
 	desktopShortcut := flag.Bool("desktop-shortcut", true, "配合 --install 使用：是否创建桌面快捷方式")
 	noLaunch := flag.Bool("no-launch", false, "配合 --install 使用：安装完成后不自动启动主面板")
 	fromSetup := flag.Bool("from-setup", false, "内部参数：由单文件安装器调用")
@@ -91,6 +92,10 @@ func main() {
 
 	if *applyEnvSystem != "" {
 		os.Exit(RunApplyEnvSystemCLI(*applyEnvSystem, *applyEnvResult))
+	}
+
+	if *mcpLocalStdio {
+		os.Exit(RunLocalMcpStdio(context.Background(), os.Stdin, os.Stdout))
 	}
 
 	if *mcpStdio {
@@ -223,9 +228,10 @@ func main() {
 				tray.RequestUpdate(AppNameCN, "开启护航服务失败："+err.Error())
 			}
 		},
-		OnOpenRouter:  app.OpenRouterAdmin,
-		OnPowerResume: app.OnPowerResume,
-		OnExit:        app.Shutdown,
+		OnOpenRouter:   app.OpenRouterAdmin,
+		OnPowerSuspend: app.OnPowerSuspend,
+		OnPowerResume:  app.OnPowerResume,
+		OnExit:         app.Shutdown,
 	})
 	app.SetTray(tray)
 

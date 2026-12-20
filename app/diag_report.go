@@ -445,7 +445,7 @@ func (a *AppController) BuildFullDiagReport(ctx context.Context) FullDiagReport 
 
 	// Build unified plain-text sanitized diagnostic report
 	var sb strings.Builder
-	sb.WriteString("=== 成蹊电脑助手 · 全链路脱敏诊断报告 ===\n")
+	sb.WriteString("=== AI 电脑助手 · 全链路脱敏诊断报告 ===\n")
 	sb.WriteString(fmt.Sprintf("体检时间: %s\n", time.Now().Format(time.RFC3339)))
 	sb.WriteString(fmt.Sprintf("助手版本: %s | 角色权限: %s (can_write=%v)\n", snap.VersionDisplay, snap.Role, snap.CanWrite))
 	if bundleRes.DiagCode != "" {

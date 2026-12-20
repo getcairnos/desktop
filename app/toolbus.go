@@ -18,9 +18,24 @@ type ToolDefinition struct {
 }
 
 type ToolExecResult struct {
-	OK     bool   `json:"ok"`
-	Result any    `json:"result"`
-	Error  string `json:"error"`
+	OK                 bool                   `json:"ok"`
+	Status             string                 `json:"status,omitempty"`
+	Result             any                    `json:"result"`
+	Error              string                 `json:"error"`
+	ApprovalID         string                 `json:"approval_id,omitempty"`
+	ApprovalTimeoutSec int                    `json:"approval_timeout_sec,omitempty"`
+	RiskLevel          string                 `json:"risk_level,omitempty"`
+	Summary            string                 `json:"summary,omitempty"`
+	ActionPreview      string                 `json:"action_preview,omitempty"`
+	WhiteBoxReceipt    *WhiteBoxActionReceipt `json:"whitebox_receipt,omitempty"`
+}
+
+type pendingBusApprovalEntry struct {
+	InvocationID string
+	ResultURL    string
+	Token        string
+	Client       *RouterClient
+	ExpiresAt    time.Time
 }
 
 func GetToolBusDefinitions() []ToolDefinition {
@@ -157,6 +172,73 @@ func GetToolBusDefinitions() []ToolDefinition {
 				"required": []string{"action"},
 			},
 		},
+		{
+			Name:        "desktop_fs_table",
+			Description: "在已授权本机工作区内安全浏览、检索、读写文本/CSV/JSON、汇总表格、导出标准 .xlsx 或审批删除文件（受安全护栏、自动快照与端侧脱敏盾保护）",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":              map[string]any{"type": "string", "enum": []string{"list_dir", "search_files", "read_file", "summarize_table", "write_file", "export_xlsx", "delete_file"}},
+					"dry_run":             map[string]any{"type": "boolean"},
+					"path":                map[string]any{"type": "string"},
+					"query":               map[string]any{"type": "string"},
+					"content":             map[string]any{"type": "string"},
+					"recursive":           map[string]any{"type": "boolean"},
+					"max_depth":           map[string]any{"type": "integer"},
+					"limit":               map[string]any{"type": "integer"},
+					"overwrite_important": map[string]any{"type": "boolean"},
+					"sheet_name":          map[string]any{"type": "string"},
+					"headers":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"rows":                map[string]any{"type": "array"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "desktop_tool_exec",
+			Description: "在已授权本机工作区内基于白名单与参数数组无黑框执行开发命令（高危子命令自动挂起红档人工审批）",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":      map[string]any{"type": "string", "enum": []string{"run"}},
+					"dry_run":     map[string]any{"type": "boolean"},
+					"command":     map[string]any{"type": "string"},
+					"args":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"cwd":         map[string]any{"type": "string"},
+					"timeout_sec": map[string]any{"type": "integer"},
+				},
+				"required": []string{"command", "cwd"},
+			},
+		},
+		{
+			Name:        "desktop_synergy",
+			Description: "本机桌面协同原语：读写剪贴板（写入自动快照可撤回）、发托盘气泡通知、安全打开授权工作区文件或目录",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":  map[string]any{"type": "string", "enum": []string{"clipboard_read", "clipboard_write", "notify_tray", "open_workspace_item"}},
+					"dry_run": map[string]any{"type": "boolean"},
+					"text":    map[string]any{"type": "string"},
+					"title":   map[string]any{"type": "string"},
+					"message": map[string]any{"type": "string"},
+					"path":    map[string]any{"type": "string"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "desktop_recipe_run",
+			Description: "校验并执行 cairn.desktop.skill/v1 声明式 JSON 配方，支持 Dry-Run 试跑预览与逐档安全护栏",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":  map[string]any{"type": "string", "enum": []string{"run"}},
+					"dry_run": map[string]any{"type": "boolean"},
+					"recipe":  map[string]any{"type": "object"},
+				},
+				"required": []string{"recipe"},
+			},
+		},
 	}
 }
 
@@ -267,6 +349,7 @@ type ToolBusSentinel struct {
 	reqCancel        context.CancelFunc
 	activeClient     *RouterClient
 	reconnectPending bool
+	pendingApprovals map[string]pendingBusApprovalEntry
 	clientID         string
 	clientName       string
 	pollTimeout      int
@@ -347,6 +430,7 @@ func (s *ToolBusSentinel) Stop() {
 	done := s.done
 	s.cancel = nil
 	s.done = nil
+	s.pendingApprovals = nil
 	s.mu.Unlock()
 
 	if cancel != nil {
@@ -569,16 +653,164 @@ func (s *ToolBusSentinel) runLoop(ctx context.Context, creds PairingCache, clien
 				s.onInvocation(inv.Tool, execRes.OK)
 			}
 
-			reportBody := map[string]any{
-				"client_id":     s.clientID,
-				"invocation_id": inv.InvocationID,
-				"ok":            execRes.OK,
-				"result":        execRes.Result,
-				"error":         execRes.Error,
+			isPendingApproval := strings.EqualFold(strings.TrimSpace(execRes.Status), "pending_approval") && strings.TrimSpace(execRes.ApprovalID) != ""
+			approvalID := strings.TrimSpace(execRes.ApprovalID)
+			if isPendingApproval {
+				timeoutSec := execRes.ApprovalTimeoutSec
+				if timeoutSec <= 0 {
+					timeoutSec = 300
+				}
+				now := time.Now()
+				s.mu.Lock()
+				if s.pendingApprovals == nil {
+					s.pendingApprovals = make(map[string]pendingBusApprovalEntry)
+				}
+				for k, v := range s.pendingApprovals {
+					if !v.ExpiresAt.IsZero() && now.After(v.ExpiresAt) {
+						delete(s.pendingApprovals, k)
+					}
+				}
+				s.pendingApprovals[approvalID] = pendingBusApprovalEntry{
+					InvocationID: inv.InvocationID,
+					ResultURL:    resultURL,
+					Token:        token,
+					Client:       rc,
+					ExpiresAt:    now.Add(time.Duration(timeoutSec+60) * time.Second),
+				}
+				s.mu.Unlock()
 			}
-			_, _, _, _ = rc.doJSON(ctx, http.MethodPost, resultURL, token, reportBody, 15*time.Second)
+
+			reportBody := buildBusResultReportBody(s.clientID, inv.InvocationID, execRes)
+			if _, _, _, err := rc.doJSON(ctx, http.MethodPost, resultURL, token, reportBody, 15*time.Second); err != nil && isPendingApproval {
+				s.mu.Lock()
+				delete(s.pendingApprovals, approvalID)
+				s.mu.Unlock()
+			}
 		}
 	}
+}
+
+// buildBusResultReportBody maps ToolExecResult to the router's POST /api/ai-butler/bus/result contract,
+// supporting both intermediate status:"pending_approval" timer extension and final whitebox_receipt pass-through.
+func buildBusResultReportBody(clientID, invocationID string, execRes ToolExecResult) map[string]any {
+	statusNorm := strings.ToLower(strings.TrimSpace(execRes.Status))
+	if statusNorm == "pending_approval" {
+		timeoutSec := execRes.ApprovalTimeoutSec
+		if timeoutSec <= 0 {
+			timeoutSec = 300
+		}
+		risk := strings.ToLower(strings.TrimSpace(execRes.RiskLevel))
+		if risk == "" {
+			risk = "red"
+		}
+		summary := strings.TrimSpace(execRes.Summary)
+		if summary == "" && execRes.WhiteBoxReceipt != nil {
+			summary = strings.TrimSpace(execRes.WhiteBoxReceipt.Summary)
+		}
+		if summary == "" {
+			summary = "高危桌面操作待本机人工确认"
+		}
+		body := map[string]any{
+			"client_id":            clientID,
+			"invocation_id":        invocationID,
+			"status":               "pending_approval",
+			"risk_level":           risk,
+			"summary":              summary,
+			"approval_timeout_sec": timeoutSec,
+		}
+		if strings.TrimSpace(execRes.ActionPreview) != "" {
+			body["action_preview"] = strings.TrimSpace(execRes.ActionPreview)
+		}
+		return body
+	}
+
+	body := map[string]any{
+		"client_id":     clientID,
+		"invocation_id": invocationID,
+		"ok":            execRes.OK,
+		"result":        execRes.Result,
+		"error":         execRes.Error,
+	}
+	if statusNorm != "" {
+		body["status"] = statusNorm
+	}
+	if strings.TrimSpace(execRes.RiskLevel) != "" {
+		body["risk_level"] = strings.ToLower(strings.TrimSpace(execRes.RiskLevel))
+	}
+	if strings.TrimSpace(execRes.Summary) != "" {
+		body["summary"] = strings.TrimSpace(execRes.Summary)
+	}
+	if execRes.WhiteBoxReceipt != nil {
+		wb := map[string]any{
+			"executed":     execRes.OK,
+			"risk_level":   strings.ToLower(strings.TrimSpace(execRes.WhiteBoxReceipt.RiskLevel)),
+			"snapshot_id":  strings.TrimSpace(execRes.WhiteBoxReceipt.SnapshotID),
+			"summary":      strings.TrimSpace(execRes.WhiteBoxReceipt.Summary),
+			"field_label":  firstNonEmptyStr(execRes.WhiteBoxReceipt.Primitive, execRes.WhiteBoxReceipt.Action),
+			"before_value": strings.TrimSpace(execRes.WhiteBoxReceipt.BeforeSummary),
+			"after_value":  strings.TrimSpace(execRes.WhiteBoxReceipt.AfterSummary),
+			"reversible":   execRes.WhiteBoxReceipt.CanRollback,
+		}
+		body["whitebox_receipt"] = wb
+		if body["risk_level"] == nil && wb["risk_level"] != "" {
+			body["risk_level"] = wb["risk_level"]
+		}
+		if body["summary"] == nil && wb["summary"] != "" {
+			body["summary"] = wb["summary"]
+		}
+	}
+	return body
+}
+
+// CompletePendingApproval submits the final decision and WhiteBoxActionReceipt to the router Tool Bus
+// for an invocation that previously entered status:"pending_approval".
+func (s *ToolBusSentinel) CompletePendingApproval(ctx context.Context, approvalID string, approved, okFlag bool, wbReceipt *WhiteBoxActionReceipt, errMsg string) error {
+	if s == nil {
+		return nil
+	}
+	id := strings.TrimSpace(approvalID)
+	if id == "" {
+		return nil
+	}
+	now := time.Now()
+	s.mu.Lock()
+	for k, v := range s.pendingApprovals {
+		if !v.ExpiresAt.IsZero() && now.After(v.ExpiresAt) {
+			delete(s.pendingApprovals, k)
+		}
+	}
+	entry, exists := s.pendingApprovals[id]
+	if exists {
+		delete(s.pendingApprovals, id)
+	}
+	clientID := s.clientID
+	s.mu.Unlock()
+	if !exists || entry.Client == nil || entry.ResultURL == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	status := "completed"
+	if !approved {
+		status = "rejected"
+	} else if !okFlag {
+		status = "failed"
+	}
+	res := ToolExecResult{
+		OK:              okFlag,
+		Status:          status,
+		Result:          map[string]any{"ok": okFlag, "approval_id": id, "status": status},
+		Error:           strings.TrimSpace(errMsg),
+		WhiteBoxReceipt: wbReceipt,
+	}
+	if wbReceipt != nil {
+		res.RiskLevel = wbReceipt.RiskLevel
+		res.Summary = wbReceipt.Summary
+	}
+	reportBody := buildBusResultReportBody(clientID, entry.InvocationID, res)
+	_, _, _, err := entry.Client.doJSON(ctx, http.MethodPost, entry.ResultURL, entry.Token, reportBody, 15*time.Second)
+	return err
 }
 
 func parseBusInvocations(raw string) []BusInvocation {
