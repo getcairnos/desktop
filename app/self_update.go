@@ -82,6 +82,7 @@ type SelfUpdateManager struct {
 	onBalloon        func(title, body string)
 	releaseSingleFn  func()
 	requestExitFn    func()
+	handoffStateFn   func(active bool)
 
 	// Testable hooks
 	exePathFn          func() (string, error)
@@ -154,6 +155,15 @@ func (m *SelfUpdateManager) SetLifecycleHooks(releaseSingleFn, requestExitFn fun
 	m.mu.Lock()
 	m.releaseSingleFn = releaseSingleFn
 	m.requestExitFn = requestExitFn
+	m.mu.Unlock()
+}
+
+// SetHandoffStateHook registers an optional hook called immediately before launching the newly
+// swapped binary (active=true) and rolled back (active=false) if launching fails, closing the
+// 180ms window between spawning the new process and triggering graceful exit.
+func (m *SelfUpdateManager) SetHandoffStateHook(fn func(active bool)) {
+	m.mu.Lock()
+	m.handoffStateFn = fn
 	m.mu.Unlock()
 }
 
@@ -1134,6 +1144,7 @@ func (m *SelfUpdateManager) ApplySelfUpdate(ctx context.Context) error {
 	reloadSvcFn := m.reloadRoamingSvcFn
 	releaseFn := m.releaseSingleFn
 	exitFn := m.requestExitFn
+	handoffFn := m.handoffStateFn
 	m.mu.RUnlock()
 
 	if minBytes <= 0 {
@@ -1177,13 +1188,20 @@ func (m *SelfUpdateManager) ApplySelfUpdate(ctx context.Context) error {
 		rCancel()
 	}
 
-	// Release single-instance mutex before spawning the new executable so it starts cleanly.
+	// Release single-instance mutex and mark self-update handoff BEFORE spawning the new binary
+	// so any concurrent exit during the 180ms flush window preserves CairnRoamingSvc's TUN & WFP guard.
+	if handoffFn != nil {
+		handoffFn(true)
+	}
 	if releaseFn != nil {
 		releaseFn()
 	}
 
 	if launchFn != nil {
 		if err := launchFn(exePath); err != nil {
+			if handoffFn != nil {
+				handoffFn(false)
+			}
 			return m.failUpdate(fmt.Errorf("新版已就位，但拉起新进程失败，请手动双击打开: %w", err))
 		}
 	}
@@ -1443,6 +1461,8 @@ func syncCompanionFilesFromBundleZip(zipPath, targetDir string) error {
 		}
 		if err := atomicReplaceFile(tmpPath, destPath); err != nil {
 			_ = os.Remove(tmpPath)
+		} else if strings.EqualFold(destName, easyTierBinaryName) {
+			_ = writeSHA256Sidecar(destPath)
 		}
 	}
 	return nil

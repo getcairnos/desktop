@@ -47,21 +47,44 @@ type WFPRuleSpec struct {
 	Reason        string `json:"reason"`
 }
 
+// WFPApplyResult captures per-action counts and skipped executable paths from WFPBackend.ApplyRules.
+type WFPApplyResult struct {
+	TotalApplied    int
+	PermitApplied   int
+	BlockApplied    int
+	SkippedAppPaths []string
+}
+
+func countWFPRuleActions(rules []WFPRuleSpec) (permitCount, blockCount int) {
+	for _, r := range rules {
+		switch r.Action {
+		case WFPActionPermit:
+			permitCount++
+		case WFPActionBlock:
+			blockCount++
+		}
+	}
+	return permitCount, blockCount
+}
+
 // WFPGuardStatus is the white-box observability snapshot of the WFP outbound anti-race guard.
 type WFPGuardStatus struct {
-	BackendName    string `json:"backend_name"`
-	Armed          bool   `json:"armed"`
-	DryRun         bool   `json:"dry_run,omitempty"`
-	DynamicSession bool   `json:"dynamic_session"`
-	GuardState     string `json:"guard_state"`
-	SplitMode      string `json:"split_mode"`
-	RuleCount      int    `json:"rule_count"`
-	ProtectedApps  int    `json:"protected_apps"`
-	CleanupCount   int    `json:"cleanup_count"`
-	LastAppliedAt  string `json:"last_applied_at,omitempty"`
-	LastCleanedAt  string `json:"last_cleaned_at,omitempty"`
-	LastHealthOK   bool   `json:"last_health_ok"`
-	LastError      string `json:"last_error,omitempty"`
+	BackendName     string   `json:"backend_name"`
+	Armed           bool     `json:"armed"`
+	DryRun          bool     `json:"dry_run,omitempty"`
+	DynamicSession  bool     `json:"dynamic_session"`
+	GuardState      string   `json:"guard_state"`
+	SplitMode       string   `json:"split_mode"`
+	RuleCount       int      `json:"rule_count"`
+	PermitRuleCount int      `json:"permit_rule_count,omitempty"`
+	BlockRuleCount  int      `json:"block_rule_count,omitempty"`
+	SkippedAppPaths []string `json:"skipped_app_paths,omitempty"`
+	ProtectedApps   int      `json:"protected_apps"`
+	CleanupCount    int      `json:"cleanup_count"`
+	LastAppliedAt   string   `json:"last_applied_at,omitempty"`
+	LastCleanedAt   string   `json:"last_cleaned_at,omitempty"`
+	LastHealthOK    bool     `json:"last_health_ok"`
+	LastError       string   `json:"last_error,omitempty"`
 }
 
 // WFPBackend abstracts the low-level OS firewall engine so Windows fwpuclnt.dll and unit-test
@@ -69,7 +92,7 @@ type WFPGuardStatus struct {
 type WFPBackend interface {
 	Name() string
 	IsDynamicSession() bool
-	ApplyRules(rules []WFPRuleSpec, dryRun bool) (appliedCount int, err error)
+	ApplyRules(rules []WFPRuleSpec, dryRun bool) (WFPApplyResult, error)
 	ClearAll() error
 	CleanupOrphans() error
 	HealthCheck() error
@@ -279,18 +302,21 @@ func BuildWFPRuleSpecs(policy WFPGuardPolicy) ([]WFPRuleSpec, error) {
 // WFPGuardController manages the transactional lifecycle, health checks, and guaranteed cleanup
 // of WFP anti-race rules inside CairnRoamingSvc.
 type WFPGuardController struct {
-	mu           sync.Mutex
-	backend      WFPBackend
-	lastPolicy   WFPGuardPolicy
-	armed        bool
-	dryRun       bool
-	ruleCount    int
-	appCount     int
-	cleanupCount int
-	lastApplied  string
-	lastCleaned  string
-	lastHealthOK bool
-	lastError    string
+	mu              sync.Mutex
+	backend         WFPBackend
+	lastPolicy      WFPGuardPolicy
+	armed           bool
+	dryRun          bool
+	ruleCount       int
+	permitRuleCount int
+	blockRuleCount  int
+	skippedAppPaths []string
+	appCount        int
+	cleanupCount    int
+	lastApplied     string
+	lastCleaned     string
+	lastHealthOK    bool
+	lastError       string
 }
 
 func NewWFPGuardController(backend WFPBackend) *WFPGuardController {
@@ -370,6 +396,9 @@ func (c *WFPGuardController) ApplyPolicy(policy WFPGuardPolicy) (WFPGuardStatus,
 		c.armed = false
 		c.dryRun = policy.DryRun
 		c.ruleCount = 0
+		c.permitRuleCount = 0
+		c.blockRuleCount = 0
+		c.skippedAppPaths = nil
 		policy.ProtectedExePaths = nextProtectedExes
 		c.appCount = 0
 		c.lastPolicy = policy
@@ -385,22 +414,48 @@ func (c *WFPGuardController) ApplyPolicy(policy WFPGuardPolicy) (WFPGuardStatus,
 		return c.statusLocked(), nil
 	}
 
-	applied, applyErr := c.backend.ApplyRules(rules, policy.DryRun)
+	_, expectedBlockRules := countWFPRuleActions(rules)
+	applyRes, applyErr := c.backend.ApplyRules(rules, policy.DryRun)
 	if applyErr != nil {
 		// Safety rollback: ensure no partial rules remain armed on error
 		_ = c.backend.ClearAll()
 		c.armed = false
+		c.dryRun = policy.DryRun
 		c.ruleCount = 0
+		c.permitRuleCount = 0
+		c.blockRuleCount = 0
+		c.skippedAppPaths = append([]string(nil), applyRes.SkippedAppPaths...)
 		c.lastError = fmt.Sprintf("下发 WFP 规则失败并已回滚: %v", applyErr)
 		c.lastHealthOK = false
 		return c.statusLocked(), applyErr
 	}
+	if expectedBlockRules > 0 && applyRes.BlockApplied == 0 {
+		// Never report armed=true when only LAN/Wintun permit rules succeeded and ZERO AI block rules applied.
+		_ = c.backend.ClearAll()
+		c.armed = false
+		c.dryRun = policy.DryRun
+		c.ruleCount = 0
+		c.permitRuleCount = 0
+		c.blockRuleCount = 0
+		c.skippedAppPaths = append([]string(nil), applyRes.SkippedAppPaths...)
+		skippedDetail := "无可用受保护 AI 进程路径"
+		if len(applyRes.SkippedAppPaths) > 0 {
+			skippedDetail = "跳过的路径: " + strings.Join(applyRes.SkippedAppPaths, ", ")
+		}
+		zeroBlockErr := fmt.Errorf("WFP 护航降级告警：期望阻断 %d 条受保护 AI 规则但实际生效 0 条（仅放行规则 %d 条，%s），已拒绝误报 armed=true 并回滚", expectedBlockRules, applyRes.PermitApplied, skippedDetail)
+		c.lastError = zeroBlockErr.Error()
+		c.lastHealthOK = false
+		return c.statusLocked(), zeroBlockErr
+	}
 
 	cleanExes, _ := SanitizeProtectedExePaths(policy.ProtectedExePaths)
 	c.lastPolicy = policy
-	c.armed = !policy.DryRun && applied > 0
+	c.armed = !policy.DryRun && applyRes.TotalApplied > 0 && (expectedBlockRules == 0 || applyRes.BlockApplied > 0)
 	c.dryRun = policy.DryRun
-	c.ruleCount = applied
+	c.ruleCount = applyRes.TotalApplied
+	c.permitRuleCount = applyRes.PermitApplied
+	c.blockRuleCount = applyRes.BlockApplied
+	c.skippedAppPaths = append([]string(nil), applyRes.SkippedAppPaths...)
 	c.appCount = len(cleanExes)
 	c.lastApplied = time.Now().Format("15:04:05")
 	c.lastError = ""
@@ -438,6 +493,9 @@ func (c *WFPGuardController) DisarmAndCleanup() error {
 
 	c.armed = false
 	c.ruleCount = 0
+	c.permitRuleCount = 0
+	c.blockRuleCount = 0
+	c.skippedAppPaths = nil
 	c.appCount = 0
 	c.lastPolicy.GuardState = GuardStateLANGuard
 	c.cleanupCount++
@@ -498,20 +556,27 @@ func (c *WFPGuardController) statusLocked() WFPGuardStatus {
 		bName = c.backend.Name()
 		dyn = c.backend.IsDynamicSession()
 	}
+	var skippedCopy []string
+	if len(c.skippedAppPaths) > 0 {
+		skippedCopy = append([]string(nil), c.skippedAppPaths...)
+	}
 	return WFPGuardStatus{
-		BackendName:    bName,
-		Armed:          c.armed,
-		DryRun:         c.dryRun,
-		DynamicSession: dyn,
-		GuardState:     c.lastPolicy.GuardState,
-		SplitMode:      c.lastPolicy.SplitMode,
-		RuleCount:      c.ruleCount,
-		ProtectedApps:  c.appCount,
-		CleanupCount:   c.cleanupCount,
-		LastAppliedAt:  c.lastApplied,
-		LastCleanedAt:  c.lastCleaned,
-		LastHealthOK:   c.lastHealthOK,
-		LastError:      c.lastError,
+		BackendName:     bName,
+		Armed:           c.armed,
+		DryRun:          c.dryRun,
+		DynamicSession:  dyn,
+		GuardState:      c.lastPolicy.GuardState,
+		SplitMode:       c.lastPolicy.SplitMode,
+		RuleCount:       c.ruleCount,
+		PermitRuleCount: c.permitRuleCount,
+		BlockRuleCount:  c.blockRuleCount,
+		SkippedAppPaths: skippedCopy,
+		ProtectedApps:   c.appCount,
+		CleanupCount:    c.cleanupCount,
+		LastAppliedAt:   c.lastApplied,
+		LastCleanedAt:   c.lastCleaned,
+		LastHealthOK:    c.lastHealthOK,
+		LastError:       c.lastError,
 	}
 }
 

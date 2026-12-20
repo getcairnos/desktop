@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,7 +33,16 @@ const (
 	RoamingServiceListenAddr    = "127.0.0.1:18089"
 	RoamingServiceInstallFlag   = "--install-roaming-service"
 	RoamingServiceUninstallFlag = "--uninstall-roaming-service"
+
+	roamingSvcPBTSuspend            uint32 = 0x0004
+	roamingSvcPBTResumeSuspend      uint32 = 0x0007
+	roamingSvcPBTResumeAutomatic    uint32 = 0x0012
+	defaultSuspendPowerEventTimeout        = 800 * time.Millisecond
 )
+
+// TrustedEasyTierCoreSHA256 may be pinned at build time via -ldflags to enforce an exact
+// SHA-256 digest for easytier-core.exe launched by CairnRoamingSvc.
+var TrustedEasyTierCoreSHA256 = ""
 
 var (
 	// ErrRoamingServiceElevationCancelled indicates the user clicked "No" on the Windows UAC prompt.
@@ -109,6 +121,89 @@ func GetRoamingServiceTokenPath() string {
 	return filepath.Join(base, "Cairn", "roaming_svc_token")
 }
 
+// GetRoamingServiceOwnerSIDPath returns the sibling metadata file storing the installing user's SID.
+func GetRoamingServiceOwnerSIDPath(tokenPath string) string {
+	if strings.TrimSpace(tokenPath) == "" {
+		tokenPath = GetRoamingServiceTokenPath()
+	}
+	return filepath.Join(filepath.Dir(tokenPath), "roaming_svc_owner.sid")
+}
+
+// isTrustedSingleUserSID validates that sid is an individual Windows local/domain/Entra user SID
+// (S-1-5-21-... with RID == 500 or RID >= 1000, or S-1-12-1-...) and strictly rejects broad/well-known
+// groups such as Everyone (S-1-1-0 / WD), Users (S-1-5-32-545 / BU), Authenticated Users (S-1-5-11 / AU),
+// and AD domain built-in groups (Domain Users -513, Domain Guests -514, Domain Computers -515, etc.).
+func isTrustedSingleUserSID(sid string) bool {
+	s := strings.TrimSpace(sid)
+	if len(s) < 15 || len(s) > 96 {
+		return false
+	}
+	upper := strings.ToUpper(s)
+	isNTAuth := strings.HasPrefix(upper, "S-1-5-21-")
+	isEntra := strings.HasPrefix(upper, "S-1-12-1-")
+	if !isNTAuth && !isEntra {
+		return false
+	}
+	parts := strings.Split(upper, "-")
+	// S - 1 - 5 - 21 - <d1> - <d2> - <d3> - <rid>  => at least 8 segments
+	if len(parts) < 8 || parts[0] != "S" {
+		return false
+	}
+	for _, seg := range parts[1:] {
+		if seg == "" || len(seg) > 12 {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			if seg[i] < '0' || seg[i] > '9' {
+				return false
+			}
+		}
+	}
+	if isNTAuth {
+		rid, err := strconv.ParseUint(parts[len(parts)-1], 10, 64)
+		if err != nil {
+			return false
+		}
+		// Reject AD/local well-known domain group RIDs (512..999 such as 513 Domain Users, 514 Domain Guests, 515 Domain Computers).
+		if rid != 500 && rid < 1000 {
+			return false
+		}
+	}
+	return true
+}
+
+// BuildRoamingTokenSDDL builds a protected Windows DACL (D:P, inheritance disabled) granting
+// Full Control to SYSTEM (SY) and Administrators (BA), with optional scoped access for a single
+// validated user SID. Broad groups (Users/BU, Everyone/WD, Authenticated Users/AU) are never granted.
+func BuildRoamingTokenSDDL(trustedUserSID string, allowWriteForTrusted bool) string {
+	base := "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+	sid := strings.TrimSpace(trustedUserSID)
+	if !isTrustedSingleUserSID(sid) {
+		return base
+	}
+	rights := "FR"
+	if allowWriteForTrusted {
+		rights = "FA"
+	}
+	return base + "(A;;" + rights + ";;;" + sid + ")"
+}
+
+// BuildRoamingTokenDirSDDL builds a protected Windows directory DACL for %PROGRAMDATA%\Cairn
+// so unprivileged Users / Everyone / Authenticated Users can NEVER create, plant, or squat files
+// inside the service metadata directory. Under LocalSystem, the single trusted interactive user
+// receives non-inheriting read/traverse (GRGX) only.
+func BuildRoamingTokenDirSDDL(trustedUserSID string, allowWriteForTrusted bool) string {
+	base := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+	sid := strings.TrimSpace(trustedUserSID)
+	if !isTrustedSingleUserSID(sid) {
+		return base
+	}
+	if allowWriteForTrusted {
+		return base + "(A;OICI;FA;;;" + sid + ")"
+	}
+	return base + "(A;;GRGX;;;" + sid + ")"
+}
+
 func generateRoamingServiceToken() (string, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -149,9 +244,14 @@ type RoamingServiceServer struct {
 	ln  net.Listener
 	srv *http.Server
 
-	// Testable hooks
+	// Testable hooks & security configuration
 	startProcessFn      func(ctx context.Context, binPath string, args []string, extraEnv []string) (*exec.Cmd, *limitedBuffer, error)
-	allowAnyBinPath     bool
+	allowedBinDirs      []string
+	trustedBinSHA256    string
+	skipPEHeaderCheck   bool
+	hardenTokenDirACLFn func(tokenPath string) error
+	hardenTokenACLFn    func(path string) error
+	powerEventFn        func(eventType uint32)
 	reloadDelay         time.Duration
 	reloadExitFn        func(code int)
 	reloadOnce          sync.Once
@@ -190,6 +290,8 @@ func NewRoamingServiceServer(listenAddr, tokenPath string) *RoamingServiceServer
 		listenAddr:          listenAddr,
 		tokenPath:           tokenPath,
 		startProcessFn:      defaultStartEasyTierTunProcess,
+		hardenTokenDirACLFn: hardenRoamingTokenDirACL,
+		hardenTokenACLFn:    hardenRoamingTokenFileACL,
 		reloadDelay:         200 * time.Millisecond,
 		reloadExitFn:        os.Exit,
 		listenRetryAttempts: 10,
@@ -232,21 +334,64 @@ func (s *RoamingServiceServer) Start() error {
 		return fmt.Errorf("监听服务 IPC 地址 %s 失败: %w", s.listenAddr, err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(s.tokenPath), 0755); err != nil {
-		_ = ln.Close()
-		return fmt.Errorf("创建服务 Token 目录失败: %w", err)
+	s.mu.RLock()
+	hardenDirFn := s.hardenTokenDirACLFn
+	hardenFn := s.hardenTokenACLFn
+	s.mu.RUnlock()
+	if hardenDirFn == nil {
+		hardenDirFn = hardenRoamingTokenDirACL
 	}
-	tmpTok := fmt.Sprintf("%s.tmp.%d", s.tokenPath, time.Now().UnixNano())
-	if err := os.WriteFile(tmpTok, []byte(tok+"\n"), 0644); err != nil {
+	if hardenFn == nil {
+		hardenFn = hardenRoamingTokenFileACL
+	}
+	// Tighten parent directory ACL BEFORE creating any temp token file so nothing inherits Users:Read.
+	if err := hardenDirFn(s.tokenPath); err != nil {
 		_ = ln.Close()
-		return fmt.Errorf("写入服务 Token 临时文件失败: %w", err)
+		return fmt.Errorf("收紧服务 Token 目录权限失败: %w", err)
+	}
+	// Zero-exposure token write: create empty O_EXCL temp file -> tighten DACL -> write secret -> atomic replace.
+	tmpTok := fmt.Sprintf("%s.tmp.%d", s.tokenPath, time.Now().UnixNano())
+	f, err := os.OpenFile(tmpTok, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("创建服务 Token 临时文件失败: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpTok)
+		_ = ln.Close()
+		return fmt.Errorf("关闭服务 Token 临时文件失败: %w", err)
+	}
+	if err := hardenFn(tmpTok); err != nil {
+		_ = os.Remove(tmpTok)
+		_ = ln.Close()
+		return fmt.Errorf("收紧服务 Token 临时文件权限失败: %w", err)
+	}
+	fWrite, err := os.OpenFile(tmpTok, os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		_ = os.Remove(tmpTok)
+		_ = ln.Close()
+		return fmt.Errorf("打开已加固服务 Token 临时文件失败: %w", err)
+	}
+	if _, err := fWrite.Write([]byte(tok + "\n")); err != nil {
+		_ = fWrite.Close()
+		_ = os.Remove(tmpTok)
+		_ = ln.Close()
+		return fmt.Errorf("写入服务 Token 失败: %w", err)
+	}
+	if err := fWrite.Close(); err != nil {
+		_ = os.Remove(tmpTok)
+		_ = ln.Close()
+		return fmt.Errorf("刷新服务 Token 失败: %w", err)
 	}
 	if err := atomicReplaceFile(tmpTok, s.tokenPath); err != nil {
 		_ = os.Remove(tmpTok)
-		if err2 := os.WriteFile(s.tokenPath, []byte(tok+"\n"), 0644); err2 != nil {
-			_ = ln.Close()
-			return fmt.Errorf("写入服务 Token 失败: %w", err2)
-		}
+		_ = ln.Close()
+		return fmt.Errorf("原子替换服务 Token 失败: %w", err)
+	}
+	if err := hardenFn(s.tokenPath); err != nil {
+		_ = os.Remove(s.tokenPath)
+		_ = ln.Close()
+		return fmt.Errorf("收紧服务 Token 文件权限失败: %w", err)
 	}
 
 	// Self-heal cleanup of any orphaned WFP sublayer before starting the IPC server.
@@ -546,6 +691,392 @@ func (s *RoamingServiceServer) handleStatus(w http.ResponseWriter, r *http.Reque
 	writeSvcJSON(w, http.StatusOK, s.statusSnapshot())
 }
 
+func isUnsafeTempOrPublicDir(dir string) bool {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" {
+		return true
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = filepath.Clean(abs)
+	}
+	norm := strings.ToLower(strings.ReplaceAll(clean, "\\", "/"))
+	if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
+		if absTmp, err := filepath.Abs(tmp); err == nil {
+			tmp = absTmp
+		}
+		tmpNorm := strings.ToLower(strings.ReplaceAll(filepath.Clean(tmp), "\\", "/"))
+		if norm == tmpNorm || strings.HasPrefix(norm, tmpNorm+"/") {
+			return true
+		}
+	}
+	if strings.Contains(norm, "/users/public/") || strings.HasSuffix(norm, "/users/public") ||
+		strings.Contains(norm, "/windows/temp/") || strings.HasSuffix(norm, "/windows/temp") {
+		return true
+	}
+	return false
+}
+
+func canonicalDirForCompare(dir string) string {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = filepath.Clean(abs)
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(resolved) != "" {
+		clean = filepath.Clean(resolved)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+// canonicalAllowedDirStrict returns the canonical comparison key for an allowlisted directory
+// ONLY if the directory itself is NOT a symlink/NTFS junction. This prevents a low-privileged user
+// from planting a junction at an allowlisted path to redirect the allowlist to an arbitrary directory.
+func canonicalAllowedDirStrict(dir string) (string, bool) {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" {
+		return "", false
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = filepath.Clean(abs)
+	}
+	if isWindowsReparsePoint(clean) {
+		return "", false
+	}
+	st, err := os.Lstat(clean)
+	if err != nil {
+		// Directory does not exist yet: cannot be a valid binary directory.
+		return "", false
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil || strings.TrimSpace(resolved) == "" {
+		return "", false
+	}
+	parentResolved, pErr := filepath.EvalSymlinks(filepath.Dir(clean))
+	if pErr == nil && strings.TrimSpace(parentResolved) != "" {
+		expected := filepath.Join(filepath.Clean(parentResolved), filepath.Base(clean))
+		if runtime.GOOS == "windows" {
+			if !strings.EqualFold(filepath.Clean(resolved), filepath.Clean(expected)) {
+				return "", false
+			}
+		} else if filepath.Clean(resolved) != filepath.Clean(expected) {
+			return "", false
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(filepath.Clean(resolved)), true
+	}
+	return filepath.Clean(resolved), true
+}
+
+// defaultAllowedTunBinDirs returns the strict set of controlled installation directories from which
+// CairnRoamingSvc is allowed to launch easytier-core.exe. Temporary/public user-writable directories
+// and unprotected %PROGRAMDATA%\Cairn\bin directories are explicitly excluded.
+func defaultAllowedTunBinDirs() []string {
+	var raw []string
+	if selfExe, err := os.Executable(); err == nil && strings.TrimSpace(selfExe) != "" {
+		if absExe, aErr := filepath.Abs(selfExe); aErr == nil {
+			selfExe = absExe
+		}
+		if !isWindowsReparsePoint(selfExe) {
+			if resolvedExe, rErr := filepath.EvalSymlinks(selfExe); rErr == nil && strings.TrimSpace(resolvedExe) != "" {
+				selfExe = resolvedExe
+			}
+			selfDir := filepath.Dir(selfExe)
+			raw = append(raw, selfDir)
+			// Standard per-user install (%LOCALAPPDATA%\CairnHelper\CairnHelper.exe) -> sibling Cairn\bin.
+			if strings.EqualFold(filepath.Base(selfDir), "CairnHelper") {
+				raw = append(raw, filepath.Join(filepath.Dir(selfDir), "Cairn", "bin"))
+			}
+		}
+	}
+	// Only trust %PROGRAMDATA%\Cairn\bin if it is strictly owned by SYSTEM/Administrators with a protected DACL.
+	if progData := strings.TrimSpace(os.Getenv("PROGRAMDATA")); progData != "" {
+		progDataBin := filepath.Join(progData, "Cairn", "bin")
+		if isTrustedAdminOrSystemDir(progDataBin) {
+			raw = append(raw, progDataBin)
+		}
+	}
+	if installBin := strings.TrimSpace(GetEasyTierCoreInstallPath()); installBin != "" {
+		raw = append(raw, filepath.Dir(installBin))
+	}
+
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, d := range raw {
+		if strings.TrimSpace(d) == "" || isUnsafeTempOrPublicDir(d) {
+			continue
+		}
+		key, ok := canonicalAllowedDirStrict(d)
+		if !ok || key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, filepath.Clean(d))
+	}
+	return out
+}
+
+func computeFileSHA256Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func parseSHA256Sidecar(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	cand := strings.ToLower(strings.TrimSpace(fields[0]))
+	if len(cand) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(cand); err != nil {
+		return ""
+	}
+	return cand
+}
+
+func writeSHA256Sidecar(binPath string) error {
+	sum, err := computeFileSHA256Hex(binPath)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(binPath+".sha256", []byte(sum+"  "+filepath.Base(binPath)+"\n"), 0600)
+}
+
+func validateWindowsPEHeader(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var dosHeader [64]byte
+	if _, err := io.ReadFull(f, dosHeader[:]); err != nil {
+		return fmt.Errorf("无效的可执行文件头（文件过小）")
+	}
+	if dosHeader[0] != 'M' || dosHeader[1] != 'Z' {
+		return fmt.Errorf("无效的 Windows PE 文件头（缺少 MZ 签名）")
+	}
+	peOffset := int64(binary.LittleEndian.Uint32(dosHeader[60:64]))
+	if peOffset < 64 || peOffset > 16*1024*1024 {
+		return fmt.Errorf("无效的 Windows PE 偏移")
+	}
+	var peSig [4]byte
+	if _, err := f.ReadAt(peSig[:], peOffset); err != nil {
+		return fmt.Errorf("无法读取 Windows PE 签名")
+	}
+	if peSig[0] != 'P' || peSig[1] != 'E' || peSig[2] != 0 || peSig[3] != 0 {
+		return fmt.Errorf("无效的 Windows PE 签名")
+	}
+	return nil
+}
+
+func isRegularFileInDirWithoutEscape(dir, fileName string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	expectedDir := canonicalDirForCompare(dir)
+	for _, e := range entries {
+		if e.IsDir() || !strings.EqualFold(e.Name(), fileName) {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		resolved, rErr := filepath.EvalSymlinks(full)
+		if rErr != nil {
+			return false
+		}
+		st, sErr := os.Stat(resolved)
+		if sErr != nil || !st.Mode().IsRegular() {
+			return false
+		}
+		if canonicalDirForCompare(filepath.Dir(resolved)) != expectedDir {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func (s *RoamingServiceServer) resolveAndValidateTunBinary(rawBinPath string) (string, int, error) {
+	s.mu.RLock()
+	customDirs := append([]string(nil), s.allowedBinDirs...)
+	pinnedSHA := strings.TrimSpace(s.trustedBinSHA256)
+	skipPE := s.skipPEHeaderCheck
+	s.mu.RUnlock()
+
+	usingDefaultDirs := len(customDirs) == 0
+	allowedDirs := customDirs
+	if usingDefaultDirs {
+		allowedDirs = defaultAllowedTunBinDirs()
+	}
+
+	allowedKeys := make(map[string]struct{}, len(allowedDirs))
+	strictAllowedDirs := make([]string, 0, len(allowedDirs))
+	for _, d := range allowedDirs {
+		if k, ok := canonicalAllowedDirStrict(d); ok && k != "" {
+			allowedKeys[k] = struct{}{}
+			strictAllowedDirs = append(strictAllowedDirs, d)
+		}
+	}
+
+	var candidatePath string
+	if rawBinPath == "" {
+		// Allow clients to omit BinPath and let the service pick easytier-core.exe from its controlled dirs.
+		for _, d := range strictAllowedDirs {
+			cand := filepath.Join(d, easyTierBinaryName)
+			if isRegularFile(cand) && !isWindowsReparsePoint(cand) {
+				candidatePath = cand
+				break
+			}
+		}
+		if candidatePath == "" {
+			return "", http.StatusBadRequest, errors.New("受控安装目录中未找到 easytier-core.exe")
+		}
+	} else {
+		for _, r := range rawBinPath {
+			if r < 0x20 || r == 0x7f || r == '"' || r == '\'' || r == '`' {
+				return "", http.StatusForbidden, errors.New("拒绝非法 bin_path 字符")
+			}
+		}
+		if strings.HasPrefix(rawBinPath, `\\`) || strings.HasPrefix(rawBinPath, `//`) {
+			return "", http.StatusForbidden, errors.New("安全拦截：禁止从网络共享 UNC 路径拉起可执行文件")
+		}
+		normSlashes := strings.ReplaceAll(rawBinPath, "\\", "/")
+		for _, seg := range strings.Split(normSlashes, "/") {
+			if seg == ".." {
+				return "", http.StatusForbidden, errors.New("安全拦截：bin_path 禁止包含路径穿越 ..")
+			}
+		}
+		if !filepath.IsAbs(rawBinPath) {
+			return "", http.StatusForbidden, errors.New("安全拦截：bin_path 必须为受控目录绝对路径")
+		}
+		clean := filepath.Clean(rawBinPath)
+		if !strings.EqualFold(filepath.Base(clean), easyTierBinaryName) {
+			return "", http.StatusBadRequest, errors.New("仅允许拉起 easytier-core.exe")
+		}
+		candidatePath = clean
+	}
+
+	resolvedPath, err := filepath.EvalSymlinks(candidatePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", http.StatusBadRequest, errors.New("easytier-core.exe 路径不存在")
+		}
+		return "", http.StatusForbidden, fmt.Errorf("无法解析可执行文件真实路径: %w", err)
+	}
+	st, err := os.Stat(resolvedPath)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", http.StatusBadRequest, errors.New("easytier-core.exe 路径不存在或不是常规文件")
+	}
+	if !strings.EqualFold(filepath.Base(resolvedPath), easyTierBinaryName) {
+		return "", http.StatusForbidden, errors.New("安全拦截：符号链接目标必须为 easytier-core.exe")
+	}
+
+	resolvedDir := filepath.Dir(resolvedPath)
+	if usingDefaultDirs && isUnsafeTempOrPublicDir(resolvedDir) {
+		return "", http.StatusForbidden, errors.New("安全拦截：禁止从临时目录或公共可写目录拉起 easytier-core.exe")
+	}
+	if _, ok := allowedKeys[canonicalDirForCompare(resolvedDir)]; !ok {
+		return "", http.StatusForbidden, errors.New("安全拦截：仅允许从受控安装目录白名单拉起 easytier-core.exe")
+	}
+
+	if runtime.GOOS == "windows" {
+		if !isRegularFileInDirWithoutEscape(resolvedDir, easyTierPacketDLLName) {
+			return "", http.StatusBadRequest, fmt.Errorf("easytier-core.exe 同目录缺少受控 %s，无法启动原 IP 透明直连服务，请使用完整绿色包或重新获取引擎", easyTierPacketDLLName)
+		}
+		if !isRegularFileInDirWithoutEscape(resolvedDir, easyTierWintunDLLName) {
+			return "", http.StatusBadRequest, fmt.Errorf("easytier-core.exe 同目录缺少受控 %s，无法创建 TUN 虚拟网卡，请使用完整绿色包或重新获取引擎", easyTierWintunDLLName)
+		}
+		if !skipPE {
+			if err := validateWindowsPEHeader(resolvedPath); err != nil {
+				return "", http.StatusForbidden, fmt.Errorf("安全拦截：easytier-core.exe 二进制格式校验失败（%v）", err)
+			}
+		}
+	}
+
+	// Verify SHA-256 digest whenever a trusted digest is configured via server pin, build-time pin,
+	// protected ProgramData pin, or co-located .sha256 manifest. Empty or malformed manifest files
+	// are strictly rejected (fail-closed) rather than silently skipped.
+	expectedSHA := ""
+	switch {
+	case pinnedSHA != "":
+		expectedSHA = strings.ToLower(pinnedSHA)
+	case strings.TrimSpace(TrustedEasyTierCoreSHA256) != "":
+		expectedSHA = strings.ToLower(strings.TrimSpace(TrustedEasyTierCoreSHA256))
+	default:
+		if usingDefaultDirs {
+			if progData := strings.TrimSpace(os.Getenv("PROGRAMDATA")); progData != "" {
+				progPinPath := filepath.Join(progData, "Cairn", "easytier_trusted.sha256")
+				if _, statErr := os.Lstat(progPinPath); statErr == nil {
+					if !isTrustedAdminOrSystemFile(progPinPath) {
+						return "", http.StatusForbidden, errors.New("安全拦截：easytier_trusted.sha256 权限或属主不受信任，已拒绝执行")
+					}
+					raw, rErr := os.ReadFile(progPinPath)
+					if rErr != nil {
+						return "", http.StatusForbidden, fmt.Errorf("安全拦截：读取 easytier_trusted.sha256 失败: %w", rErr)
+					}
+					parsed := parseSHA256Sidecar(string(raw))
+					if parsed == "" {
+						return "", http.StatusForbidden, errors.New("安全拦截：easytier_trusted.sha256 内容为空或格式非法")
+					}
+					expectedSHA = parsed
+				}
+			}
+		}
+		if expectedSHA == "" {
+			sidecarPath := resolvedPath + ".sha256"
+			if _, statErr := os.Lstat(sidecarPath); statErr == nil {
+				if isWindowsReparsePoint(sidecarPath) {
+					return "", http.StatusForbidden, errors.New("安全拦截：easytier-core.exe.sha256 不允许为符号链接")
+				}
+				raw, rErr := os.ReadFile(sidecarPath)
+				if rErr != nil {
+					return "", http.StatusForbidden, fmt.Errorf("安全拦截：读取 easytier-core.exe.sha256 失败: %w", rErr)
+				}
+				parsed := parseSHA256Sidecar(string(raw))
+				if parsed == "" {
+					return "", http.StatusForbidden, errors.New("安全拦截：easytier-core.exe.sha256 内容为空或格式非法")
+				}
+				expectedSHA = parsed
+			}
+		}
+	}
+	if expectedSHA != "" {
+		if parseSHA256Sidecar(expectedSHA) == "" {
+			return "", http.StatusForbidden, errors.New("安全拦截：受信任 SHA-256 配置格式非法")
+		}
+		actualSHA, hErr := computeFileSHA256Hex(resolvedPath)
+		if hErr != nil {
+			return "", http.StatusInternalServerError, fmt.Errorf("计算 easytier-core.exe SHA-256 失败: %w", hErr)
+		}
+		if subtle.ConstantTimeCompare([]byte(strings.ToLower(actualSHA)), []byte(expectedSHA)) != 1 {
+			return "", http.StatusForbidden, errors.New("安全拦截：easytier-core.exe SHA-256 完整性校验不匹配，已拒绝提权执行")
+		}
+	}
+
+	return resolvedPath, http.StatusOK, nil
+}
+
 func (s *RoamingServiceServer) handleStartTun(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeSvcJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
@@ -563,23 +1094,10 @@ func (s *RoamingServiceServer) handleStartTun(w http.ResponseWriter, r *http.Req
 	req.RouterMeshIP = strings.TrimSpace(req.RouterMeshIP)
 	req.HomeLANIP = strings.TrimSpace(req.HomeLANIP)
 
-	if req.BinPath == "" || !isRegularFile(req.BinPath) {
-		writeSvcJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "easytier-core.exe 路径不存在"})
+	validatedBinPath, statusCode, valErr := s.resolveAndValidateTunBinary(req.BinPath)
+	if valErr != nil {
+		writeSvcJSON(w, statusCode, map[string]any{"ok": false, "error": valErr.Error()})
 		return
-	}
-	if !s.allowAnyBinPath && !strings.EqualFold(filepath.Base(req.BinPath), easyTierBinaryName) {
-		writeSvcJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "仅允许拉起 easytier-core.exe"})
-		return
-	}
-	if !s.allowAnyBinPath && runtime.GOOS == "windows" {
-		if !hasEasyTierPacketDLL(req.BinPath) {
-			writeSvcJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("easytier-core.exe 同目录缺少 %s，无法启动原 IP 透明直连服务，请使用完整绿色包或重新获取引擎", easyTierPacketDLLName)})
-			return
-		}
-		if !hasEasyTierWintunDLL(req.BinPath) {
-			writeSvcJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("easytier-core.exe 同目录缺少 %s，无法创建 TUN 虚拟网卡，请使用完整绿色包或重新获取引擎", easyTierWintunDLLName)})
-			return
-		}
 	}
 	if req.NetworkName == "" {
 		writeSvcJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 network_name"})
@@ -611,7 +1129,7 @@ func (s *RoamingServiceServer) handleStartTun(w http.ResponseWriter, r *http.Req
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd, logBuf, err := startFn(ctx, req.BinPath, args, extraEnv)
+	cmd, logBuf, err := startFn(ctx, validatedBinPath, args, extraEnv)
 	if err != nil {
 		cancel()
 		s.mu.Lock()
@@ -771,18 +1289,13 @@ func (s *RoamingServiceServer) handleGuardDisarm(w http.ResponseWriter, r *http.
 // OnPowerEvent reacts to Windows SCM SERVICE_CONTROL_POWEREVENT (suspend/resume) at 0ms
 // by arming Fail-Closed WFP lock before user-mode apps can leak direct SYN packets.
 func (s *RoamingServiceServer) OnPowerEvent(eventType uint32) {
-	const (
-		pbtSuspend         = 0x0004
-		pbtResumeSuspend   = 0x0007
-		pbtResumeAutomatic = 0x0012
-	)
 	var label string
 	switch eventType {
-	case pbtSuspend:
+	case roamingSvcPBTSuspend:
 		label = "suspend"
-	case pbtResumeSuspend:
+	case roamingSvcPBTResumeSuspend:
 		label = "resume_suspend"
-	case pbtResumeAutomatic:
+	case roamingSvcPBTResumeAutomatic:
 		label = "resume_automatic"
 	default:
 		return
@@ -797,6 +1310,36 @@ func (s *RoamingServiceServer) OnPowerEvent(eventType uint32) {
 	if wfp != nil {
 		_, _ = wfp.TriggerPowerResumeFailClosed()
 	}
+}
+
+// dispatchPowerEvent handles SCM SERVICE_CONTROL_POWEREVENT with synchronous bounded WFP pre-lock
+// on PBT_APMSUSPEND (default 800ms) so the OS cannot enter sleep before Fail-Closed rules are armed.
+func dispatchPowerEvent(srv *RoamingServiceServer, eventType uint32, suspendTimeout time.Duration) {
+	if srv == nil {
+		return
+	}
+	srv.mu.RLock()
+	fn := srv.powerEventFn
+	srv.mu.RUnlock()
+	if fn == nil {
+		fn = srv.OnPowerEvent
+	}
+	if eventType == roamingSvcPBTSuspend {
+		if suspendTimeout <= 0 {
+			suspendTimeout = defaultSuspendPowerEventTimeout
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn(eventType)
+		}()
+		select {
+		case <-done:
+		case <-time.After(suspendTimeout):
+		}
+		return
+	}
+	go fn(eventType)
 }
 
 // handleReloadSelf gracefully stops the managed easytier-core child process after a short delay

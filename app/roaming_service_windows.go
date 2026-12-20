@@ -116,7 +116,9 @@ func roamingSvcCtrlHandler(control, eventType, eventData, ctx uintptr) uintptr {
 		srv := roamingSvcActive
 		roamingSvcSrvMu.RUnlock()
 		if srv != nil {
-			go srv.OnPowerEvent(uint32(eventType))
+			// PBT_APMSUSPEND runs synchronously (bounded to 800ms) so WFP Fail-Closed lock
+			// is armed BEFORE Windows enters sleep; wake events dispatch asynchronously.
+			dispatchPowerEvent(srv, uint32(eventType), defaultSuspendPowerEventTimeout)
 		}
 		return 0
 	default:
@@ -392,6 +394,12 @@ func InstallRoamingServiceDirect() error {
 	_, _ = runHiddenSC("failure", RoamingServiceName, "reset=", "60", "actions=", "restart/500/restart/1000/restart/1500")
 	_, _ = runHiddenSC("failureflag", RoamingServiceName, "1")
 
+	// Record the installing user's SID in a SYSTEM+Administrators-only file so LocalSystem
+	// CairnRoamingSvc can scope roaming_svc_token DACL strictly to SYSTEM, Administrators, and this user.
+	if err := persistRoamingServiceOwnerSID(GetRoamingServiceTokenPath()); err != nil {
+		return fmt.Errorf("初始化服务鉴权安全目录失败: %w", err)
+	}
+
 	if out, sErr := runHiddenSC("start", RoamingServiceName); sErr != nil {
 		// If already running (error 1056), treat as success.
 		if !strings.Contains(out, "1056") {
@@ -423,7 +431,9 @@ func UninstallRoamingServiceDirect() error {
 	}
 	// Final elevated safeguard: remove any orphaned Cairn WFP sublayer/rules.
 	_ = CleanupOrphanedWFPRules()
-	_ = os.Remove(GetRoamingServiceTokenPath())
+	tokPath := GetRoamingServiceTokenPath()
+	_ = os.Remove(tokPath)
+	_ = os.Remove(GetRoamingServiceOwnerSIDPath(tokPath))
 	return nil
 }
 

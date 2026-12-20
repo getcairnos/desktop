@@ -75,56 +75,56 @@ func ComputeTrayVisualState(in TrayVisualStateInput) TrayVisualState {
 	alert := false
 	pairing := false
 	statusLine := fmt.Sprintf("○ 未连接成蹊路由器 (%s)", ip)
-	tooltip := fmt.Sprintf("%s - 未连接", AppNameCN)
+	tooltip := fmt.Sprintf("%s - 未连接（点击一键申请接入）", AppNameCN)
 
 	switch {
 	case in.Pairing:
 		pairing = true
-		statusLine = "◐ 正在配对成蹊路由器..."
+		statusLine = "◐ 正在申请接入成蹊路由器..."
 		if msg := strings.TrimSpace(in.PairMessage); msg != "" {
 			tooltip = fmt.Sprintf("%s - %s", AppNameCN, msg)
 		} else {
-			tooltip = fmt.Sprintf("%s - 等待路由器网页点击允许...", AppNameCN)
+			tooltip = fmt.Sprintf("%s - 已发送接入申请，等待管理员批准...", AppNameCN)
 		}
 
 	case in.RoamingFailClosed:
 		alert = true
 		statusLine = "● 断链熔断保护中 · AI 已拦截防泄露"
-		tooltip = fmt.Sprintf("%s - 断链熔断保护中（已阻断受保护 AI 客户端公网直连）", AppNameCN)
+		tooltip = fmt.Sprintf("%s - 断链熔断保护中（已安全阻断受保护 AI 直连，防出口漂移）", AppNameCN)
 	case busConnected:
 		connected = true
 		if roamingOnline {
-			statusLine = fmt.Sprintf("● 已连接成蹊路由器 (%s · 回家漫游)", ip)
-			tooltip = fmt.Sprintf("%s - 已连接 (%s · 回家漫游)", AppNameCN, ip)
+			statusLine = fmt.Sprintf("● 已连接成蹊路由器 (%s) · 出差 AI 专注护航中", ip)
+			tooltip = fmt.Sprintf("%s - 已连接 (%s) · 出差 AI 专注护航中", AppNameCN, ip)
 		} else {
-			statusLine = fmt.Sprintf("● 已连接成蹊路由器 (%s)", ip)
-			tooltip = fmt.Sprintf("%s - 已连接 (%s)", AppNameCN, ip)
+			statusLine = fmt.Sprintf("● 已连接成蹊路由器 (%s) · 局域网安心直连", ip)
+			tooltip = fmt.Sprintf("%s - 已连接 (%s) · 局域网安心直连", AppNameCN, ip)
 		}
 
 	case roamingOnline:
 		connected = true
 		if in.RoamingTunActive || roamingMode == RoamingTunnelModeEasyTierTun {
 			statusLine = fmt.Sprintf("● 回家漫游已连通 · 原IP直连 (%s)", ip)
-			tooltip = fmt.Sprintf("%s - 回家漫游已连通 (%s)", AppNameCN, ip)
+			tooltip = fmt.Sprintf("%s - 回家漫游已连通 (%s) · 出差 AI 专注护航中", AppNameCN, ip)
 		} else {
-			statusLine = fmt.Sprintf("● 回家漫游已连通 (%s)", ip)
-			tooltip = fmt.Sprintf("%s - 回家漫游已连通 (%s)", AppNameCN, ip)
+			statusLine = fmt.Sprintf("● 回家漫游已连通 · 出差 AI 专注护航中 (%s)", ip)
+			tooltip = fmt.Sprintf("%s - 回家漫游已连通 (%s) · 出差 AI 专注护航中", AppNameCN, ip)
 		}
 
 	case roamingMode == RoamingTunnelModeConnecting:
 		pairing = true
-		statusLine = fmt.Sprintf("◐ 正在建立回家漫游隧道 (%s)...", ip)
-		tooltip = fmt.Sprintf("%s - 正在建立回家漫游隧道...", AppNameCN)
+		statusLine = fmt.Sprintf("◐ 正在建立安全回连通道 (%s)...", ip)
+		tooltip = fmt.Sprintf("%s - 正在建立安全回连通道...", AppNameCN)
 
 	case in.BusState == BusStateAuthExpired:
 		pairing = true
-		statusLine = "○ 凭证已失效 (401)，请重新配对"
-		tooltip = fmt.Sprintf("%s - 凭证已失效，点击重新配对", AppNameCN)
+		statusLine = "○ 授权已过期，请重新申请接入"
+		tooltip = fmt.Sprintf("%s - 授权已过期，点击重新申请接入", AppNameCN)
 
 	case in.BusState == BusStateConnecting:
 		pairing = true
 		statusLine = fmt.Sprintf("◐ 正在连接成蹊路由器 (%s)...", ip)
-		tooltip = fmt.Sprintf("%s - 连接中...", AppNameCN)
+		tooltip = fmt.Sprintf("%s - 正在连接成蹊路由器...", AppNameCN)
 	}
 
 	var savedRouters []TrayRouterItem

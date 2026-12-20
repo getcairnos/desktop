@@ -249,9 +249,14 @@ func NewRemoteLanManager(statePath string, deviceName string, onNotify func(titl
 		deviceName = HostDisplayName()
 	}
 	m := &RemoteLanManager{
-		statePath:         statePath,
-		deviceName:        deviceName,
-		httpClient:        &http.Client{Timeout: 8 * time.Second},
+		statePath:  statePath,
+		deviceName: deviceName,
+		httpClient: &http.Client{
+			Timeout: 8 * time.Second,
+			Transport: &http.Transport{
+				Proxy: nil, // Direct connection to Cairn router; never hijack via system/env proxy
+			},
+		},
 		heartbeatInterval: DefaultRemoteLanHeartbeatInterval,
 		onNotify:          onNotify,
 	}
@@ -635,7 +640,7 @@ func (m *RemoteLanManager) findRouterIndexLocked(routerID string) int {
 	return -1
 }
 
-// Pair exchanges a 6-digit pair_code with the router, persists credentials, bootstraps, and connects.
+// Pair exchanges an 8-character pair_code with the router, persists credentials, bootstraps, and connects.
 func (m *RemoteLanManager) Pair(ctx context.Context, rawRouterURL, rawPairCode string) (RemoteLanStatusSnapshot, error) {
 	routerURL, err := NormalizeRemoteLanRouterURL(rawRouterURL)
 	if err != nil {
@@ -643,7 +648,7 @@ func (m *RemoteLanManager) Pair(ctx context.Context, rawRouterURL, rawPairCode s
 	}
 	pairCode := strings.TrimSpace(rawPairCode)
 	if pairCode == "" {
-		return m.StatusSnapshot(), fmt.Errorf("请输入路由器生成的 6 位配对码")
+		return m.StatusSnapshot(), fmt.Errorf("请输入路由器生成的 8 位配对码")
 	}
 
 	m.mu.RLock()

@@ -63,6 +63,7 @@ type PairingCache struct {
 	PairedAt   string `json:"paired_at"`
 	Role       string `json:"role,omitempty"`
 	CanWrite   *bool  `json:"can_write,omitempty"`
+	ExpiresAt  string `json:"expires_at,omitempty"`
 }
 
 // EffectiveCanWrite returns whether this paired credential has write permission on the router.
@@ -163,6 +164,7 @@ type SavedRouterProfile struct {
 	LastUsedAt   string `json:"last_used_at,omitempty"`
 	Role         string `json:"role,omitempty"`
 	CanWrite     *bool  `json:"can_write,omitempty"`
+	ExpiresAt    string `json:"expires_at,omitempty"`
 }
 
 // SavedRouterSummary is the sanitized UI view of SavedRouterProfile (never exposes McpToken).
@@ -176,6 +178,7 @@ type SavedRouterSummary struct {
 	LastUsedAt string `json:"last_used_at,omitempty"`
 	Role       string `json:"role,omitempty"`
 	CanWrite   bool   `json:"can_write"`
+	ExpiresAt  string `json:"expires_at,omitempty"`
 	Active     bool   `json:"active"`
 }
 
@@ -231,6 +234,7 @@ func NormalizeSavedRouterProfile(r SavedRouterProfile) (SavedRouterProfile, bool
 		LastUsedAt:   strings.TrimSpace(r.LastUsedAt),
 		Role:         strings.ToLower(strings.TrimSpace(r.Role)),
 		CanWrite:     cwCopy,
+		ExpiresAt:    strings.TrimSpace(r.ExpiresAt),
 	}, true
 }
 
@@ -605,6 +609,7 @@ func ReadPairingCacheAt(path string) (*PairingCache, error) {
 		busURL = BusEndpointURL(ip, port)
 	}
 	pairedAt := firstString(raw, "paired_at")
+	expiresAt := strings.TrimSpace(firstString(raw, "expires_at"))
 	role := strings.ToLower(firstString(raw, "role"))
 	var canWrite *bool
 	if b, ok := mapBool(raw, "can_write"); ok {
@@ -621,6 +626,7 @@ func ReadPairingCacheAt(path string) (*PairingCache, error) {
 		PairedAt:   pairedAt,
 		Role:       role,
 		CanWrite:   canWrite,
+		ExpiresAt:  expiresAt,
 	}, nil
 }
 

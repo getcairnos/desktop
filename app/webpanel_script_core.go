@@ -51,7 +51,14 @@ const panelScriptHTML = `<script>
     routerProbeMap: {},
     routerProbeRecommendedID: '',
     routerProbing: false,
-    pluginPushing: false
+    pluginPushing: false,
+    discoveredRouterIP: '',
+    unpairedDiscoverDone: false,
+    lanToolsExpanded: false,
+    lanToolsLoaded: false,
+    lanToolsData: null,
+    memberNotifySentAt: 0,
+    autoFixBusy: false
   };
 
   var THEME_ICONS = {
@@ -282,6 +289,80 @@ const panelScriptHTML = `<script>
     pill.title = parts.join(' · ');
   }
 
+  function formatRemainingExpiry(isoStr) {
+    var raw = String(isoStr || '').trim();
+    if (!raw) return '';
+    var ts = Date.parse(raw);
+    if (!isFinite(ts)) return '';
+    var diffSec = Math.floor((ts - Date.now()) / 1000);
+    if (diffSec <= 0) return '已到期';
+    var hrs = Math.floor(diffSec / 3600);
+    var mins = Math.floor((diffSec % 3600) / 60);
+    if (hrs >= 24) {
+      var days = Math.floor(hrs / 24);
+      var remH = hrs % 24;
+      return '余 ' + days + '天' + (remH > 0 ? (remH + 'h') : '');
+    }
+    if (hrs > 0) return '余 ' + hrs + 'h' + (mins > 0 ? (mins + 'm') : '');
+    return '余 ' + Math.max(1, mins) + 'm';
+  }
+
+  function updateLanToolsVisibility() {
+    var toggle = $('lanToolsCollapseToggle');
+    var card = $('popoverLanToolsCard');
+    var txt = $('lanToolsCollapseToggleText');
+    var devHead = $('lanToolsDevicesSubhead');
+    if (!toggle || !card) return;
+    if (!state.paired) {
+      toggle.classList.add('hidden');
+      card.classList.add('hidden');
+      return;
+    }
+    toggle.classList.remove('hidden');
+    toggle.setAttribute('aria-expanded', state.lanToolsExpanded ? 'true' : 'false');
+    if (txt) {
+      var collapsedLabel = state.canWrite
+        ? '局域网效率工具（远程开机 / 桌面 / NAS / 快传） ▸'
+        : '局域网效率工具（桌面 / NAS / 快传） ▸';
+      txt.textContent = state.lanToolsExpanded
+        ? '收起局域网效率工具 ▾'
+        : collapsedLabel;
+    }
+    if (devHead) {
+      devHead.textContent = state.canWrite
+        ? '局域网电脑（远程开机 / 远程桌面）'
+        : '局域网电脑（远程桌面）';
+    }
+    card.classList.toggle('hidden', !state.lanToolsExpanded);
+  }
+
+  function updateMemberRouteNotice(snap) {
+    var bar = $('memberRouteNoticeBar');
+    var txt = $('memberRouteNoticeText');
+    if (!bar || !txt || !snap) return;
+    var isMember = state.paired && !state.canWrite;
+    var busSt = String(snap.bus_state || '');
+    var routerUnhealthy = isMember && (busSt === 'disconnected' || busSt === 'auth_expired');
+    if (!routerUnhealthy) {
+      bar.classList.add('hidden');
+      return;
+    }
+    txt.textContent = '路由器线路波动，已自动通知管理员处理';
+    bar.classList.remove('hidden');
+    var now = Date.now();
+    if (now - state.memberNotifySentAt > 5 * 60 * 1000) {
+      state.memberNotifySentAt = now;
+      apiJSON('/api/diag/notify-admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          summary: '成员端检测到路由器连接或线路波动，请管理员协助检查',
+          category: 'route_fluctuation'
+        })
+      }).catch(function () {});
+    }
+  }
+
   function renderStatus(snap) {
     if (!snap) return;
     state.statusSnap = snap;
@@ -336,6 +417,18 @@ const panelScriptHTML = `<script>
       rolePill.textContent = roleInfo.label;
       rolePill.className = roleInfo.cls;
       rolePill.title = roleInfo.tip;
+    }
+    var expPill = $('headerExpiresPill');
+    if (expPill) {
+      var expText = state.paired ? formatRemainingExpiry(snap.expires_at) : '';
+      if (expText) {
+        expPill.textContent = expText;
+        expPill.title = '限时授权到期时间：' + snap.expires_at;
+        expPill.classList.remove('hidden');
+      } else {
+        expPill.textContent = '';
+        expPill.classList.add('hidden');
+      }
     }
     var settingsRole = $('settingsRoleText');
     if (settingsRole) {
@@ -395,6 +488,12 @@ const panelScriptHTML = `<script>
     if (ctaRow) {
       ctaRow.className = (needConnectCta && !showPair) ? 'connect-cta-row' : 'connect-cta-row hidden';
     }
+    if (!state.paired && !state.unpairedDiscoverDone) {
+      state.unpairedDiscoverDone = true;
+      autoDiscoverUnpairedRouter();
+    }
+    updateLanToolsVisibility();
+    updateMemberRouteNotice(snap);
     var toggleBtn = $('btnTogglePairBox');
     if (toggleBtn) {
       toggleBtn.textContent = showPair ? '收起' : '切换/接入';
@@ -608,14 +707,14 @@ const panelScriptHTML = `<script>
     if (conflicts) {
       var vpnList = Array.isArray(conflicts.conflicting_adapters) ? conflicts.conflicting_adapters : [];
       if (vpnList.length > 0) {
-        setStatusPillState('pillLocalVpn', 'err', '检测到冲突第三方 VPN/TUN 网卡（' + vpnList.length + ' 个），点击打开网络连接面板');
+        setStatusPillState('pillLocalVpn', 'err', '检测到第三方代理软件冲突（' + vpnList.length + ' 项），点击查看处理指引');
         issues++;
         critical++;
       } else {
-        setStatusPillState('pillLocalVpn', 'ok', '未检测到冲突第三方 VPN/TUN 网卡');
+        setStatusPillState('pillLocalVpn', 'ok', '未检测到第三方代理软件冲突');
       }
     } else {
-      setStatusPillState('pillLocalVpn', '', 'VPN 冲突检测中');
+      setStatusPillState('pillLocalVpn', '', '第三方软件冲突检测中');
     }
 
     // 5. 固定出口（只读状态 + 前往路由器配置，遵循 ADR-008 / ADR-011）
@@ -750,9 +849,9 @@ const panelScriptHTML = `<script>
       var ads = Array.isArray(conflicts.conflicting_adapters) ? conflicts.conflicting_adapters : [];
       if (ads.length > 0) {
         var names = ads.map(function (ad) { return ad.name || ad.description || 'VPN'; }).join('、');
-        msg = '检测到冲突 VPN/TUN 网卡（' + names + '），请打开网络连接面板手动停用（不会强杀第三方软件）。';
+        msg = '检测到第三方代理软件冲突（' + names + '），请先在电脑右下角退出对应代理软件后再试（不会强杀第三方软件）。';
       } else {
-        msg = '未检测到与成蹊路由器冲突的第三方 VPN/TUN 网卡。';
+        msg = '未检测到与成蹊路由器冲突的第三方代理软件。';
       }
       btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/open-net-panel" data-local-action="open_net_panel" data-local-alert-id="local:vpn_tun">打开网络连接面板</button>');
       btns.push('<button type="button" class="btn btn-xs" data-local-recheck="1" data-local-action="recheck_alerts" data-local-alert-id="local:vpn_tun">重新检测</button>');
@@ -828,9 +927,13 @@ const panelScriptHTML = `<script>
     } else {
       state.optimalAdminUrl = '';
     }
-    var roamingAutoActive = !!(st.service_installed && st.tun_mode_enabled && st.auto_tunnel_enabled);
-    var chk = $('chkRoamingAuto');
-    if (chk) chk.checked = roamingAutoActive;
+    var roamingAutoActive = !!st.auto_tunnel_enabled;
+    var chkSetRoam = $('chkSettingsRoamingAuto');
+    if (chkSetRoam) chkSetRoam.checked = roamingAutoActive;
+    var autoPill = $('roamingAutoStatusPill');
+    if (autoPill) {
+      setPill(autoPill, roamingAutoActive ? '已开启' : '未开启', roamingAutoActive ? 'ok' : '');
+    }
     state.roamingAuto = roamingAutoActive;
     state.roamingConnected = !!(st.tunnel_connected || st.tun_active);
 
@@ -850,8 +953,8 @@ const panelScriptHTML = `<script>
 
     if (isFullTun && (st.tunnel_connected || st.tun_active)) {
       setPill(pill, '漫游隧道已通', 'ok');
-      var vipPrefix = st.tun_virtual_ip ? ('虚拟网卡 ' + st.tun_virtual_ip + ' · ') : '';
-      sub.textContent = vipPrefix + '异地安全通道运行中 · 支持原 IP / 远程桌面';
+      var vipPrefix = st.tun_virtual_ip ? ('安全加密通道 ' + st.tun_virtual_ip + ' · ') : '';
+      sub.textContent = vipPrefix + '出差 AI 专注护航运行中 · 支持原 IP / 远程桌面';
     } else if (isDegradedNoTun) {
       setPill(pill, '仅后台隧道已通', 'warn');
       sub.textContent = st.tun_fallback_error
@@ -1760,7 +1863,7 @@ const panelScriptHTML = `<script>
     if (chkSplit) chkSplit.checked = isAll;
     if (lbl) lbl.textContent = '分流策略：' + (g.split_mode_label || (isAll ? '全海外回连' : 'AI 专注护航'));
     if (desc) {
-      var wfpTag = g.wfp_status && g.wfp_status.armed ? (' · WFP 0ms 防抢跑(' + g.wfp_status.rule_count + '条)') : '';
+      var wfpTag = g.wfp_status && g.wfp_status.armed ? (' · 防抢跑断网保护(' + g.wfp_status.rule_count + '条)') : '';
       var shortDesc = (isAll
         ? '全部海外流量经加密通道回连自家路由（国内直连）'
         : '仅 AI 与高风控生态回连自家路由，国内直连省家宽') + wfpTag;
@@ -1770,7 +1873,7 @@ const panelScriptHTML = `<script>
         : '默认仅 AI 客户端与高风控生态回连自家路由，国内与普通流量直连省家宽；开启可切全海外回连') + wfpTag;
     }
 
-    // White-box three-state badge (LAN_GUARD / ROAMING_CONNECTED / ROAMING_FAIL_CLOSED)
+    // White-box three-state guard badge
     var gsPill = $('roamingGuardStatePill');
     if (gsPill) {
       var gs = String(g.guard_state || 'UNPAIRED');
@@ -1779,10 +1882,10 @@ const panelScriptHTML = `<script>
       else if (gs === 'ROAMING_CONNECTED') gsCls = 'primary';
       else if (gs === 'ROAMING_FAIL_CLOSED') gsCls = 'err';
       setPill(gsPill, g.guard_state_label || gs, gsCls);
-      gsPill.title = '当前三态状态码：' + gs + (g.slot_pin_tripped ? ' · 槽位锁定熔断(PinTripped)' : '');
+      gsPill.title = '当前护航状态：' + (g.guard_state_label || '待命') + (g.slot_pin_tripped ? ' · 出口漂移已触发熔断保护' : '');
     }
 
-    // White-box WFP outbound lock status (dynamic session, rule count, health)
+    // White-box outbound protection status (dynamic session, rule count, health)
     var wfpText = $('roamingWfpStatusText');
     var wfpHealth = $('roamingWfpHealthPill');
     var ws = g.wfp_status || {};
@@ -1793,7 +1896,7 @@ const panelScriptHTML = `<script>
       } else {
         wfpText.textContent = sessTag + ' · 未挂锁（0 条规则）';
       }
-      wfpText.title = (ws.backend_name || 'windows_wfp_dynamic') + (ws.last_error ? (' · ' + ws.last_error) : '');
+      wfpText.title = '防抢跑断网保护状态' + (ws.last_error ? (' · ' + ws.last_error) : '');
     }
     if (wfpHealth) {
       if (ws.last_error) {
@@ -1801,10 +1904,10 @@ const panelScriptHTML = `<script>
         wfpHealth.title = ws.last_error;
       } else if (ws.armed) {
         setPill(wfpHealth, '护航中', 'ok');
-        wfpHealth.title = 'WFP 0ms 防抢跑动态会话健康';
+        wfpHealth.title = '防抢跑断网保护运行正常';
       } else {
         setPill(wfpHealth, '零规则待命', '');
-        wfpHealth.title = '局域网或未激活状态保持零 WFP 阻断规则';
+        wfpHealth.title = '局域网或未激活状态保持零阻断规则';
       }
     }
 
@@ -1847,37 +1950,47 @@ const panelScriptHTML = `<script>
     }
   }
 
-  $('chkRoamingAuto').addEventListener('change', async function () {
-    var enabled = !!this.checked;
-    if (state.roamingSvcBusy) {
-      this.checked = !enabled;
-      return;
-    }
-    if (enabled && !state.roamingSvcRunning) {
-      var ok = await runRoamingServiceAction('install', $('btnInstallRoamingSvc'), '授权中...', state.roamingSvcInstalled ? '修复' : '开启');
-      if (!ok) {
-        this.checked = false;
-      }
-      return;
-    }
+  async function toggleAutoRoamingPreference(enabled, hintEl) {
     try {
-      var res = await apiJSON('/api/roaming-service/toggle', {
+      var res = await apiJSON('/api/roaming/tunnel/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: enabled })
+        body: JSON.stringify({ auto_tunnel_enabled: !!enabled })
       });
       if (res.data && res.data.status) {
         renderRoaming(res.data.status);
       }
+      if (res.data && res.data.guard) {
+        renderRoamingGuard(res.data.guard);
+      }
       if (!res.ok) {
-        setHint($('ucHintText'), res.data.error || '切换漫游服务失败', 'err');
+        setHint(hintEl, (res.data && res.data.error) || '切换无感自动漫游失败', 'err');
       } else {
-        setHint($('ucHintText'), enabled ? '已开启离家自动回家漫游' : '已关闭自动漫游', 'ok');
+        setHint(hintEl, enabled ? '已开启无感自动漫游（离网自动护航，回网自动释放直连）' : '已关闭无感自动漫游', 'ok');
       }
     } catch (e) {
-      setHint($('ucHintText'), '切换失败：' + e.message, 'err');
+      setHint(hintEl, '切换失败：' + e.message, 'err');
     }
-  });
+  }
+
+  if ($('btnJumpSettingsRoamingAuto')) {
+    $('btnJumpSettingsRoamingAuto').addEventListener('click', function () {
+      setActiveTab('settings', true);
+      var target = $('chkSettingsRoamingAuto');
+      if (target) {
+        var row = target.closest('.toggle-row');
+        if (row && row.scrollIntoView) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.focus();
+      }
+    });
+  }
+
+  if ($('chkSettingsRoamingAuto')) {
+    $('chkSettingsRoamingAuto').addEventListener('change', async function () {
+      var enabled = !!this.checked;
+      await toggleAutoRoamingPreference(enabled, $('settingsHint'));
+    });
+  }
 
   if ($('chkRoamingAllOverseas')) {
     $('chkRoamingAllOverseas').addEventListener('change', async function () {
@@ -1905,7 +2018,7 @@ const panelScriptHTML = `<script>
   async function runRoamingServiceAction(action, triggerBtn, busyLabel, restoreLabel) {
     if (state.roamingSvcBusy) return false;
     state.roamingSvcBusy = true;
-    var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('chkRoamingAuto'), $('btnAwayAIEnable')];
+    var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('chkSettingsRoamingAuto'), $('btnAwayAIEnable')];
     for (var i = 0; i < allBtns.length; i++) {
       if (allBtns[i]) allBtns[i].disabled = true;
     }
@@ -1964,8 +2077,57 @@ const panelScriptHTML = `<script>
     });
   }
 
+  async function autoDiscoverUnpairedRouter() {
+    try {
+      var res = await apiJSON('/api/routers/discover');
+      var list = (res.data && Array.isArray(res.data.routers)) ? res.data.routers : [];
+      if (list.length > 0 && list[0].ip) {
+        state.discoveredRouterIP = String(list[0].ip).trim();
+        var ipInput = $('pairRouterIpInput');
+        if (ipInput && !ipInput.value) ipInput.value = state.discoveredRouterIP;
+        var quickBtn = $('btnQuickConnectRouter');
+        if (quickBtn && !state.paired) {
+          quickBtn.textContent = '一键申请接入（' + state.discoveredRouterIP + ' · 无需输码）';
+        }
+      }
+    } catch (_) {}
+  }
+
   if ($('btnQuickConnectRouter')) {
-    $('btnQuickConnectRouter').addEventListener('click', function () {
+    $('btnQuickConnectRouter').addEventListener('click', async function () {
+      var btn = this;
+      var targetIP = state.discoveredRouterIP || ($('pairRouterIpInput') ? $('pairRouterIpInput').value.trim() : '') || (state.statusSnap && state.statusSnap.router_ip) || '';
+      btn.disabled = true;
+      var prevLabel = btn.textContent;
+      btn.textContent = '正在发送接入申请...';
+      try {
+        var res = await apiJSON('/api/pair/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ router_ip: targetIP })
+        });
+        if (res.data && res.data.status) {
+          renderStatus(res.data.status);
+        }
+        if (res.ok) {
+          setHint($('pairHintText'), '已发送接入申请，等待管理员批准…', 'ok');
+        } else {
+          state.pairExpandedManual = true;
+          var pairBox = $('pairDrawerCard');
+          if (pairBox) pairBox.className = 'pair-box';
+          setHint($('pairHintText'), (res.data && res.data.error) || '自动申请未成功，可使用下方配对码或二维码接入', 'err');
+        }
+      } catch (e) {
+        setHint($('pairHintText'), '发送申请失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevLabel;
+      }
+    });
+  }
+
+  if ($('btnTogglePairFallback')) {
+    $('btnTogglePairFallback').addEventListener('click', function () {
       state.pairExpandedManual = true;
       var pairBox = $('pairDrawerCard');
       if (pairBox) pairBox.className = 'pair-box';
@@ -1974,8 +2136,170 @@ const panelScriptHTML = `<script>
       var toggleBtn = $('btnTogglePairBox');
       if (toggleBtn) toggleBtn.textContent = '收起';
       discoverLanRoutersInto($('pairDiscoverRow'), $('pairRouterIpInput'), false);
-      var ipInput = $('pairRouterIpInput');
-      if (ipInput) ipInput.focus();
+      var codeInput = $('pairCodeInput');
+      if (codeInput) codeInput.focus();
+    });
+  }
+
+  async function refreshLanTools() {
+    var pill = $('lanToolsSummaryPill');
+    var devBox = $('lanToolsDevicesList');
+    var svcBox = $('lanToolsServicesList');
+    var synBox = $('lanToolsSynergyList');
+    var hintEl = $('lanToolsHint');
+    if (pill) setPill(pill, '加载中...', '');
+    try {
+      var res = await apiJSON('/api/tools/lan');
+      var d = res.data || {};
+      state.lanToolsLoaded = true;
+      state.lanToolsData = d;
+      if (!res.ok || !d.ok) {
+        if (pill) setPill(pill, '暂不可用', 'warn');
+        if (devBox) devBox.innerHTML = '<div class="router-sub">' + escHTML(d.error || '暂无法获取局域网工具列表') + '</div>';
+        return;
+      }
+      var devices = Array.isArray(d.devices) ? d.devices : [];
+      var services = Array.isArray(d.quick_services) ? d.quick_services : [];
+      var installed = d.installed_tools || {};
+      var canWrite = !!(d.can_write && state.canWrite);
+      if (pill) setPill(pill, devices.length + ' 台 · ' + services.length + ' 服务', 'ok');
+
+      if (devBox) {
+        if (devices.length === 0) {
+          devBox.innerHTML = '<div class="router-sub">暂未发现可操作的局域网电脑</div>';
+        } else {
+          devBox.innerHTML = devices.map(function (dev) {
+            var name = escHTML(dev.note || dev.hostname || dev.ip || '未知设备');
+            var ip = escHTML(dev.ip || '');
+            var mac = escHTML(dev.mac || '');
+            var actBtn = '';
+            if (dev.online && dev.ip) {
+              actBtn = '<button type="button" class="btn btn-xs btn-primary" data-lan-tool-rdp="' + ip + '">远程桌面</button>';
+            } else if (!dev.online && dev.wol_capable && dev.mac && canWrite) {
+              actBtn = '<button type="button" class="btn btn-xs" data-lan-tool-wol="' + mac + '">远程开机</button>';
+            } else if (!dev.online) {
+              actBtn = '<span class="pill">离线</span>';
+            }
+            return '<div class="compact-row">'
+              + '<span class="row-dot' + (dev.online ? ' on' : '') + '"></span>'
+              + '<span class="row-name" title="' + name + '">' + name + '</span>'
+              + '<span class="row-ip">' + (ip || mac) + '</span>'
+              + actBtn
+              + '</div>';
+          }).join('');
+        }
+      }
+
+      if (svcBox) {
+        if (services.length === 0) {
+          svcBox.innerHTML = '<div class="router-sub">路由器暂未配置内网快捷服务</div>';
+        } else {
+          svcBox.innerHTML = services.map(function (svc) {
+            var sName = escHTML(svc.name || svc.target || '内网服务');
+            var sProto = escHTML(String(svc.protocol || 'http').toUpperCase());
+            return '<button type="button" class="lan-svc-card" data-lan-svc-proto="' + escHTML(svc.protocol || 'http') + '" data-lan-svc-target="' + escHTML(svc.target || '') + '" title="' + escHTML((svc.protocol || 'http') + '://' + (svc.target || '')) + '">'
+              + '<span class="lan-svc-name">' + sName + '</span>'
+              + '<span class="lan-svc-proto">' + sProto + '</span>'
+              + '</button>';
+          }).join('');
+        }
+      }
+
+      if (synBox) {
+        var rows = [];
+        if (installed.quick_drop && installed.quick_drop_url) {
+          rows.push('<div class="compact-row"><span class="row-dot on"></span><span class="row-name">跨设备局域网快传</span><button type="button" class="btn btn-xs btn-primary" data-lan-open-url="' + escHTML(installed.quick_drop_url) + '">一键打开</button></div>');
+        } else {
+          rows.push('<div class="compact-row"><span class="row-dot"></span><span class="row-name">跨设备局域网快传</span>'
+            + (canWrite ? '<span class="rl-meta">可在路由器应用市场安装</span>' : '<span class="rl-meta">管理员暂未启用</span>')
+            + '</div>');
+        }
+        if (installed.clip_board && installed.clip_board_url) {
+          rows.push('<div class="compact-row"><span class="row-dot on"></span><span class="row-name">跨设备同步剪贴板</span><button type="button" class="btn btn-xs btn-primary" data-lan-open-url="' + escHTML(installed.clip_board_url) + '">一键打开</button></div>');
+        } else {
+          rows.push('<div class="compact-row"><span class="row-dot"></span><span class="row-name">跨设备同步剪贴板</span>'
+            + (canWrite ? '<span class="rl-meta">可在路由器应用市场安装</span>' : '<span class="rl-meta">管理员暂未启用</span>')
+            + '</div>');
+        }
+        synBox.innerHTML = rows.join('');
+      }
+      setHint(hintEl, '', '');
+    } catch (e) {
+      if (pill) setPill(pill, '加载失败', 'err');
+      setHint(hintEl, '读取局域网工具失败：' + e.message, 'err');
+    }
+  }
+
+  if ($('lanToolsCollapseToggle')) {
+    $('lanToolsCollapseToggle').addEventListener('click', function () {
+      state.lanToolsExpanded = !state.lanToolsExpanded;
+      updateLanToolsVisibility();
+      if (state.lanToolsExpanded && !state.lanToolsLoaded) {
+        refreshLanTools();
+      }
+    });
+  }
+
+  if ($('btnRefreshLanTools')) {
+    $('btnRefreshLanTools').addEventListener('click', function () {
+      refreshLanTools();
+    });
+  }
+
+  if ($('popoverLanToolsCard')) {
+    $('popoverLanToolsCard').addEventListener('click', async function (ev) {
+      var rdpBtn = ev.target.closest('[data-lan-tool-rdp]');
+      if (rdpBtn) {
+        var target = rdpBtn.getAttribute('data-lan-tool-rdp') || '';
+        rdpBtn.disabled = true;
+        try {
+          var r = await apiJSON('/api/tools/rdp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ target: target })
+          });
+          setHint($('lanToolsHint'), r.ok ? (r.data.message || '已打开远程桌面') : (r.data.error || '打开远程桌面失败'), r.ok ? 'ok' : 'err');
+        } finally {
+          rdpBtn.disabled = false;
+        }
+        return;
+      }
+      var wolBtn = ev.target.closest('[data-lan-tool-wol]');
+      if (wolBtn) {
+        var mac = wolBtn.getAttribute('data-lan-tool-wol') || '';
+        wolBtn.disabled = true;
+        try {
+          var w = await apiJSON('/api/tools/wol', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mac: mac })
+          });
+          setHint($('lanToolsHint'), w.ok ? (w.data.message || '已发送远程开机指令') : (w.data.error || '远程开机失败'), w.ok ? 'ok' : 'err');
+        } finally {
+          wolBtn.disabled = false;
+        }
+        return;
+      }
+      var svcBtn = ev.target.closest('[data-lan-svc-target]');
+      if (svcBtn) {
+        var proto = svcBtn.getAttribute('data-lan-svc-proto') || 'http';
+        var svcTarget = svcBtn.getAttribute('data-lan-svc-target') || '';
+        try {
+          var s = await apiJSON('/api/tools/open-service', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ protocol: proto, target: svcTarget })
+          });
+          setHint($('lanToolsHint'), s.ok ? (s.data.message || '已打开内网服务') : (s.data.error || '打开服务失败'), s.ok ? 'ok' : 'err');
+        } catch (e) {
+          setHint($('lanToolsHint'), '打开服务失败：' + e.message, 'err');
+        }
+        return;
+      }
+      var urlBtn = ev.target.closest('[data-lan-open-url]');
+      if (urlBtn) {
+        handleSafeJump(urlBtn.getAttribute('data-lan-open-url') || '');
+      }
     });
   }
 
@@ -3654,7 +3978,8 @@ const panelScriptHTML = `<script>
     var latency = (d && d.router_latency_ms) || (d && d.router_network && d.router_network.router_latency_ms) || 0;
     var latencyTxt = latency > 0 ? (' · 路由延迟 ' + latency + 'ms') : '';
     var diagCode = (d && d.router_diag_code) ? String(d.router_diag_code) : '';
-    var summary = (d && d.summary) ? String(d.summary) : (okStatus ? '路由连通、本机 DNS、系统代理、环境变量与 VPN 网卡均正常。' : ('检出 ' + issues.length + ' 项待关注问题。'));
+    var isMember = state.paired && !state.canWrite;
+    var summary = (d && d.summary) ? String(d.summary) : (okStatus ? '路由连通、本机 DNS、系统代理与第三方软件检测均正常。' : ('检出 ' + issues.length + ' 项待关注问题。'));
 
     var issueItemsHTML = '';
     if (issues.length > 0) {
@@ -3664,17 +3989,34 @@ const panelScriptHTML = `<script>
       }).join('') + '</ul>';
     }
 
+    var memberRouterNoticeHTML = '';
+    if (!okStatus && isMember) {
+      memberRouterNoticeHTML = '<div class="member-route-notice" style="margin-top:6px"><span class="brand-dot warn"></span><span class="member-route-notice-text">路由器线路波动，已自动通知管理员处理</span></div>';
+      var now = Date.now();
+      if (now - state.memberNotifySentAt > 5 * 60 * 1000) {
+        state.memberNotifySentAt = now;
+        apiJSON('/api/diag/notify-admin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ summary: summary, category: 'route_fluctuation' })
+        }).catch(function () {});
+      }
+    }
+
     box.className = 'doctor-result-box';
     box.innerHTML = '<div class="doctor-result-head">'
       + '<span class="pill ' + (okStatus ? 'ok' : (overall === 'err' ? 'err' : 'warn')) + '">' + (okStatus ? '全链路体检通过' : ('发现 ' + issues.length + ' 项异常')) + '</span>'
-      + (diagCode ? '<span class="diag-code-badge" title="路由器脱敏诊断码">' + escHTML(diagCode) + '</span>' : '')
+      + (!isMember && diagCode ? '<span class="diag-code-badge" title="路由器脱敏诊断码">' + escHTML(diagCode) + '</span>' : '')
       + '<span class="rl-meta">刚刚检测' + escHTML(latencyTxt) + '</span>'
       + '</div>'
       + '<div class="router-sub" style="margin-top:4px">' + escHTML(summary) + '</div>'
       + issueItemsHTML
+      + memberRouterNoticeHTML
+      + '<div id="autoFixResultArea"></div>'
       + '<div class="doctor-actions-row">'
+      + (!okStatus ? '<button type="button" class="btn btn-xs btn-primary" id="btnDiagAutoFix">一键自动修复并复测</button>' : '')
       + '<button type="button" class="btn btn-xs" id="btnCopyDiagReport">复制脱敏报告</button>'
-      + '<button type="button" class="btn btn-xs btn-primary" id="btnSendDiagToAI">发给 AI 诊断</button>'
+      + '<button type="button" class="btn btn-xs' + (okStatus ? ' btn-primary' : '') + '" id="btnSendDiagToAI">发给 AI 诊断</button>'
       + '</div>';
   }
 
@@ -3709,6 +4051,37 @@ const panelScriptHTML = `<script>
   var doctorBox = $('doctorResultBox');
   if (doctorBox) {
     doctorBox.addEventListener('click', async function (ev) {
+      var fixBtn = ev.target.closest('#btnDiagAutoFix');
+      if (fixBtn && !state.autoFixBusy) {
+        state.autoFixBusy = true;
+        fixBtn.disabled = true;
+        fixBtn.textContent = '正在修复并复测...';
+        try {
+          var fRes = await apiJSON('/api/diag/auto-fix', { method: 'POST' });
+          var fd = fRes.data || {};
+          var area = $('autoFixResultArea');
+          if (area) {
+            var guides = Array.isArray(fd.third_party_guides) ? fd.third_party_guides : [];
+            var guidesHTML = guides.length > 0
+              ? '<ul class="doctor-issue-list">' + guides.map(function (g) { return '<li>' + escHTML(g) + '</li>'; }).join('') + '</ul>'
+              : '';
+            area.innerHTML = '<div class="autofix-result-card">'
+              + '<div><strong>' + escHTML(fd.message || '自动修复与复测已完成') + '</strong></div>'
+              + '<div class="rl-meta" style="margin-top:3px">修复前异常 ' + ((fd.before && fd.before.total_issues) || 0) + ' 项 → 修复后剩余 ' + ((fd.after && fd.after.total_issues) || 0) + ' 项</div>'
+              + guidesHTML
+              + '</div>';
+          }
+          setHint($('localStatusHint'), fd.message || '已完成自动修复并复测', fd.remaining_count === 0 ? 'ok' : '');
+          await refreshSecurityAndRepair();
+        } catch (e) {
+          setHint($('localStatusHint'), '自动修复失败：' + e.message, 'err');
+        } finally {
+          state.autoFixBusy = false;
+          fixBtn.disabled = false;
+          fixBtn.textContent = '一键自动修复并复测';
+        }
+        return;
+      }
       if (ev.target.closest('#btnCopyDiagReport')) {
         var txt = (state.lastFullDiagReport && state.lastFullDiagReport.report_text) || '';
         if (!txt && state.lastFullDiagReport) {

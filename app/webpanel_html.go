@@ -15,6 +15,7 @@ const panelBodyHTML = `<body>
             <span id="headerConnText">检测中</span>
           </span>
           <span class="pill role-pill" id="headerRolePill" title="当前设备配对权限">待配对</span>
+          <span class="pill expires-pill hidden" id="headerExpiresPill" title="临时授权剩余有效期"></span>
         </div>
         <button type="button" class="icon-btn" id="btnQuickTheme" title="切换外观主题（当前：跟随系统）" aria-label="切换外观主题">
           <svg id="quickThemeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -59,6 +60,12 @@ const panelBodyHTML = `<body>
         </div>
       </section>
 
+      <!-- 0.6 普通成员路由器线路波动温和提示条（无恐慌报错码、无后台链接，默认 hidden） -->
+      <div class="member-route-notice hidden" id="memberRouteNoticeBar" role="status" aria-live="polite">
+        <span class="brand-dot warn" aria-hidden="true"></span>
+        <span class="member-route-notice-text" id="memberRouteNoticeText">路由器线路波动，已自动通知管理员处理</span>
+      </div>
+
       <!-- 1. 当前连接（极简安心状态 + 一键连接） -->
       <section class="section-card" id="popoverRouterCard">
         <div class="section-head">
@@ -76,7 +83,8 @@ const panelBodyHTML = `<body>
         </div>
 
         <div class="connect-cta-row hidden" id="routerConnectCtaRow">
-          <button type="button" class="btn btn-primary connect-cta-btn" id="btnQuickConnectRouter">一键连接成蹊路由器</button>
+          <button type="button" class="btn btn-primary connect-cta-btn" id="btnQuickConnectRouter">一键申请接入（无需输码）</button>
+          <button type="button" class="footer-link connect-fallback-link" id="btnTogglePairFallback">使用配对码 / 二维码接入 ▾</button>
         </div>
 
         <div class="compact-list hidden" id="savedRoutersList"></div>
@@ -143,13 +151,13 @@ const panelBodyHTML = `<body>
 
         <div class="toggle-row">
           <div style="min-width:0;flex:1">
-            <div class="toggle-label">离家自动回家漫游</div>
-            <div class="toggle-desc" id="roamingServiceSub" title="开启后离家自动建立加密通道连回家中路由器">出差护航服务待命</div>
+            <div class="toggle-label">无感自动漫游</div>
+            <div class="toggle-desc" id="roamingServiceSub" title="离网自动开启 AI 专注护航，回网自动释放直连">出差护航服务待命</div>
           </div>
-          <label class="switch" title="开启或关闭离家自动回家漫游（未开启护航服务时将自动触发系统授权）">
-            <input type="checkbox" id="chkRoamingAuto">
-            <span class="slider"></span>
-          </label>
+          <div class="section-head-actions">
+            <span class="pill" id="roamingAutoStatusPill">未开启</span>
+            <button type="button" class="footer-link" id="btnJumpSettingsRoamingAuto" title="前往「设置」页开启或关闭无感自动漫游">前往设置 ↗</button>
+          </div>
         </div>
         <div class="toggle-row">
           <div style="min-width:0;flex:1">
@@ -165,10 +173,10 @@ const panelBodyHTML = `<body>
         <div class="roaming-whitebox-bar" id="roamingWhiteboxStatus">
           <div class="roaming-wb-row">
             <span class="roaming-wb-key">护航三态</span>
-            <span class="pill" id="roamingGuardStatePill" title="LAN_GUARD / ROAMING_CONNECTED / ROAMING_FAIL_CLOSED">局域网守护</span>
+            <span class="pill" id="roamingGuardStatePill" title="局域网安心直连 / 出差安全护航 / 断链熔断保护">局域网守护</span>
           </div>
           <div class="roaming-wb-row" id="roamingWfpStatusRow">
-            <span class="roaming-wb-key">WFP 出站锁</span>
+            <span class="roaming-wb-key">防抢跑断网保护</span>
             <span class="roaming-wb-val" id="roamingWfpStatusText" title="动态会话与规则状态">未激活（零规则）</span>
             <span class="pill" id="roamingWfpHealthPill">正常</span>
           </div>
@@ -208,6 +216,32 @@ const panelBodyHTML = `<body>
         <div class="msg-hint" id="ucHintText"></div>
         <div class="msg-hint" id="rlHintText"></div>
       </section>
+
+      <!-- 2.5 局域网效率工具（折叠收纳，连接态按需展开：远程桌面 / NAS / 快传，管理员含远程开机） -->
+      <button type="button" class="roaming-collapse-link hidden" id="lanToolsCollapseToggle" aria-expanded="false" aria-controls="popoverLanToolsCard">
+        <span id="lanToolsCollapseToggleText">局域网效率工具（桌面 / NAS / 快传） ▸</span>
+      </button>
+
+      <section class="section-card hidden" id="popoverLanToolsCard">
+        <div class="section-head">
+          <div class="section-head-title">
+            <span class="section-title">局域网效率工具</span>
+            <span class="pill" id="lanToolsSummaryPill">待加载</span>
+          </div>
+          <button type="button" class="btn btn-xs" id="btnRefreshLanTools">刷新</button>
+        </div>
+        <div class="lan-tools-subhead" id="lanToolsDevicesSubhead">局域网电脑（远程桌面）</div>
+        <div class="compact-list" id="lanToolsDevicesList">
+          <div class="router-sub">正在加载局域网设备...</div>
+        </div>
+        <div class="lan-tools-subhead">内网服务 / NAS 一键直达</div>
+        <div class="lan-svc-grid" id="lanToolsServicesList">
+          <div class="router-sub">暂无快捷服务</div>
+        </div>
+        <div class="lan-tools-subhead">跨设备快传 &amp; 剪贴板</div>
+        <div class="compact-list" id="lanToolsSynergyList"></div>
+        <div class="msg-hint" id="lanToolsHint"></div>
+      </section>
       </div>
 
       <!-- Tab 2: 设备与引擎（本机运行状态 + 在线设备 + 本机 AI 引擎） -->
@@ -229,8 +263,8 @@ const panelBodyHTML = `<body>
           <button type="button" class="pill status-pill" id="pillLocalProxy" data-status-key="proxy" title="点击查看系统代理与终端环境变量代理详情">
             <span class="status-dot"></span><span>系统代理</span>
           </button>
-          <button type="button" class="pill status-pill" id="pillLocalVpn" data-status-key="vpn" title="点击查看第三方 VPN / TUN 冲突网卡详情">
-            <span class="status-dot"></span><span>VPN 冲突</span>
+          <button type="button" class="pill status-pill" id="pillLocalVpn" data-status-key="vpn" title="点击查看第三方代理软件冲突详情">
+            <span class="status-dot"></span><span>软件冲突</span>
           </button>
           <button type="button" class="pill status-pill" id="pillLocalExit" data-status-key="exit" title="点击查看当前只读固定出口状态">
             <span class="status-dot"></span><span>固定出口</span>
@@ -331,6 +365,17 @@ const panelBodyHTML = `<body>
             <button type="button" class="seg-btn" id="btnThemeLight" data-theme-choice="light">浅色</button>
             <button type="button" class="seg-btn" id="btnThemeDark" data-theme-choice="dark">深色</button>
           </div>
+        </div>
+
+        <div class="toggle-row">
+          <div style="min-width:0;flex:1">
+            <div class="toggle-label">无感自动漫游</div>
+            <div class="toggle-desc">离网自动开启 AI 专注护航，回网自动释放直连</div>
+          </div>
+          <label class="switch" title="开启后离开成蹊网络自动切入 AI 专注护航，回到内网自动恢复直连">
+            <input type="checkbox" id="chkSettingsRoamingAuto">
+            <span class="slider"></span>
+          </label>
         </div>
 
         <div class="toggle-row">

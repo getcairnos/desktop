@@ -238,7 +238,7 @@ func TestRoamingGuardThreeStatesAndPreflightElevation(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/api/session":
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"ok":true,"gateway_id":"cairn-gw-a1b2c3d4e5f60708"}`))
 		case "/api/ai-butler/roaming-profile":
 			_, _ = w.Write([]byte(`{
 				"ok": true,
@@ -271,6 +271,7 @@ func TestRoamingGuardThreeStatesAndPreflightElevation(t *testing.T) {
 	rc.BaseURL = routerSrv.URL
 	rm.clientOverride = rc
 	rm.networkSnapFn = func() ([]string, []string) { return gateways, []string{"easetun"} }
+	rm.arpLookupFn = func(ip string) string { return "aa:bb:cc:dd:ee:ff" }
 
 	// State 1: At Home LAN
 	st1 := rm.CheckOnce(context.Background())

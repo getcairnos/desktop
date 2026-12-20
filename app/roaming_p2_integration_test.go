@@ -190,11 +190,16 @@ type p2TestWFPBackend struct {
 
 func (b *p2TestWFPBackend) Name() string           { return "p2_test_wfp_dynamic" }
 func (b *p2TestWFPBackend) IsDynamicSession() bool { return true }
-func (b *p2TestWFPBackend) ApplyRules(rules []WFPRuleSpec, dryRun bool) (int, error) {
+func (b *p2TestWFPBackend) ApplyRules(rules []WFPRuleSpec, dryRun bool) (WFPApplyResult, error) {
 	if !dryRun {
 		b.rules = append([]WFPRuleSpec(nil), rules...)
 	}
-	return len(rules), nil
+	permCnt, blkCnt := countWFPRuleActions(rules)
+	return WFPApplyResult{
+		TotalApplied:  len(rules),
+		PermitApplied: permCnt,
+		BlockApplied:  blkCnt,
+	}, nil
 }
 func (b *p2TestWFPBackend) ClearAll() error       { b.rules = nil; return nil }
 func (b *p2TestWFPBackend) CleanupOrphans() error { return nil }

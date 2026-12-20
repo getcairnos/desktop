@@ -81,7 +81,7 @@ func TestRoamingProfileEasyTierPersistenceAndSecretRedaction(t *testing.T) {
 	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/session":
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"ok":true,"gateway_id":"cairn-gw-roam01"}`))
 		case "/api/ai-butler/roaming-profile":
 			_, _ = w.Write([]byte(fmt.Sprintf(`{
 				"ok": true,
@@ -124,6 +124,7 @@ func TestRoamingProfileEasyTierPersistenceAndSecretRedaction(t *testing.T) {
 	rc.BaseURL = routerSrv.URL
 	rm.clientOverride = rc
 	rm.networkSnapFn = func() ([]string, []string) { return []string{"192.168.101.1"}, nil }
+	rm.arpLookupFn = func(ip string) string { return "aa:bb:cc:dd:ee:01" }
 
 	st := rm.CheckOnce(context.Background())
 	if st.State != RoamingStateAtHomeLAN {

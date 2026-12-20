@@ -262,7 +262,7 @@ func TestWebPanelV134NoviceUXAndSingleSourceOfTruth(t *testing.T) {
 		`id="btnAwayAIEnable"`,
 		`id="btnAwayAIDismiss"`,
 		`id="btnQuickConnectRouter"`,
-		`一键连接成蹊路由器`,
+		`一键申请接入（无需输码）`,
 		`id="roamingCollapseToggle"`,
 		`需要出差 / 离家连回本网络？`,
 		`id="popoverRoamingCard"`,

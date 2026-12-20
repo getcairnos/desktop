@@ -951,8 +951,20 @@ func (m *RoamingTunnelManager) stopProxyListener() {
 	}
 }
 
-// Stop gracefully shuts down any running EasyTier child process, background downloads/upgrades, and the local proxy listener.
+// Stop gracefully shuts down any running EasyTier child process (including CairnRoamingSvc TUN),
+// background downloads/upgrades, and the local proxy listener.
 func (m *RoamingTunnelManager) Stop() {
+	m.stopWithOptions(true)
+}
+
+// StopForSelfUpdate releases local listeners and child handles during self-update handoff
+// WITHOUT sending /svc/stop-tun to CairnRoamingSvc, so the newly spawned helper's roaming TUN
+// tunnel is never accidentally killed by the exiting old process.
+func (m *RoamingTunnelManager) StopForSelfUpdate() {
+	m.stopWithOptions(false)
+}
+
+func (m *RoamingTunnelManager) stopWithOptions(stopServiceTun bool) {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 
@@ -970,11 +982,11 @@ func (m *RoamingTunnelManager) Stop() {
 		oldMgrCancel()
 	}
 
-	m.stopEasyTierTunnel()
+	m.stopEasyTierTunnelWithOptions(stopServiceTun)
 	m.stopProxyListener()
 	m.bgWG.Wait()
 	// Final sweep so no in-flight upgrade goroutine could leave an EasyTier tunnel running.
-	m.stopEasyTierTunnel()
+	m.stopEasyTierTunnelWithOptions(stopServiceTun)
 
 	m.mu.Lock()
 	m.started = false
@@ -2163,6 +2175,10 @@ func (m *RoamingTunnelManager) monitorEasyTierTunnel(
 }
 
 func (m *RoamingTunnelManager) stopEasyTierTunnel() {
+	m.stopEasyTierTunnelWithOptions(true)
+}
+
+func (m *RoamingTunnelManager) stopEasyTierTunnelWithOptions(stopServiceTun bool) {
 	m.mu.Lock()
 	cancel := m.tunnelCancel
 	done := m.tunnelDone
@@ -2190,7 +2206,7 @@ func (m *RoamingTunnelManager) stopEasyTierTunnel() {
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
-	if wasTunActive && stopTunFn != nil {
+	if stopServiceTun && wasTunActive && stopTunFn != nil {
 		ctx, c := context.WithTimeout(context.Background(), 2*time.Second)
 		_, _ = stopTunFn(ctx)
 		c()
@@ -2579,6 +2595,7 @@ func (m *RoamingTunnelManager) DownloadEasyTierCoreFromRouter(ctx context.Contex
 	if err := commitTempFileAtomic(tmpExePath, destPath, easyTierBinaryName); err != nil {
 		return "", err
 	}
+	_ = writeSHA256Sidecar(destPath)
 
 	m.mu.Lock()
 	m.lastError = ""
@@ -2680,17 +2697,17 @@ func (m *RoamingTunnelManager) Status() RoamingTunnelStatus {
 	if svcRunning {
 		switch {
 		case tunActive:
-			svcText = fmt.Sprintf("已激活 · TUN 虚拟网卡运行中（可直连 %s）", strings.TrimSuffix(proxySubnet, "0/24")+"xxx")
+			svcText = fmt.Sprintf("已激活 · 安全加密通道运行中（可直连 %s）", strings.TrimSuffix(proxySubnet, "0/24")+"xxx")
 		case !tunModeOn:
-			svcText = "已安装 · 已暂停（当前降级为零驱动模式）"
+			svcText = "已安装 · 已暂停（当前为轻量回连模式）"
 		case tunFallbackErr != "":
-			svcText = "已安装 · 已降级为零驱动模式（TUN 启动异常）"
+			svcText = "已安装 · 已切换为轻量回连模式（安全通道启动异常）"
 		case mode == RoamingTunnelModeDirectLAN || lastRoamingState == RoamingStateAtHomeLAN:
-			svcText = "已安装 · 公司局域网自动休眠"
+			svcText = "已安装 · 局域网安心直连待命"
 		case mode == RoamingTunnelModeConnecting:
-			svcText = "已安装 · 正在拉起 TUN 虚拟网卡..."
+			svcText = "已安装 · 正在建立安全加密通道..."
 		default:
-			svcText = fmt.Sprintf("已安装 · 离家自动激活（可直连 %s）", strings.TrimSuffix(proxySubnet, "0/24")+"xxx")
+			svcText = fmt.Sprintf("已安装 · 离网自动开启安全护航（可直连 %s）", strings.TrimSuffix(proxySubnet, "0/24")+"xxx")
 		}
 	} else if svcInstalled {
 		switch {

@@ -31,19 +31,24 @@ type fakeWFPBackend struct {
 func (f *fakeWFPBackend) Name() string          { return "fake_wfp_sandbox" }
 func (f *fakeWFPBackend) IsDynamicSession() bool { return true }
 
-func (f *fakeWFPBackend) ApplyRules(rules []WFPRuleSpec, dryRun bool) (int, error) {
+func (f *fakeWFPBackend) ApplyRules(rules []WFPRuleSpec, dryRun bool) (WFPApplyResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.applyCalls++
 	if f.failNextApply != nil {
 		err := f.failNextApply
 		f.failNextApply = nil
-		return 0, err
+		return WFPApplyResult{}, err
 	}
 	if !dryRun {
 		f.rules = append([]WFPRuleSpec(nil), rules...)
 	}
-	return len(rules), nil
+	permCnt, blkCnt := countWFPRuleActions(rules)
+	return WFPApplyResult{
+		TotalApplied:  len(rules),
+		PermitApplied: permCnt,
+		BlockApplied:  blkCnt,
+	}, nil
 }
 
 func (f *fakeWFPBackend) ClearAll() error {

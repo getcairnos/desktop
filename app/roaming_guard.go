@@ -603,6 +603,7 @@ type RoamingGuardManager struct {
 	onHomeLANEntered     func(st RoamingStatus)
 	onNetChange          func()
 	arpLookupFn          func(ip string) string
+	arpWarmupFn          func(ctx context.Context, ip string) string
 	localTunnelCheckFn   func() (connected bool, endpoint string, latencyMs int64)
 	networkSnapFn      func() (gateways []string, tunnelAdapters []string)
 	localIPsFn         func() []string
@@ -936,6 +937,7 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 	preProbeStopTunnelFn := m.preProbeStopTunnelFn
 	onHomeLANEntered := m.onHomeLANEntered
 	arpLookupFn := m.arpLookupFn
+	arpWarmupFn := m.arpWarmupFn
 	m.mu.Unlock()
 
 	if lanProbeTimeout <= 0 {
@@ -969,14 +971,19 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 	var latencyMs int64
 	supported := true
 	observedGatewayID := ""
-	observedARPMAC := ""
-	if homeIP != "" {
-		if arpLookupFn != nil {
-			observedARPMAC = NormalizeMAC(arpLookupFn(homeIP))
-		} else if rcOverride == nil {
-			observedARPMAC = NormalizeMAC(LookupARPMACForIP(homeIP))
+	lookupARP := func(ip string) string {
+		if strings.TrimSpace(ip) == "" {
+			return ""
 		}
+		if arpLookupFn != nil {
+			return NormalizeMAC(arpLookupFn(ip))
+		}
+		if rcOverride == nil {
+			return NormalizeMAC(LookupARPMACForIP(ip))
+		}
+		return ""
 	}
+	observedARPMAC := lookupARP(homeIP)
 
 	token := ""
 	if creds != nil {
@@ -1080,6 +1087,29 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 			meshReach = true
 			activeEndpoint = ep
 			latencyMs = lat
+		}
+	}
+
+	if homeIP != "" && observedARPMAC == "" && !skipLANProbe {
+		// Re-check ARP table first because the LAN HTTP probe may have populated it.
+		observedARPMAC = lookupARP(homeIP)
+		expectedMACBound := prevProf != nil && NormalizeMAC(prevProf.GatewayMAC) != ""
+		if observedARPMAC == "" && expectedMACBound {
+			// Lightweight single ARP warm-up before strict three-factor verdict (anti-downgrade).
+			if arpWarmupFn != nil {
+				observedARPMAC = NormalizeMAC(arpWarmupFn(ctx, homeIP))
+			} else if rcOverride == nil {
+				observedARPMAC = NormalizeMAC(WarmARPMACForIP(ctx, homeIP))
+			}
+			if observedARPMAC == "" {
+				observedARPMAC = lookupARP(homeIP)
+			}
+		}
+		if prevProf != nil && prevProf.GatewayMAC == "" && observedARPMAC != "" {
+			prevProf.GatewayMAC = observedARPMAC
+			if cachePath != "" {
+				_ = SaveRoamingProfileAt(cachePath, *prevProf)
+			}
 		}
 	}
 
@@ -1334,7 +1364,7 @@ func probeRouterIdentityChallenge(
 	}
 	var nonceBytes [16]byte
 	if _, err := rand.Read(nonceBytes[:]); err != nil {
-		return false, false, "", ""
+		return true, false, "", "hmac_challenge_entropy_error: 生成身份挑战随机数失败，拒绝降级判为已在家"
 	}
 	nonce := hex.EncodeToString(nonceBytes[:])
 	if timeout <= 0 {
@@ -1345,13 +1375,13 @@ func probeRouterIdentityChallenge(
 	parsed, _, _, err := rc.doJSON(ctx, http.MethodGet, fullURL, token, nil, timeout)
 	if err != nil {
 		if IsHTTPStatus(err, http.StatusNotFound) {
-			// Legacy firmware without /api/pairing/router-identity: smooth fallback.
+			// Legacy firmware without /api/pairing/router-identity: fall back to strict Factor 1+2+3 (IP+MAC+gateway_id).
 			return false, false, "", ""
 		}
 		if IsHTTPStatus(err, http.StatusUnauthorized) || IsHTTPStatus(err, http.StatusForbidden) {
 			return true, false, "", "hmac_challenge_unauthorized: 路由器拒绝身份挑战令牌，疑似非已配对路由器"
 		}
-		return false, false, "", ""
+		return true, false, "", fmt.Sprintf("hmac_challenge_error: 路由器身份挑战失败（%v），拒绝降级判为已在家", err)
 	}
 	if parsed == nil {
 		return true, false, "", "hmac_challenge_empty_response: 路由器身份挑战响应为空"

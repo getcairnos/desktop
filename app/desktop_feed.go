@@ -1043,7 +1043,7 @@ func (m *DesktopFeedManager) FetchOnce(ctx context.Context, creds PairingCache, 
 
 	snap := ParseDesktopFeedPayload(parsed, baseURL, mute)
 	var balloonTitle, balloonBody string
-	suppressBalloon := strings.EqualFold(strings.TrimSpace(snap.NotifyDispatchHint), "badge_only")
+	suppressBalloon := shouldSuppressDesktopBalloon(snap.NotifyDispatchHint)
 
 	m.mu.Lock()
 	m.lastSnap = snap
@@ -1056,6 +1056,17 @@ func (m *DesktopFeedManager) FetchOnce(ctx context.Context, creds PairingCache, 
 		m.onBalloon(balloonTitle, balloonBody)
 	}
 	return snap, nil
+}
+
+// shouldSuppressDesktopBalloon enforces the router notifyArbiter dispatch directive:
+// only "" (legacy firmware) or "notify" allows emitting a desktop Windows Toast;
+// "badge_only", "suppressed_dedup", "suppressed_dismissed", or any other hint stays quiet.
+func shouldSuppressDesktopBalloon(hint string) bool {
+	h := strings.ToLower(strings.TrimSpace(hint))
+	if h == "" || h == "notify" {
+		return false
+	}
+	return true
 }
 
 func (m *DesktopFeedManager) selectNewNotificationLocked(snap DesktopFeedSnapshot, now time.Time) (string, string) {

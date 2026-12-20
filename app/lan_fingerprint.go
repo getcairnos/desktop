@@ -142,10 +142,18 @@ func VerifyThreeFactorLANFingerprintWithChallenge(
 	}
 
 	// Factor 2: Local ARP MAC verification (catches hotel/office routers reusing 192.168.101.1).
-	if expectedMAC != "" && obsMAC != "" && !strings.EqualFold(expectedMAC, obsMAC) {
-		res.Verified = false
-		res.MismatchReason = fmt.Sprintf("gateway_mac_mismatch: 网关 MAC 不匹配（期望 %s，当前 %s），疑似同网段外部网络撞车", expectedMAC, obsMAC)
-		return res
+	// When GatewayMAC is already bound, an unresolved/empty ARP MAC must NEVER silently downgrade.
+	if expectedMAC != "" {
+		if obsMAC == "" {
+			res.Verified = false
+			res.MismatchReason = fmt.Sprintf("gateway_mac_unresolved: 已绑定家庭网关 MAC（%s），但本机 ARP 表未解析到网关 MAC，拒绝降级判为已在家", expectedMAC)
+			return res
+		}
+		if !strings.EqualFold(expectedMAC, obsMAC) {
+			res.Verified = false
+			res.MismatchReason = fmt.Sprintf("gateway_mac_mismatch: 网关 MAC 不匹配（期望 %s，当前 %s），疑似同网段外部网络撞车", expectedMAC, obsMAC)
+			return res
+		}
 	}
 
 	// Factor 3: Router HTTP reachability + gateway_id identity verification.
@@ -154,10 +162,18 @@ func VerifyThreeFactorLANFingerprintWithChallenge(
 		res.MismatchReason = fmt.Sprintf("router_unreachable_on_same_subnet: 同网段网关 %s 未响应成蹊路由身份接口", matchedGW)
 		return res
 	}
-	if expectedID != "" && obsID != "" && !strings.EqualFold(expectedID, obsID) {
-		res.Verified = false
-		res.MismatchReason = fmt.Sprintf("gateway_id_mismatch: 网关身份 ID 不匹配（期望 %s，当前 %s），疑似接入其他路由器", expectedID, obsID)
-		return res
+	// When GatewayID is already bound, a missing/empty observed ID must NEVER silently downgrade.
+	if expectedID != "" {
+		if obsID == "" {
+			res.Verified = false
+			res.MismatchReason = fmt.Sprintf("gateway_id_missing: 已绑定网关身份 ID（%s），但当前网关未返回身份标识，拒绝降级判为已在家", expectedID)
+			return res
+		}
+		if !strings.EqualFold(expectedID, obsID) {
+			res.Verified = false
+			res.MismatchReason = fmt.Sprintf("gateway_id_mismatch: 网关身份 ID 不匹配（期望 %s，当前 %s），疑似接入其他路由器", expectedID, obsID)
+			return res
+		}
 	}
 
 	// Factor 3b: Mandatory cryptographic HMAC-SHA256 challenge when router identity endpoint responded.

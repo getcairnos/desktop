@@ -1979,6 +1979,93 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
   min-width: 0;
   flex: 1;
 }
+.expires-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+  background: var(--amber-soft);
+  color: var(--amber-text);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+.connect-cta-row {
+  flex-direction: column;
+  gap: 6px;
+}
+.connect-fallback-link {
+  align-self: center;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.member-route-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--primary-soft);
+  border: 1px solid rgba(37, 99, 235, 0.25);
+  color: var(--text);
+  font-size: var(--text-body);
+}
+.member-route-notice-text {
+  min-width: 0;
+  flex: 1;
+  line-height: 1.4;
+}
+.lan-tools-subhead {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin: 10px 0 4px;
+}
+.lan-tools-subhead:first-of-type {
+  margin-top: 4px;
+}
+.lan-svc-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.lan-svc-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.lan-svc-card:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.lan-svc-name {
+  font-size: var(--text-body);
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.lan-svc-proto {
+  font-size: 10.5px;
+  color: var(--muted);
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+.autofix-result-card {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  font-size: var(--text-body);
+}
 </style>
 </head>
 `

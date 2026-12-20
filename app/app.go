@@ -78,16 +78,18 @@ type AppController struct {
 	awayAIDetectedAppOvr       string
 	awayAINowFn                func() time.Time
 	remoteLan                  *RemoteLanManager
-	selfUpdate    *SelfUpdateManager
-	clientSync    *ClientConfigSyncManager
-	tray          *TrayManager
-	panel         *WebPanelServer
-	releaseSingle func()
+	selfUpdate        *SelfUpdateManager
+	selfUpdateHandoff atomic.Bool
+	clientSync        *ClientConfigSyncManager
+	tray              *TrayManager
+	panel             *WebPanelServer
+	releaseSingle     func()
 
-	// Optional test hooks for ApplyRoamingInviteCode / finishPairing
+	// Optional test hooks for ApplyRoamingInviteCode / finishPairing / shutdown
 	roamingInviteDirectClientOvr *RouterClient
 	roamingInviteWaitTimeout     time.Duration
 	syncMcpClientsFn             func(mcpURL, token, serverName string) []McpClientSyncResult
+	disarmRoamingSvcFn           func(ctx context.Context)
 
 	// Lifecycle coordination for background async tasks so Shutdown() drains cleanly before TempDir cleanup
 	bgCtx             context.Context
@@ -311,11 +313,15 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 			}
 			return cp, true
 		},
-		a.IsNotificationsMuted,
-		a.onFeedBalloon,
 		func() []string { return a.preflight.Status().RunningApps },
 		a.isOwnRoamingActive,
 	)
+	a.deviceEnv.SetOnReportUpdated(func(snap DeviceEnvSnapshot, alerts []DeviceEnvAlertNotice) {
+		a.requestTrayRefresh()
+		if a.feed != nil && (snap.VPNTunConflict || len(snap.Conflicts) > 0 || len(alerts) > 0) {
+			a.feed.TriggerRefresh()
+		}
+	})
 	a.deviceEnv.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
 	a.deviceEnv.SetPhase1Providers(
 		func() string { return a.clientName },
@@ -395,7 +401,8 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.onFeedBalloon,
 	)
 	a.selfUpdate.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
-	a.selfUpdate.SetLifecycleHooks(a.releaseSingleInstance, a.RequestAppExit)
+	a.selfUpdate.SetLifecycleHooks(a.releaseSingleInstance, a.RequestSelfUpdateExit)
+	a.selfUpdate.SetHandoffStateHook(a.SetSelfUpdateHandoff)
 	a.clientSync = NewClientConfigSyncManager(
 		a.getRouterConnSnapshot,
 		a.getRoamingProxyPort,
@@ -543,6 +550,20 @@ func (a *AppController) RequestAppExit() {
 		return
 	}
 	a.Shutdown()
+}
+
+// SetSelfUpdateHandoff marks whether the next Shutdown() should preserve CairnRoamingSvc's
+// active TUN tunnel and WFP guard rules for the newly launched helper binary.
+func (a *AppController) SetSelfUpdateHandoff(active bool) {
+	a.selfUpdateHandoff.Store(active)
+}
+
+// RequestSelfUpdateExit initiates graceful handoff exit after SelfUpdateManager has launched
+// the newly updated CairnHelper binary. It releases 127.0.0.1:18618 and local handles while
+// explicitly preserving CairnRoamingSvc's active TUN tunnel and WFP guard rules.
+func (a *AppController) RequestSelfUpdateExit() {
+	a.selfUpdateHandoff.Store(true)
+	a.RequestAppExit()
 }
 
 func (a *AppController) SelfUpdateStatus() SelfUpdateStatus {
@@ -887,6 +908,7 @@ type StatusSnapshot struct {
 	Paired            bool                  `json:"paired"`
 	Role              string                `json:"role,omitempty"`
 	CanWrite          bool                  `json:"can_write"`
+	ExpiresAt         string                `json:"expires_at,omitempty"`
 	SavedRouters      []SavedRouterSummary  `json:"saved_routers,omitempty"`
 	MaskedToken       string                `json:"masked_token"`
 	PairedAt          string                `json:"paired_at"`
@@ -954,6 +976,7 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 		snap.Paired = true
 		snap.Role = creds.EffectiveRole()
 		snap.CanWrite = creds.EffectiveCanWrite()
+		snap.ExpiresAt = strings.TrimSpace(creds.ExpiresAt)
 		snap.MaskedToken = FormatMaskedToken(creds.McpToken)
 		snap.PairedAt = creds.PairedAt
 	}
@@ -989,6 +1012,7 @@ func (a *AppController) ListSavedRouters() []SavedRouterSummary {
 			LastUsedAt: norm.LastUsedAt,
 			Role:       pc.EffectiveRole(),
 			CanWrite:   pc.EffectiveCanWrite(),
+			ExpiresAt:  norm.ExpiresAt,
 			Active:     hasCreds && strings.EqualFold(norm.ID, activeID),
 		})
 	}
@@ -1025,6 +1049,7 @@ func (a *AppController) SwitchSavedRouter(id string) (StatusSnapshot, error) {
 		PairedAt:   found.PairedAt,
 		Role:       found.Role,
 		CanWrite:   found.CanWrite,
+		ExpiresAt:  found.ExpiresAt,
 	}
 	a.creds = &creds
 	a.routerIP = creds.RouterIP
@@ -1180,18 +1205,18 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 	}
 
 	a.mu.Lock()
-	a.pairMessage = fmt.Sprintf("已发送配对请求（编号 %s），请在路由器网页顶部点击「允许连接」...", reqID)
+	a.pairMessage = fmt.Sprintf("已发送接入申请，等待管理员批准…（编号 %s）", reqID)
 	a.mu.Unlock()
 
 	if tray != nil {
-		tray.RequestUpdate(AppNameCN+" · 等待网页允许", fmt.Sprintf("请在路由器网页 (%s) 顶部点击「允许连接」完成授权。", RouterBaseURL(ip, port)))
+		tray.RequestUpdate(AppNameCN+" · 等待管理员批准", fmt.Sprintf("已向成蹊路由器 (%s) 发送接入申请，等待管理员批准。", RouterBaseURL(ip, port)))
 	}
 
 	if !a.runAsync(func(_ context.Context) {
 		defer cancel()
 		creds, waitErr := rc.WaitWebApproval(ctx, reqID, 2*time.Second, time.Duration(DefaultPairSec)*time.Second, func(id, st string) {
 			a.mu.Lock()
-			a.pairMessage = fmt.Sprintf("等待路由器网页顶部点击「允许连接」（编号 %s）...", id)
+			a.pairMessage = fmt.Sprintf("已发送接入申请，等待管理员批准…（编号 %s）", id)
 			a.mu.Unlock()
 			if tray != nil {
 				tray.RequestUpdate("", "")
@@ -1273,6 +1298,7 @@ func (a *AppController) finishPairing(creds PairingCache) {
 		LastUsedAt: time.Now().Format(time.RFC3339),
 		Role:       creds.Role,
 		CanWrite:   creds.CanWrite,
+		ExpiresAt:  creds.ExpiresAt,
 	})
 	sPath := a.settingsPath
 	settings := a.currentSettingsLocked()
@@ -2692,6 +2718,17 @@ func (a *AppController) ApplyUniversalCode(ctx context.Context, rawCode string) 
 }
 
 func (a *AppController) Shutdown() {
+	a.shutdownWithMode(a.selfUpdateHandoff.Load())
+}
+
+// ShutdownForSelfUpdate tears down local listeners and background goroutines during self-update
+// handoff without sending /svc/stop-tun or /svc/guard/disarm to CairnRoamingSvc.
+func (a *AppController) ShutdownForSelfUpdate() {
+	a.selfUpdateHandoff.Store(true)
+	a.shutdownWithMode(true)
+}
+
+func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
 	a.mu.Lock()
 	a.shuttingDown = true
 	pairCancel := a.pairCancel
@@ -2700,6 +2737,7 @@ func (a *AppController) Shutdown() {
 	a.bgCancel = nil
 	panel := a.panel
 	a.panel = nil
+	disarmFn := a.disarmRoamingSvcFn
 	a.mu.Unlock()
 
 	a.stopTunnelExitProbeTimer()
@@ -2756,12 +2794,21 @@ func (a *AppController) Shutdown() {
 		a.roamingIngress.ResetActiveProtectedConns()
 	}
 	if a.roamingTunnel != nil {
-		a.roamingTunnel.Stop()
+		if isSelfUpdateHandoff {
+			a.roamingTunnel.StopForSelfUpdate()
+		} else {
+			a.roamingTunnel.Stop()
+		}
 	}
 	// Best-effort disarm of any service-side WFP rules when user explicitly exits CairnHelper.
-	{
+	// During self-update handoff, the newly spawned CairnHelper owns CairnRoamingSvc's tunnel & WFP guard.
+	if !isSelfUpdateHandoff {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		_, _ = NewRoamingServiceClient("", "").DisarmGuard(ctx)
+		if disarmFn != nil {
+			disarmFn(ctx)
+		} else {
+			_, _ = NewRoamingServiceClient("", "").DisarmGuard(ctx)
+		}
 		cancel()
 	}
 	if a.remoteLan != nil {

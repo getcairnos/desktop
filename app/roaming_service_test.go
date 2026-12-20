@@ -91,11 +91,24 @@ func TestHelperSettingsRoamingTunModeDefaultAndUpgrade(t *testing.T) {
 	}
 }
 
+func minimalValidPEBytes(payload []byte) []byte {
+	buf := make([]byte, 0x44+len(payload))
+	buf[0] = 'M'
+	buf[1] = 'Z'
+	buf[60] = 0x40 // e_lfanew = 0x40
+	buf[0x40] = 'P'
+	buf[0x41] = 'E'
+	buf[0x42] = 0
+	buf[0x43] = 0
+	copy(buf[0x44:], payload)
+	return buf
+}
+
 func TestRoamingServiceIPCAuthAndStateMachine(t *testing.T) {
 	tmpDir := t.TempDir()
 	tokenPath := filepath.Join(tmpDir, "roaming_svc_token")
 	fakeBin := filepath.Join(tmpDir, easyTierBinaryName)
-	if err := os.WriteFile(fakeBin, []byte("fake-bin"), 0755); err != nil {
+	if err := os.WriteFile(fakeBin, minimalValidPEBytes([]byte("fake-bin")), 0755); err != nil {
 		t.Fatalf("write fake bin: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(tmpDir, easyTierPacketDLLName), []byte("fake-pkt"), 0644); err != nil {
@@ -106,6 +119,7 @@ func TestRoamingServiceIPCAuthAndStateMachine(t *testing.T) {
 	}
 
 	srv := NewRoamingServiceServer("127.0.0.1:0", tokenPath)
+	srv.allowedBinDirs = []string{tmpDir}
 
 	var mu sync.Mutex
 	var capturedArgs []string
@@ -445,11 +459,12 @@ func TestRoamingServiceStartTunValidatesDLLs(t *testing.T) {
 	tmpDir := t.TempDir()
 	tokenPath := filepath.Join(tmpDir, "token")
 	fakeBin := filepath.Join(tmpDir, easyTierBinaryName)
-	if err := os.WriteFile(fakeBin, []byte("fake-bin"), 0755); err != nil {
+	if err := os.WriteFile(fakeBin, minimalValidPEBytes([]byte("fake-bin")), 0755); err != nil {
 		t.Fatalf("write fake bin: %v", err)
 	}
 
 	srv := NewRoamingServiceServer("127.0.0.1:0", tokenPath)
+	srv.allowedBinDirs = []string{tmpDir}
 	srv.startProcessFn = func(ctx context.Context, binPath string, args []string, extraEnv []string) (*exec.Cmd, *limitedBuffer, error) {
 		return nil, newLimitedBuffer(1024), nil
 	}
@@ -515,9 +530,11 @@ func TestWebPanelRoamingTunCardAndAPI(t *testing.T) {
 
 	for _, want := range []string{
 		`id="popoverRoamingCard"`,
-		`id="chkRoamingAuto"`,
+		`id="chkSettingsRoamingAuto"`,
+		`id="roamingAutoStatusPill"`,
+		`id="btnJumpSettingsRoamingAuto"`,
 		"CairnRoamingSvc",
-		"/api/roaming-service/toggle",
+		"/api/roaming/tunnel/config",
 		"/api/universal-code/apply",
 	} {
 		if !strings.Contains(htmlStr, want) {
@@ -672,7 +689,7 @@ func TestRoamingServiceReloadSelfAuthAndCallback(t *testing.T) {
 	tmpDir := t.TempDir()
 	tokenPath := filepath.Join(tmpDir, "roaming_svc_token")
 	fakeBin := filepath.Join(tmpDir, easyTierBinaryName)
-	if err := os.WriteFile(fakeBin, []byte("fake-bin"), 0755); err != nil {
+	if err := os.WriteFile(fakeBin, minimalValidPEBytes([]byte("fake-bin")), 0755); err != nil {
 		t.Fatalf("write fake bin: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(tmpDir, easyTierPacketDLLName), []byte("fake-pkt"), 0644); err != nil {
@@ -683,6 +700,7 @@ func TestRoamingServiceReloadSelfAuthAndCallback(t *testing.T) {
 	}
 
 	srv := NewRoamingServiceServer("127.0.0.1:0", tokenPath)
+	srv.allowedBinDirs = []string{tmpDir}
 	srv.reloadDelay = 25 * time.Millisecond
 
 	var tunStopped atomic.Bool

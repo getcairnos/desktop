@@ -23,8 +23,11 @@ var (
 	procFwpmSubLayerAdd0         = modFwpuclnt.NewProc("FwpmSubLayerAdd0")
 	procFwpmSubLayerGetByKey0    = modFwpuclnt.NewProc("FwpmSubLayerGetByKey0")
 	procFwpmSubLayerDeleteByKey0 = modFwpuclnt.NewProc("FwpmSubLayerDeleteByKey0")
-	procFwpmFilterAdd0           = modFwpuclnt.NewProc("FwpmFilterAdd0")
-	procFwpmFilterDeleteById0    = modFwpuclnt.NewProc("FwpmFilterDeleteById0")
+	procFwpmFilterAdd0              = modFwpuclnt.NewProc("FwpmFilterAdd0")
+	procFwpmFilterDeleteById0       = modFwpuclnt.NewProc("FwpmFilterDeleteById0")
+	procFwpmFilterCreateEnumHandle0 = modFwpuclnt.NewProc("FwpmFilterCreateEnumHandle0")
+	procFwpmFilterEnum0             = modFwpuclnt.NewProc("FwpmFilterEnum0")
+	procFwpmFilterDestroyEnumHandle0 = modFwpuclnt.NewProc("FwpmFilterDestroyEnumHandle0")
 	procFwpmGetAppIdFromFileName    = modFwpuclnt.NewProc("FwpmGetAppIdFromFileName0")
 	procFwpmFreeMemory0             = modFwpuclnt.NewProc("FwpmFreeMemory0")
 	procConvertInterfaceAliasToLuid = modIphlpapi.NewProc("ConvertInterfaceAliasToLuid")
@@ -256,34 +259,39 @@ func (b *WinWFPBackend) ensureSubLayerLocked() error {
 	return nil
 }
 
-func (b *WinWFPBackend) ApplyRules(rules []WFPRuleSpec, dryRun bool) (int, error) {
+func (b *WinWFPBackend) ApplyRules(rules []WFPRuleSpec, dryRun bool) (WFPApplyResult, error) {
 	if dryRun {
 		// Validate rule syntax without touching Windows kernel WFP state.
 		for _, r := range rules {
 			if r.CIDR != "" {
 				if _, _, err := net.ParseCIDR(r.CIDR); err != nil {
-					return 0, fmt.Errorf("无效 CIDR %q: %w", r.CIDR, err)
+					return WFPApplyResult{}, fmt.Errorf("无效 CIDR %q: %w", r.CIDR, err)
 				}
 			}
 			if r.AppPath != "" {
 				if _, err := SanitizeProtectedExePath(r.AppPath); err != nil {
-					return 0, err
+					return WFPApplyResult{}, err
 				}
 			}
 		}
-		return len(rules), nil
+		permCnt, blkCnt := countWFPRuleActions(rules)
+		return WFPApplyResult{
+			TotalApplied:  len(rules),
+			PermitApplied: permCnt,
+			BlockApplied:  blkCnt,
+		}, nil
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if err := b.ensureSessionLocked(); err != nil {
-		return 0, err
+		return WFPApplyResult{}, err
 	}
 
 	rTxn, _, _ := procFwpmTransactionBegin0.Call(b.engineHandle, 0)
 	if rTxn != 0 {
-		return 0, fmt.Errorf("FwpmTransactionBegin0 失败 (0x%08x)", uint32(rTxn))
+		return WFPApplyResult{}, fmt.Errorf("FwpmTransactionBegin0 失败 (0x%08x)", uint32(rTxn))
 	}
 
 	prevSubLayerAdded := b.subLayerAdded
@@ -296,7 +304,7 @@ func (b *WinWFPBackend) ApplyRules(rules []WFPRuleSpec, dryRun bool) (int, error
 	}()
 
 	if err := b.ensureSubLayerLocked(); err != nil {
-		return 0, err
+		return WFPApplyResult{}, err
 	}
 
 	// Remove previous filters atomically inside the same transaction
@@ -304,24 +312,68 @@ func (b *WinWFPBackend) ApplyRules(rules []WFPRuleSpec, dryRun bool) (int, error
 		_, _, _ = procFwpmFilterDeleteById0.Call(b.engineHandle, uintptr(fid))
 	}
 
+	_, expectedBlockRules := countWFPRuleActions(rules)
 	newIDs := make([]uint64, 0, len(rules))
+	permitApplied := 0
+	blockApplied := 0
+	skippedSeen := make(map[string]struct{})
+	var skippedApps []string
+
 	for _, spec := range rules {
 		fid, err := b.addSingleFilterLocked(spec)
 		if err != nil {
-			return 0, err
+			return WFPApplyResult{
+				PermitApplied:   permitApplied,
+				BlockApplied:    blockApplied,
+				SkippedAppPaths: skippedApps,
+			}, err
 		}
 		if fid != 0 {
 			newIDs = append(newIDs, fid)
+			if spec.Action == WFPActionPermit {
+				permitApplied++
+			} else if spec.Action == WFPActionBlock {
+				blockApplied++
+			}
+		} else if spec.AppPath != "" {
+			key := strings.ToLower(spec.AppPath)
+			if _, dup := skippedSeen[key]; !dup {
+				skippedSeen[key] = struct{}{}
+				skippedApps = append(skippedApps, spec.AppPath)
+			}
 		}
+	}
+
+	// Abort transaction before committing if the policy required AI block filters but ZERO applied.
+	if expectedBlockRules > 0 && blockApplied == 0 {
+		detail := "无可用受保护 AI 可执行文件"
+		if len(skippedApps) > 0 {
+			detail = "无法解析 AppID 的路径: " + strings.Join(skippedApps, ", ")
+		}
+		return WFPApplyResult{
+			TotalApplied:    0,
+			PermitApplied:   permitApplied,
+			BlockApplied:    0,
+			SkippedAppPaths: skippedApps,
+		}, fmt.Errorf("WFP 阻断规则生效数为 0（放行规则 %d 条，%s），已中止事务避免误报护航生效", permitApplied, detail)
 	}
 
 	rCommit, _, _ := procFwpmTransactionCommit0.Call(b.engineHandle)
 	if rCommit != 0 {
-		return 0, fmt.Errorf("FwpmTransactionCommit0 失败 (0x%08x)", uint32(rCommit))
+		return WFPApplyResult{
+			PermitApplied:   permitApplied,
+			BlockApplied:    blockApplied,
+			SkippedAppPaths: skippedApps,
+		}, fmt.Errorf("FwpmTransactionCommit0 失败 (0x%08x)", uint32(rCommit))
 	}
 	committed = true
 	b.activeFilterID = newIDs
-	return len(newIDs), nil
+	return WFPApplyResult{
+		TotalApplied:    len(newIDs),
+		PermitApplied:   permitApplied,
+		BlockApplied:    blockApplied,
+		SkippedAppPaths: skippedApps,
+	}, nil
 }
 
 func (b *WinWFPBackend) addSingleFilterLocked(spec WFPRuleSpec) (uint64, error) {
@@ -561,7 +613,104 @@ func (b *WinWFPBackend) Close() error {
 	return nil
 }
 
+type wfpOrphanFilterEntry struct {
+	FilterID    uint64
+	SubLayerKey wfpGUID
+}
+
+type wfpCleanupOps struct {
+	deleteSubLayer func() uint32
+	enumFilters    func() ([]wfpOrphanFilterEntry, error)
+	deleteFilter   func(filterID uint64) uint32
+}
+
+// cleanupOrphanedWFPRulesWithOps deletes cairnWFPSubLayerGUID; if FWP_E_IN_USE is returned,
+// it enumerates all filters referencing cairnWFPSubLayerGUID, deletes them, and retries deleting the SubLayer.
+func cleanupOrphanedWFPRulesWithOps(ops wfpCleanupOps) error {
+	code := ops.deleteSubLayer()
+	if code == 0 || code == fwpErrSubLayerNotFound {
+		return nil
+	}
+	if code != fwpErrInUse {
+		return fmt.Errorf("清理 WFP 残留 SubLayer 失败 (0x%08x)", code)
+	}
+
+	entries, err := ops.enumFilters()
+	if err != nil {
+		return fmt.Errorf("枚举 WFP 残留过滤器失败: %w", err)
+	}
+	deleted := 0
+	for _, ent := range entries {
+		if ent.SubLayerKey != cairnWFPSubLayerGUID || ent.FilterID == 0 {
+			continue
+		}
+		delCode := ops.deleteFilter(ent.FilterID)
+		if delCode == 0 || delCode == fwpErrFilterNotFound {
+			deleted++
+		}
+	}
+
+	code2 := ops.deleteSubLayer()
+	if code2 == 0 || code2 == fwpErrSubLayerNotFound {
+		return nil
+	}
+	return fmt.Errorf("清理 WFP 残留 SubLayer 仍失败 (0x%08x，已删除 %d 条关联过滤器)", code2, deleted)
+}
+
+func enumAllWFPFilters(handle uintptr) ([]wfpOrphanFilterEntry, error) {
+	var enumHandle uintptr
+	r0, _, _ := procFwpmFilterCreateEnumHandle0.Call(handle, 0, uintptr(unsafe.Pointer(&enumHandle)))
+	if r0 != 0 || enumHandle == 0 {
+		return nil, fmt.Errorf("FwpmFilterCreateEnumHandle0 失败 (0x%08x)", uint32(r0))
+	}
+	defer procFwpmFilterDestroyEnumHandle0.Call(handle, enumHandle)
+
+	const pageSize uint32 = 128
+	const maxPages = 256
+	var out []wfpOrphanFilterEntry
+	for page := 0; page < maxPages; page++ {
+		var entries **fwpmFilter0
+		var numReturned uint32
+		rEnum, _, _ := procFwpmFilterEnum0.Call(
+			handle,
+			enumHandle,
+			uintptr(pageSize),
+			uintptr(unsafe.Pointer(&entries)),
+			uintptr(unsafe.Pointer(&numReturned)),
+		)
+		if rEnum != 0 {
+			if entries != nil {
+				_, _, _ = procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&entries)))
+			}
+			return out, fmt.Errorf("FwpmFilterEnum0 失败 (0x%08x)", uint32(rEnum))
+		}
+		if numReturned == 0 || entries == nil {
+			if entries != nil {
+				_, _, _ = procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&entries)))
+			}
+			break
+		}
+		filterSlice := unsafe.Slice(entries, numReturned)
+		for _, f := range filterSlice {
+			if f == nil {
+				continue
+			}
+			out = append(out, wfpOrphanFilterEntry{
+				FilterID:    f.FilterId,
+				SubLayerKey: f.SubLayerKey,
+			})
+		}
+		_, _, _ = procFwpmFreeMemory0.Call(uintptr(unsafe.Pointer(&entries)))
+		if numReturned < pageSize {
+			break
+		}
+	}
+	return out, nil
+}
+
 // CleanupOrphanedWFPRules performs an idempotent best-effort cleanup of any leftover Cairn WFP SubLayer.
+// When FWP_E_IN_USE occurs due to orphaned filters referencing cairnWFPSubLayerGUID, it enumerates and
+// deletes those filters first before retrying SubLayer deletion.
 // Safe to call during service startup, shutdown, and uninstall.
 func CleanupOrphanedWFPRules() error {
 	var handle uintptr
@@ -575,12 +724,19 @@ func CleanupOrphanedWFPRules() error {
 	}
 	defer procFwpmEngineClose0.Call(handle)
 
-	rDel, _, _ := procFwpmSubLayerDeleteByKey0.Call(handle, uintptr(unsafe.Pointer(&cairnWFPSubLayerGUID)))
-	code := uint32(rDel)
-	if code == 0 || code == fwpErrSubLayerNotFound || code == fwpErrInUse {
-		return nil
-	}
-	return fmt.Errorf("清理 WFP 残留 SubLayer 失败 (0x%08x)", code)
+	return cleanupOrphanedWFPRulesWithOps(wfpCleanupOps{
+		deleteSubLayer: func() uint32 {
+			rDel, _, _ := procFwpmSubLayerDeleteByKey0.Call(handle, uintptr(unsafe.Pointer(&cairnWFPSubLayerGUID)))
+			return uint32(rDel)
+		},
+		enumFilters: func() ([]wfpOrphanFilterEntry, error) {
+			return enumAllWFPFilters(handle)
+		},
+		deleteFilter: func(filterID uint64) uint32 {
+			rDel, _, _ := procFwpmFilterDeleteById0.Call(handle, uintptr(filterID))
+			return uint32(rDel)
+		},
+	})
 }
 
 func lookupInterfaceLUID(alias string) (uint64, bool) {

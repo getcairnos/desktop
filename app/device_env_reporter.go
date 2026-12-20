@@ -14,8 +14,19 @@ import (
 
 const (
 	DefaultDeviceEnvReportInterval     = 60 * time.Second
-	DefaultDeviceEnvAlertCooldown      = 30 * time.Minute
 	DefaultDeviceEnvMinTriggerInterval = 2 * time.Second
+
+	// Canonical OS-level conflict codes aligned 1:1 with the router DeviceEnvSnapshot hub contract:
+	//   - THIRD_PARTY_VPN_ACTIVE : severity="critical", auto_fixable=false
+	//   - SYSTEM_PROXY_ACTIVE    : severity="high",     auto_fixable=true
+	//   - ENV_PROXY_ACTIVE       : severity="medium",   auto_fixable=false
+	//   - DNS_OR_HOSTS_BYPASS    : severity="high",     auto_fixable=false
+	//   - IPV6_PUBLIC_LEAK       : severity="high",     auto_fixable=false
+	ConflictCodeThirdPartyVPNActive = "THIRD_PARTY_VPN_ACTIVE"
+	ConflictCodeSystemProxyActive   = "SYSTEM_PROXY_ACTIVE"
+	ConflictCodeEnvProxyActive      = "ENV_PROXY_ACTIVE"
+	ConflictCodeDNSOrHostsBypass    = "DNS_OR_HOSTS_BYPASS"
+	ConflictCodeIPv6PublicLeak      = "IPV6_PUBLIC_LEAK"
 )
 
 // DeviceEnvVPNAdapter mirrors the router state hub's DeviceEnvVPNAdapter JSON contract.
@@ -210,8 +221,9 @@ func mapWindowsTZToIANA(winTZ string) string {
 }
 
 // DeviceEnvReporter periodically (and on event trigger) collects the local DeviceEnvSnapshot,
-// reports it to the router state hub (POST /api/ai-butler/device-env), and triggers deduplicated
-// desktop balloon alerts with cooldown for VPN/TUN conflicts and high-risk residential IP drift/outage.
+// reports it to the router state hub (POST /api/host/env-snapshot, fallback /api/ai-butler/device-env),
+// and refreshes local state/badges. Desktop Toast popups are strictly converged into DesktopFeedManager
+// so all alerts obey the router notifyArbiter's notify_dispatch_hint without duplicate popups.
 type DeviceEnvReporter struct {
 	lifecycleMu sync.Mutex
 
@@ -221,15 +233,12 @@ type DeviceEnvReporter struct {
 	triggerCh          chan struct{}
 	reportInterval     time.Duration
 	minTriggerInterval time.Duration
-	alertCooldown      time.Duration
-	notifiedAt         map[string]time.Time
 	lastSnap           DeviceEnvSnapshot
 	lastAlerts         []DeviceEnvAlertNotice
 	lastReportAt       time.Time
 
 	getConn             func() (PairingCache, bool)
-	getMute             func() bool
-	onBalloon           func(title, body string)
+	onReportUpdated     func(snap DeviceEnvSnapshot, alerts []DeviceEnvAlertNotice)
 	collectFn           func() DeviceEnvSnapshot
 	nowFn               func() time.Time
 	activeEntryResolver func() string
@@ -241,8 +250,6 @@ type DeviceEnvReporter struct {
 
 func NewDeviceEnvReporter(
 	getConn func() (PairingCache, bool),
-	getMute func() bool,
-	onBalloon func(title, body string),
 	getRunningApps func() []string,
 	isOwnRoamingActive func() bool,
 ) *DeviceEnvReporter {
@@ -250,11 +257,7 @@ func NewDeviceEnvReporter(
 		triggerCh:          make(chan struct{}, 1),
 		reportInterval:     DefaultDeviceEnvReportInterval,
 		minTriggerInterval: DefaultDeviceEnvMinTriggerInterval,
-		alertCooldown:      DefaultDeviceEnvAlertCooldown,
-		notifiedAt:         make(map[string]time.Time),
 		getConn:            getConn,
-		getMute:            getMute,
-		onBalloon:          onBalloon,
 		nowFn:              time.Now,
 	}
 	r.collectFn = func() DeviceEnvSnapshot {
@@ -300,6 +303,14 @@ func NewDeviceEnvReporter(
 func (r *DeviceEnvReporter) SetActiveEntryResolver(fn func() string) {
 	r.mu.Lock()
 	r.activeEntryResolver = fn
+	r.mu.Unlock()
+}
+
+// SetOnReportUpdated registers a callback invoked after each snapshot report to refresh local
+// tray state/badges and wake DesktopFeedManager without emitting direct Toast popups.
+func (r *DeviceEnvReporter) SetOnReportUpdated(fn func(snap DeviceEnvSnapshot, alerts []DeviceEnvAlertNotice)) {
+	r.mu.Lock()
+	r.onReportUpdated = fn
 	r.mu.Unlock()
 }
 
@@ -355,6 +366,8 @@ func buildActiveAIAppsFromMatched(matched []MatchedAIProcess) []DeviceEnvActiveA
 	return out
 }
 
+// buildStructuredConflicts maps local OS conflict diagnostics into canonical DeviceEnvConflictItem
+// entries whose severity and auto_fixable flags match the router DeviceEnvSnapshot hub 1:1.
 func buildStructuredConflicts(local LocalOSConflictSnapshot) []DeviceEnvConflictItem {
 	var out []DeviceEnvConflictItem
 	if len(local.ConflictingAdapters) > 0 {
@@ -365,7 +378,7 @@ func buildStructuredConflicts(local LocalOSConflictSnapshot) []DeviceEnvConflict
 			}
 		}
 		out = append(out, DeviceEnvConflictItem{
-			Code:        "THIRD_PARTY_VPN_ACTIVE",
+			Code:        ConflictCodeThirdPartyVPNActive,
 			Severity:    "critical",
 			Summary:     fmt.Sprintf("检测到第三方虚拟网卡：%s", firstNonEmptyStr(strings.Join(names, ", "), "VPN/TUN")),
 			AutoFixable: false,
@@ -374,10 +387,10 @@ func buildStructuredConflicts(local LocalOSConflictSnapshot) []DeviceEnvConflict
 	if local.SystemProxy.HasConflict || local.WinHTTPProxy.Enabled {
 		detail := firstNonEmptyStr(local.SystemProxy.ProxyServer, local.SystemProxy.AutoConfigURL, local.WinHTTPProxy.ProxyServer, "已启用")
 		out = append(out, DeviceEnvConflictItem{
-			Code:        "SYSTEM_PROXY_ACTIVE",
+			Code:        ConflictCodeSystemProxyActive,
 			Severity:    "high",
 			Summary:     fmt.Sprintf("系统代理指向 %s", detail),
-			AutoFixable: local.SystemProxy.HasConflict,
+			AutoFixable: true,
 		})
 	}
 	if local.EnvProxy.HasConflict {
@@ -388,10 +401,10 @@ func buildStructuredConflicts(local LocalOSConflictSnapshot) []DeviceEnvConflict
 			}
 		}
 		out = append(out, DeviceEnvConflictItem{
-			Code:        "ENV_PROXY_ACTIVE",
-			Severity:    "high",
+			Code:        ConflictCodeEnvProxyActive,
+			Severity:    "medium",
 			Summary:     fmt.Sprintf("存在环境变量代理：%s", firstNonEmptyStr(strings.Join(names, ", "), "HTTP_PROXY/HTTPS_PROXY")),
-			AutoFixable: true,
+			AutoFixable: false,
 		})
 	}
 	if local.DNSBypass || local.DoHBypass || local.HostsFile.HasAIOverride {
@@ -402,16 +415,16 @@ func buildStructuredConflicts(local LocalOSConflictSnapshot) []DeviceEnvConflict
 			summary = fmt.Sprintf("本机 hosts 覆盖 AI 域名：%s", strings.Join(local.HostsOverrideDomains, ", "))
 		}
 		out = append(out, DeviceEnvConflictItem{
-			Code:        "DNS_OR_HOSTS_BYPASS",
+			Code:        ConflictCodeDNSOrHostsBypass,
 			Severity:    "high",
 			Summary:     summary,
-			AutoFixable: true,
+			AutoFixable: false,
 		})
 	}
 	if local.IPv6DirectLeak {
 		out = append(out, DeviceEnvConflictItem{
-			Code:        "IPV6_PUBLIC_LEAK",
-			Severity:    "medium",
+			Code:        ConflictCodeIPv6PublicLeak,
+			Severity:    "high",
 			Summary:     "本机物理网卡存在公网 IPv6 直连地址（2000::/3）",
 			AutoFixable: false,
 		})
@@ -656,8 +669,9 @@ func parseDeviceEnvAlertNotices(raw map[string]any) []DeviceEnvAlertNotice {
 	return out
 }
 
-// ReportOnce collects a fresh DeviceEnvSnapshot, uploads it to POST /api/ai-butler/device-env
-// when connected to the Cairn router, and evaluates deduplicated desktop balloon alerts.
+// ReportOnce collects a fresh DeviceEnvSnapshot, uploads it to POST /api/host/env-snapshot
+// (with 404 fallback to POST /api/ai-butler/device-env) when connected to the Cairn router,
+// and refreshes local state/badges. Toast popups are strictly delegated to DesktopFeedManager.
 func (r *DeviceEnvReporter) ReportOnce(ctx context.Context) (DeviceEnvSnapshot, []DeviceEnvAlertNotice, error) {
 	var snap DeviceEnvSnapshot
 	if r.collectFn != nil {
@@ -667,13 +681,20 @@ func (r *DeviceEnvReporter) ReportOnce(ctx context.Context) (DeviceEnvSnapshot, 
 	r.lastSnap = snap
 	r.lastReportAt = r.now()
 	entryResolver := r.activeEntryResolver
+	onUpdated := r.onReportUpdated
 	r.mu.Unlock()
 
 	if r.getConn == nil {
+		if onUpdated != nil {
+			onUpdated(snap, nil)
+		}
 		return snap, nil, nil
 	}
 	creds, connected := r.getConn()
 	if !connected || strings.TrimSpace(creds.McpToken) == "" {
+		if onUpdated != nil {
+			onUpdated(snap, nil)
+		}
 		return snap, nil, nil
 	}
 
@@ -703,82 +724,10 @@ func (r *DeviceEnvReporter) ReportOnce(ctx context.Context) (DeviceEnvSnapshot, 
 		r.mu.Unlock()
 	}
 
-	// Emit deduplicated desktop balloon alerts while connected to Cairn router.
-	r.maybeEmitAlerts(snap, routerAlerts)
+	// Refresh local tray status/badges and trigger arbitrated DesktopFeedManager refresh;
+	// never emit direct Windows Toast balloons here.
+	if onUpdated != nil {
+		onUpdated(snap, routerAlerts)
+	}
 	return snap, routerAlerts, err
-}
-
-func (r *DeviceEnvReporter) shouldNotifyLocked(key string, now time.Time) bool {
-	cooldown := r.alertCooldown
-	if cooldown <= 0 {
-		cooldown = DefaultDeviceEnvAlertCooldown
-	}
-	for k, ts := range r.notifiedAt {
-		if now.Sub(ts) > cooldown*2 {
-			delete(r.notifiedAt, k)
-		}
-	}
-	if last, ok := r.notifiedAt[key]; ok && now.Sub(last) < cooldown {
-		return false
-	}
-	r.notifiedAt[key] = now
-	return true
-}
-
-func (r *DeviceEnvReporter) maybeEmitAlerts(snap DeviceEnvSnapshot, routerAlerts []DeviceEnvAlertNotice) {
-	if r.onBalloon == nil {
-		return
-	}
-	if r.getMute != nil && r.getMute() {
-		return
-	}
-	now := r.now()
-	var toSend [][2]string
-
-	r.mu.Lock()
-	// 1. Conflicting local VPN/TUN interface detected while connected to Cairn router.
-	if snap.VPNTunConflict {
-		seenDisplay := make(map[string]bool, len(snap.VPNTunAdapters))
-		names := make([]string, 0, len(snap.VPNTunAdapters))
-		keyParts := make([]string, 0, len(snap.VPNTunAdapters))
-		for _, ad := range snap.VPNTunAdapters {
-			if lbl := firstNonEmptyStr(ad.Name, ad.Description); lbl != "" {
-				low := strings.ToLower(lbl)
-				if !seenDisplay[low] {
-					seenDisplay[low] = true
-					names = append(names, lbl)
-					keyParts = append(keyParts, low)
-				}
-			}
-		}
-		sort.Strings(names)
-		sort.Strings(keyParts)
-		adKey := strings.Join(keyParts, ",")
-		if adKey == "" {
-			adKey = "unknown"
-		}
-		if r.shouldNotifyLocked("vpn_conflict:"+adKey, now) {
-			title := "成蹊防风控提醒：检测到冲突 VPN/TUN"
-			body := fmt.Sprintf("检测到本机活跃虚拟网卡（%s），可能绕过成蹊固定住宅出口，建议立即关闭第三方 VPN 客户端。", firstNonEmptyStr(strings.Join(names, "、"), "VPN/TUN"))
-			toSend = append(toSend, [2]string{title, body})
-		}
-	}
-
-	// 2. High-risk residential IP drift or outage reported by the router for this device.
-	for _, al := range routerAlerts {
-		if al.Category != "residential_risk" && al.Category != "proxy_health" {
-			continue
-		}
-		if al.Severity != "critical" && al.Severity != "error" {
-			continue
-		}
-		if r.shouldNotifyLocked("router_alert:"+al.ID, now) {
-			toSend = append(toSend, [2]string{al.Title, firstNonEmptyStr(al.Summary, al.Title)})
-		}
-	}
-	r.mu.Unlock()
-
-	for _, msg := range toSend {
-		r.onBalloon(msg[0], msg[1])
-	}
 }

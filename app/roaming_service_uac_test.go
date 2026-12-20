@@ -276,7 +276,7 @@ func TestWebPanelZeroCLIRoamingServiceUIElements(t *testing.T) {
 		`/api/roaming-service/uninstall`,
 		`你取消了系统管理员授权，未做任何改动`,
 		`程序位置有变动，点击「重新启动」即可更新服务路径`,
-		`if (enabled && !state.roamingSvcRunning)`,
+		`id="chkSettingsRoamingAuto"`,
 		`if (state.roamingSvcBusy)`,
 	}
 	for _, needle := range mustContain {

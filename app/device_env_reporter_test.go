@@ -40,7 +40,7 @@ func TestFilterConflictingVPNAdapters_EaseTunAndOwnRoaming(t *testing.T) {
 	}
 }
 
-func TestDeviceEnvReporter_ReportAndDeduplicatedBalloons(t *testing.T) {
+func TestDeviceEnvReporter_ReportsAndRefreshesStateWithoutDirectBalloons(t *testing.T) {
 	var receivedSnap DeviceEnvSnapshot
 	var receivedAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,23 +71,22 @@ func TestDeviceEnvReporter_ReportAndDeduplicatedBalloons(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	var balloons [][2]string
-	muted := false
+	var refreshCalls int
+	var lastRefreshedAlerts []DeviceEnvAlertNotice
 	fakeNow := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 
 	rep := NewDeviceEnvReporter(
 		func() (PairingCache, bool) {
 			return PairingCache{McpToken: "test-mcp-token-xyz"}, true
 		},
-		func() bool { return muted },
-		func(title, body string) {
-			balloons = append(balloons, [2]string{title, body})
-		},
 		nil,
 		nil,
 	)
+	rep.SetOnReportUpdated(func(snap DeviceEnvSnapshot, alerts []DeviceEnvAlertNotice) {
+		refreshCalls++
+		lastRefreshedAlerts = append([]DeviceEnvAlertNotice(nil), alerts...)
+	})
 	rep.client = &RouterClient{BaseURL: srv.URL, HTTP: srv.Client()}
-	rep.alertCooldown = 30 * time.Minute
 	rep.nowFn = func() time.Time { return fakeNow }
 	rep.collectFn = func() DeviceEnvSnapshot {
 		return DeviceEnvSnapshot{
@@ -97,14 +96,13 @@ func TestDeviceEnvReporter_ReportAndDeduplicatedBalloons(t *testing.T) {
 			VPNTunConflict: true,
 			VPNTunAdapters: []DeviceEnvVPNAdapter{{Name: "easetun0", Description: "EaseTun Adapter", Status: "Up"}},
 			ActiveRiskApps: []string{"Claude.exe"},
-			HelperVersion:  "1.2.25",
+			HelperVersion:  "1.5.0",
 		}
 	}
 
-	// 1. First report: uploads snapshot and emits 2 balloons (VPN conflict + residential drift).
 	snap, alerts, err := rep.ReportOnce(context.Background())
 	if err != nil {
-		t.Fatalf("ReportOnce #1 error: %v", err)
+		t.Fatalf("ReportOnce error: %v", err)
 	}
 	if receivedAuth != "Bearer test-mcp-token-xyz" {
 		t.Fatalf("expected Bearer auth header, got %q", receivedAuth)
@@ -115,36 +113,11 @@ func TestDeviceEnvReporter_ReportAndDeduplicatedBalloons(t *testing.T) {
 	if snap.Hostname != "WORK-PC" || len(alerts) != 1 {
 		t.Fatalf("unexpected return snap/alerts: snap=%+v alerts=%+v", snap, alerts)
 	}
-	if len(balloons) != 2 {
-		t.Fatalf("expected 2 balloons on first detection, got %d: %+v", len(balloons), balloons)
+	if refreshCalls != 1 || len(lastRefreshedAlerts) != 1 || lastRefreshedAlerts[0].ID != "alert:residential-drift:slot_us_resi" {
+		t.Fatalf("expected onReportUpdated to refresh local state/badges, got calls=%d alerts=%+v", refreshCalls, lastRefreshedAlerts)
 	}
-
-	// 2. Second report 5 minutes later (within 30m cooldown): 0 new balloons!
-	fakeNow = fakeNow.Add(5 * time.Minute)
-	if _, _, err := rep.ReportOnce(context.Background()); err != nil {
-		t.Fatalf("ReportOnce #2 error: %v", err)
-	}
-	if len(balloons) != 2 {
-		t.Fatalf("expected cooldown to suppress duplicate balloons, got %d total", len(balloons))
-	}
-
-	// 3. Report after cooldown expires (31m later) while muted: still 0 new balloons!
-	muted = true
-	fakeNow = fakeNow.Add(31 * time.Minute)
-	if _, _, err := rep.ReportOnce(context.Background()); err != nil {
-		t.Fatalf("ReportOnce #3 error: %v", err)
-	}
-	if len(balloons) != 2 {
-		t.Fatalf("expected mute to suppress balloons, got %d total", len(balloons))
-	}
-
-	// 4. Unmute after cooldown -> balloons fire again!
-	muted = false
-	if _, _, err := rep.ReportOnce(context.Background()); err != nil {
-		t.Fatalf("ReportOnce #4 error: %v", err)
-	}
-	if len(balloons) != 4 {
-		t.Fatalf("expected balloons to re-fire after cooldown & unmute, got %d total", len(balloons))
+	if cached := rep.LastAlerts(); len(cached) != 1 || cached[0].ID != "alert:residential-drift:slot_us_resi" {
+		t.Fatalf("expected LastAlerts to cache router alerts for badge display, got %+v", cached)
 	}
 }
 
@@ -176,61 +149,138 @@ func TestMapWindowsTZToIANA_DeterministicAndNoPrefixKeys(t *testing.T) {
 	}
 }
 
-func TestDeviceEnvReporter_OrderIndependentAdapterDedup(t *testing.T) {
-	var balloons [][2]string
-	fakeNow := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-	orderToggle := false
-
+func TestDesktopFeedManager_SoleArbitratedBalloonExitRespectsAllHints(t *testing.T) {
+	hint := "badge_only"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		switch r.URL.Path {
+		case "/api/host/env-snapshot":
+			_, _ = w.Write([]byte(`{"ok":true,"alerts":[{"id":"a1","category":"residential_risk","severity":"critical","title":"冲突 VPN","summary":"检测到第三方 VPN"}]}`))
+		case "/api/ai-butler/desktop-feed":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":                   true,
+				"notify_dispatch_hint": hint,
+				"alerts": []map[string]any{
+					{
+						"id":       "a1",
+						"category": "residential_risk",
+						"severity": "critical",
+						"title":    "冲突 VPN",
+						"summary":  "检测到第三方 VPN",
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer srv.Close()
 
-	rep := NewDeviceEnvReporter(
-		func() (PairingCache, bool) { return PairingCache{McpToken: "tok"}, true },
-		func() bool { return false },
-		func(title, body string) { balloons = append(balloons, [2]string{title, body}) },
-		nil,
-		nil,
-	)
-	rep.client = &RouterClient{BaseURL: srv.URL, HTTP: srv.Client()}
-	rep.alertCooldown = 30 * time.Minute
-	rep.nowFn = func() time.Time { return fakeNow }
+	var balloons [][2]string
+	feed := NewDesktopFeedManager(func() bool { return false }, func(title, body string) {
+		balloons = append(balloons, [2]string{title, body})
+	})
+	rc := &RouterClient{BaseURL: srv.URL, HTTP: srv.Client()}
+	creds := PairingCache{RouterIP: "192.168.101.1", RouterPort: 80, McpToken: "tok-single-exit"}
+
+	rep := NewDeviceEnvReporter(func() (PairingCache, bool) { return creds, true }, nil, nil)
+	rep.client = rc
 	rep.collectFn = func() DeviceEnvSnapshot {
-		adapters := []DeviceEnvVPNAdapter{
-			{Name: "easetun0", Status: "Up"},
-			{Name: "WireGuard", Status: "Up"},
-		}
-		if orderToggle {
-			adapters[0], adapters[1] = adapters[1], adapters[0]
-		}
 		return DeviceEnvSnapshot{
 			VPNTunConflict: true,
-			VPNTunAdapters: adapters,
+			VPNTunAdapters: []DeviceEnvVPNAdapter{{Name: "easetun0", Status: "Up"}},
 		}
 	}
 
+	// 1. DeviceEnvReporter uploads snapshot & alerts; NEVER emits a balloon directly.
 	if _, _, err := rep.ReportOnce(context.Background()); err != nil {
-		t.Fatalf("ReportOnce #1 failed: %v", err)
+		t.Fatalf("ReportOnce failed: %v", err)
 	}
-	if len(balloons) != 1 {
-		t.Fatalf("expected 1 balloon initially, got %d", len(balloons))
+	if len(balloons) != 0 {
+		t.Fatalf("DeviceEnvReporter must NOT emit direct balloons, got %+v", balloons)
 	}
 
-	// Flip adapter order 2 minutes later -> dedup key must stay identical, 0 new balloons.
-	orderToggle = true
-	fakeNow = fakeNow.Add(2 * time.Minute)
-	if _, _, err := rep.ReportOnce(context.Background()); err != nil {
-		t.Fatalf("ReportOnce #2 failed: %v", err)
+	// 2. DesktopFeedManager respects badge_only, suppressed_dedup, and suppressed_dismissed -> 0 balloons.
+	for _, suppressHint := range []string{"badge_only", "suppressed_dedup", "suppressed_dismissed"} {
+		hint = suppressHint
+		snap, err := feed.FetchOnce(context.Background(), creds, rc, true)
+		if err != nil {
+			t.Fatalf("FetchOnce(%s) failed: %v", suppressHint, err)
+		}
+		if len(snap.Alerts) != 1 {
+			t.Fatalf("expected alert to remain visible in badge/feed under %s, got %+v", suppressHint, snap.Alerts)
+		}
+		if len(balloons) != 0 {
+			t.Fatalf("expected 0 balloons under notify_dispatch_hint=%q, got %+v", suppressHint, balloons)
+		}
+	}
+
+	// 3. When notifyArbiter returns "notify", DesktopFeedManager emits exactly ONE deduplicated balloon.
+	hint = "notify"
+	if _, err := feed.FetchOnce(context.Background(), creds, rc, true); err != nil {
+		t.Fatalf("FetchOnce(notify) failed: %v", err)
 	}
 	if len(balloons) != 1 {
-		t.Fatalf("expected adapter order flip within cooldown to be deduplicated, got %d balloons", len(balloons))
+		t.Fatalf("expected 1 balloon under notify_dispatch_hint=notify, got %d: %+v", len(balloons), balloons)
+	}
+	// Repeat fetch within cooldown -> still 1 balloon total (deduplicated).
+	if _, err := feed.FetchOnce(context.Background(), creds, rc, true); err != nil {
+		t.Fatalf("FetchOnce(notify #2) failed: %v", err)
+	}
+	if len(balloons) != 1 {
+		t.Fatalf("expected cooldown dedup to keep 1 balloon total, got %d", len(balloons))
+	}
+}
+
+func TestBuildStructuredConflicts_MatchesRouterCanonicalMetadata(t *testing.T) {
+	local := LocalOSConflictSnapshot{
+		ConflictingAdapters: []DeviceEnvVPNAdapter{{Name: "easetun0", Status: "Up"}},
+		SystemProxy:         SystemProxyCheck{HasConflict: true, ProxyServer: "127.0.0.1:7890"},
+		WinHTTPProxy:        WinHTTPProxyCheck{Enabled: true, ProxyServer: "127.0.0.1:8888"},
+		EnvProxy: EnvProxyCheck{
+			HasConflict: true,
+			Variables:   []EnvProxyVar{{Name: "HTTPS_PROXY", Process: "http://127.0.0.1:7890"}},
+		},
+		DNSBypass:      true,
+		IPv6DirectLeak: true,
+	}
+	got := buildStructuredConflicts(local)
+	type expectedMeta struct {
+		severity    string
+		autoFixable bool
+	}
+	want := map[string]expectedMeta{
+		ConflictCodeThirdPartyVPNActive: {severity: "critical", autoFixable: false},
+		ConflictCodeSystemProxyActive:   {severity: "high", autoFixable: true},
+		ConflictCodeEnvProxyActive:      {severity: "medium", autoFixable: false},
+		ConflictCodeDNSOrHostsBypass:    {severity: "high", autoFixable: false},
+		ConflictCodeIPv6PublicLeak:      {severity: "high", autoFixable: false},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d conflicts, got %d: %+v", len(want), len(got), got)
+	}
+	for _, item := range got {
+		exp, ok := want[item.Code]
+		if !ok {
+			t.Fatalf("unexpected conflict code %q", item.Code)
+		}
+		if item.Severity != exp.severity || item.AutoFixable != exp.autoFixable {
+			t.Fatalf("conflict %s metadata drift: got severity=%q auto_fixable=%v, want severity=%q auto_fixable=%v",
+				item.Code, item.Severity, item.AutoFixable, exp.severity, exp.autoFixable)
+		}
+	}
+
+	// WinHTTP-only proxy conflict must also stay aligned with router canonical auto_fixable=true.
+	winHTTPOnly := buildStructuredConflicts(LocalOSConflictSnapshot{
+		WinHTTPProxy: WinHTTPProxyCheck{Enabled: true, ProxyServer: "127.0.0.1:8888"},
+	})
+	if len(winHTTPOnly) != 1 || winHTTPOnly[0].Code != ConflictCodeSystemProxyActive || winHTTPOnly[0].Severity != "high" || !winHTTPOnly[0].AutoFixable {
+		t.Fatalf("unexpected WinHTTP-only conflict metadata: %+v", winHTTPOnly)
 	}
 }
 
 func TestDeviceEnvReporter_ConcurrentStartStopAndSnapshotDeepCopy(t *testing.T) {
-	rep := NewDeviceEnvReporter(nil, nil, nil, nil, nil)
+	rep := NewDeviceEnvReporter(nil, nil, nil)
 	rep.reportInterval = 50 * time.Millisecond
 	rep.collectFn = func() DeviceEnvSnapshot {
 		return DeviceEnvSnapshot{
@@ -284,8 +334,6 @@ func TestDeviceEnvReporter_ActiveEntryResolver(t *testing.T) {
 			// Unreachable LAN IP; must route via activeEntryResolver instead.
 			return PairingCache{RouterIP: "198.51.100.1", RouterPort: 80, McpToken: "tok"}, true
 		},
-		nil,
-		nil,
 		nil,
 		nil,
 	)
@@ -730,8 +778,6 @@ func TestDeviceEnvReporter_Phase1HostEnvSnapshotAnd60sInterval(t *testing.T) {
 
 	rep := NewDeviceEnvReporter(
 		func() (PairingCache, bool) { return PairingCache{RouterIP: "192.168.101.1", McpToken: "tok-p1"}, true },
-		func() bool { return true },
-		nil,
 		func() []string { return []string{"Cursor.exe", "claude-code"} },
 		func() bool { return false },
 	)

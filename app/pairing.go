@@ -238,6 +238,10 @@ func ExtractPairingCredentials(resp map[string]any, routerIP string, routerPort 
 		v := b
 		canWrite = &v
 	}
+	expiresAt := strings.TrimSpace(firstString(inner, "expires_at"))
+	if expiresAt == "" {
+		expiresAt = strings.TrimSpace(firstString(resp, "expires_at"))
+	}
 	return PairingCache{
 		RouterIP:   routerIP,
 		RouterPort: routerPort,
@@ -247,6 +251,7 @@ func ExtractPairingCredentials(resp map[string]any, routerIP string, routerPort 
 		PairedAt:   time.Now().Format(time.RFC3339),
 		Role:       role,
 		CanWrite:   canWrite,
+		ExpiresAt:  expiresAt,
 	}
 }
 
@@ -382,11 +387,13 @@ func (c *RouterClient) ClaimPairCode(ctx context.Context, code, clientID, client
 
 	claimURL := c.baseURL() + PairingClaimPath
 	payload := map[string]any{
-		"pair_code":   pairCode,
-		"client_type": PairingClientTypeHost,
-		"client_id":   clientID,
-		"client_name": clientName,
-		"version":     AppVersion,
+		"pair_code":         pairCode,
+		"client_type":       PairingClientTypeHost,
+		"client_id":         clientID,
+		"instance_id":       clientID,
+		"client_name":       clientName,
+		"extension_version": AppVersion,
+		"version":           AppVersion,
 	}
 
 	parsed, raw, _, err := c.doJSON(ctx, http.MethodPost, claimURL, "", payload, 10*time.Second)
@@ -412,10 +419,13 @@ func (c *RouterClient) ClaimPairCode(ctx context.Context, code, clientID, client
 func (c *RouterClient) CreatePairRequest(ctx context.Context, clientID, clientName string) (string, *PairingCache, error) {
 	reqURL := c.baseURL() + PairingRequestPath
 	payload := map[string]any{
-		"client_type": PairingClientTypeHost,
-		"client_id":   clientID,
-		"client_name": clientName,
-		"version":     AppVersion,
+		"client_type":       PairingClientTypeHost,
+		"device_name":       clientName,
+		"client_id":         clientID,
+		"instance_id":       clientID,
+		"client_name":       clientName,
+		"extension_version": AppVersion,
+		"version":           AppVersion,
 	}
 
 	parsed, raw, _, err := c.doJSON(ctx, http.MethodPost, reqURL, "", payload, 10*time.Second)

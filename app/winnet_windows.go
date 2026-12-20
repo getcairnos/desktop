@@ -4,11 +4,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -17,6 +19,7 @@ var (
 	procGetAdaptersInfo  = modIphlpapi.NewProc("GetAdaptersInfo")
 	procGetNetworkParams = modIphlpapi.NewProc("GetNetworkParams")
 	procGetIpNetTable    = modIphlpapi.NewProc("GetIpNetTable")
+	procSendARP          = modIphlpapi.NewProc("SendARP")
 )
 
 const errBufferOverflow = 111
@@ -270,6 +273,48 @@ func LookupARPMACForIP(ipStr string) string {
 		}
 	}
 	return ""
+}
+
+// WarmARPMACForIP sends a single lightweight native Windows ARP resolution via iphlpapi!SendARP
+// (bounded to 300ms, zero subprocesses) to warm a cold ARP cache entry before three-factor LAN
+// fingerprint verification. Returns the normalized MAC address on success, or "" on failure/timeout.
+func WarmARPMACForIP(ctx context.Context, ipStr string) string {
+	ip := net.ParseIP(strings.TrimSpace(ipStr)).To4()
+	if ip == nil {
+		return ""
+	}
+	destIP := uint32(ip[0]) | uint32(ip[1])<<8 | uint32(ip[2])<<16 | uint32(ip[3])<<24
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	resCh := make(chan string, 1)
+	go func() {
+		var macBuf [8]byte
+		macLen := uint32(6)
+		r0, _, _ := procSendARP.Call(
+			uintptr(destIP),
+			0,
+			uintptr(unsafe.Pointer(&macBuf[0])),
+			uintptr(unsafe.Pointer(&macLen)),
+		)
+		if r0 == 0 && macLen >= 6 {
+			resCh <- formatMACBytes(macBuf[:6])
+			return
+		}
+		resCh <- ""
+	}()
+
+	timer := time.NewTimer(300 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case mac := <-resCh:
+		return mac
+	case <-ctx.Done():
+		return ""
+	case <-timer.C:
+		return ""
+	}
 }
 
 // isGlobalPublicIPv6 returns true if ip is a public global unicast IPv6 address in 2000::/3
