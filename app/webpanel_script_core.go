@@ -1034,7 +1034,12 @@ const panelScriptHTML = `<script>
     if (!btn) return;
     var connected = !!(state.paired && state.statusSnap && state.statusSnap.bus_state === 'connected');
     var configured = !!(state.roamingSnap && state.roamingSnap.easytier_configured);
-    btn.classList.toggle('hidden', !(connected && !configured));
+    btn.classList.toggle('hidden', !connected);
+    if (connected) {
+      btn.title = configured
+        ? '已自动同步漫游配置，点击可立即从路由器强制刷新最新配置'
+        : '从已连接的路由器拉取异地组网配置，备好离网自动护航';
+    }
   }
 
   function renderRoaming(st) {
@@ -1076,15 +1081,18 @@ const panelScriptHTML = `<script>
       sub.textContent = vipPrefix + '出差 AI 专注护航运行中 · 支持原 IP / 远程桌面';
     } else if (isDegradedNoTun) {
       setPill(pill, '仅后台隧道已通', 'warn');
-      sub.textContent = st.tun_fallback_error
-        ? ('原 IP 透传 / 远程桌面暂不可用（' + st.tun_fallback_error + '）')
-        : '原 IP 透传 / 远程桌面暂不可用，可点修复恢复';
+      sub.textContent = st.diagnostic_hint
+        ? st.diagnostic_hint
+        : (st.tun_fallback_error
+          ? ('安全通道回退轻量模式：' + st.tun_fallback_error)
+          : '原 IP 透传 / 远程桌面暂不可用，可点修复恢复');
     } else if (isExternalTunnel) {
       setPill(pill, '外部隧道已通', 'ok');
       sub.textContent = st.last_error || '已通过外部组网隧道连回路由器，固定出口守护中';
     } else if (isConnecting) {
-      setPill(pill, '连接中', 'warn');
-      sub.textContent = st.service_status_text || '正在建立异地安全隧道...';
+      var isTimeoutDiag = !!(st.diagnostic_hint && st.diagnostic_hint.indexOf('超时') >= 0);
+      setPill(pill, isTimeoutDiag ? '连接超时重试中' : '连接中', 'warn');
+      sub.textContent = st.diagnostic_hint || st.service_status_text || '正在建立异地安全隧道...';
     } else if (isHomeLan) {
       setPill(pill, '局域网直连', 'ok');
       sub.textContent = st.easytier_configured
@@ -1092,7 +1100,7 @@ const panelScriptHTML = `<script>
         : '当前位于路由器局域网，可点「一键同步配置」备好离网护航';
     } else if (st.mode === 'not_configured') {
       setPill(pill, '未配置护航', 'warn');
-      sub.textContent = st.last_error || '路由器尚未开启或同步异地组网，可点「一键同步配置」或粘贴接入码';
+      sub.textContent = st.diagnostic_hint || st.last_error || '尚未同步路由器漫游配置，请先在局域网内连接一次自动同步';
     } else if (st.mode === 'missing_binary') {
       setPill(pill, '缺少漫游引擎', 'warn');
       sub.textContent = st.last_error || (st.packet_dll_missing

@@ -240,7 +240,7 @@ func TestApplyRoamingInviteCodeEndToEndViaMockEasyTierTunnel(t *testing.T) {
 
 	// Verify EasyTier was invoked with --no-tun, IPv4/IPv6 UDP P2P listeners, LAN port-forward, and ET_NETWORK_SECRET in env
 	argsJoined := strings.Join(capturedArgs, " ")
-	wantFwd := fmt.Sprintf("--port-forward tcp://127.0.0.1:%d/192.168.101.1:80", remoteRouterPort)
+	wantFwd := fmt.Sprintf("--port-forward tcp://127.0.0.1:%d/10.126.126.1:80", remoteRouterPort)
 	if strings.Contains(argsJoined, "--no-listener") || strings.Contains(argsJoined, "--disable-ipv6") {
 		t.Fatalf("EasyTier args must allow IPv4/IPv6 P2P without --no-listener/--disable-ipv6: %v", capturedArgs)
 	}

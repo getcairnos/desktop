@@ -134,6 +134,14 @@ type AppController struct {
 	shuttingDown      bool
 	tunnelExitTimerMu sync.Mutex
 	tunnelExitTimer   *time.Timer
+
+	// Rate-limited zero-touch roaming config auto-sync on direct LAN connect
+	roamingAutoSyncMu           sync.Mutex
+	roamingAutoSyncInFlight     bool
+	roamingAutoSyncPendingForce bool
+	roamingAutoSyncLastAt       time.Time
+	roamingAutoSyncLastRouter   string
+	roamingAutoSyncCooldown     time.Duration
 }
 
 func NewAppController(routerIP string, routerPort int) *AppController {
@@ -371,6 +379,9 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 				a.autopilot.OnEnvironmentChanged("home_lan_entered")
 			})
 		}
+		a.runAsync(func(ctx context.Context) {
+			a.maybeAutoSyncRoamingConfigOnLAN(ctx, false)
+		})
 	}
 	a.roaming.onNetChange = func() {
 		if a.sentinel != nil {
@@ -1281,6 +1292,9 @@ func (a *AppController) SwitchSavedRouter(id string) (StatusSnapshot, error) {
 	}
 	a.compute.Start(creds, nil)
 	a.launchPostConnectSyncTasks()
+	a.runAsync(func(ctx context.Context) {
+		a.maybeAutoSyncRoamingConfigOnLAN(ctx, true)
+	})
 	if a.deviceEnv != nil {
 		a.deviceEnv.TriggerReport()
 	}
@@ -1412,6 +1426,25 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 	rc := pairOvr
 	if rc == nil {
 		rc = NewRouterClient(ip, port)
+		if a.roamingTunnel != nil {
+			if entryURL := strings.TrimSpace(a.roamingTunnel.ActiveUnifiedEntryURL()); entryURL != "" {
+				// Only route pairing via active roaming tunnel when targetIP is empty or matches the
+				// home router served by that tunnel (never misroute an explicit different targetIP).
+				useTunnel := strings.TrimSpace(targetIP) == ""
+				if !useTunnel && a.roaming != nil {
+					if prof := a.roaming.HomeProfileWithSecret(); prof != nil {
+						tIP := strings.TrimSpace(targetIP)
+						if strings.EqualFold(tIP, strings.TrimSpace(prof.HomeLANIP)) ||
+							(prof.EasyTierRoaming != nil && strings.EqualFold(tIP, strings.TrimSpace(prof.EasyTierRoaming.RouterMeshIP))) {
+							useTunnel = true
+						}
+					}
+				}
+				if useTunnel {
+					rc.BaseURL = entryURL
+				}
+			}
+		}
 	}
 	reqID, imm, err := rc.CreatePairRequest(ctx, cid, cname)
 	if err != nil {
@@ -1590,6 +1623,9 @@ func (a *AppController) finishPairing(creds PairingCache) {
 	}
 	a.compute.Start(creds, nil)
 	a.launchPostConnectSyncTasks()
+	a.runAsync(func(ctx context.Context) {
+		a.maybeAutoSyncRoamingConfigOnLAN(ctx, true)
+	})
 
 	if tray != nil {
 		updatedCnt := 0
@@ -1856,9 +1892,114 @@ func (a *AppController) launchPostConnectSyncTasks() {
 	})
 	a.runAsync(func(ctx context.Context) {
 		if a.roaming != nil {
-			a.roaming.CheckOnce(ctx)
+			st := a.roaming.CheckOnce(ctx)
+			if st.State == RoamingStateAtHomeLAN {
+				a.maybeAutoSyncRoamingConfigOnLAN(ctx, false)
+			}
 		}
 	})
+}
+
+const defaultRoamingAutoSyncCooldown = 10 * time.Minute
+
+// maybeAutoSyncRoamingConfigOnLAN silently pulls EasyTier roaming parameters from the paired
+// router over direct LAN so LAN -> cellular/off-LAN roaming works zero-touch without requiring
+// the user to click "一键同步配置" first. Rate-limited per router (default 10m) unless force=true
+// or the router changed, and never overwrites valid persisted config on empty/error responses.
+func (a *AppController) maybeAutoSyncRoamingConfigOnLAN(ctx context.Context, force bool) bool {
+	if a.roaming == nil {
+		return false
+	}
+	a.mu.RLock()
+	shuttingDown := a.shuttingDown
+	a.mu.RUnlock()
+	if shuttingDown {
+		return false
+	}
+	ip, port, creds := a.getRouterConnSnapshot()
+	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
+		return false
+	}
+	routerKey := fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(ip)), port)
+
+	now := time.Now()
+	a.roamingAutoSyncMu.Lock()
+	if a.roamingAutoSyncInFlight {
+		if force {
+			a.roamingAutoSyncPendingForce = true
+		}
+		a.roamingAutoSyncMu.Unlock()
+		return false
+	}
+	cooldown := a.roamingAutoSyncCooldown
+	if cooldown <= 0 {
+		cooldown = defaultRoamingAutoSyncCooldown
+	}
+	needSync := force || routerKey != a.roamingAutoSyncLastRouter ||
+		a.roamingAutoSyncLastAt.IsZero() || now.Sub(a.roamingAutoSyncLastAt) >= cooldown
+	if !needSync {
+		a.roamingAutoSyncMu.Unlock()
+		return false
+	}
+	a.roamingAutoSyncInFlight = true
+	a.roamingAutoSyncMu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	succeeded := false
+	for {
+		syncCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		_, err := a.roaming.SyncEasyTierConfigFromRouter(syncCtx)
+		cancel()
+
+		a.roamingAutoSyncMu.Lock()
+		a.roamingAutoSyncLastAt = time.Now()
+		a.roamingAutoSyncLastRouter = routerKey
+		reRunForce := a.roamingAutoSyncPendingForce
+		a.roamingAutoSyncPendingForce = false
+		if !reRunForce {
+			a.roamingAutoSyncInFlight = false
+		}
+		a.roamingAutoSyncMu.Unlock()
+
+		if err == nil {
+			succeeded = true
+			a.mu.RLock()
+			isShuttingDown := a.shuttingDown
+			a.mu.RUnlock()
+			if !isShuttingDown && ctx.Err() == nil {
+				if a.roamingTunnel != nil {
+					st := a.roaming.Status()
+					a.roamingTunnel.OnRoamingStateChanged(st, a.roaming.HomeProfileWithSecret())
+				}
+				a.requestTrayRefresh()
+			}
+		}
+
+		if !reRunForce {
+			break
+		}
+		a.mu.RLock()
+		isShuttingDown := a.shuttingDown
+		a.mu.RUnlock()
+		if isShuttingDown || ctx.Err() != nil {
+			a.roamingAutoSyncMu.Lock()
+			a.roamingAutoSyncInFlight = false
+			a.roamingAutoSyncMu.Unlock()
+			break
+		}
+		ip, port, creds = a.getRouterConnSnapshot()
+		if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
+			a.roamingAutoSyncMu.Lock()
+			a.roamingAutoSyncInFlight = false
+			a.roamingAutoSyncMu.Unlock()
+			break
+		}
+		routerKey = fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(ip)), port)
+	}
+	return succeeded
 }
 
 func (a *AppController) maybeAutoEnableComputeShareAfterPairing() bool {

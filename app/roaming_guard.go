@@ -32,12 +32,14 @@ const (
 // Persisted on disk with 0600 permissions inside roaming_profile.json; NetworkSecret is strictly
 // redacted before returning status payloads to the Web UI or logs.
 type EasyTierRoamingConfig struct {
-	Enabled       bool     `json:"enabled"`
-	NetworkName   string   `json:"network_name,omitempty"`
-	NetworkSecret string   `json:"network_secret,omitempty"`
-	Peers         []string `json:"peers,omitempty"`
-	EnableKCP     bool     `json:"enable_kcp"`
-	RouterMeshIP  string   `json:"router_mesh_ip,omitempty"`
+	Enabled            bool     `json:"enabled"`
+	NetworkName        string   `json:"network_name,omitempty"`
+	NetworkSecret      string   `json:"network_secret,omitempty"`
+	Peers              []string `json:"peers,omitempty"`
+	EnableKCP          bool     `json:"enable_kcp"`
+	RouterMeshIP       string   `json:"router_mesh_ip,omitempty"`
+	RoamingForwardAddr string   `json:"roaming_forward_addr,omitempty"`
+	RoamingForwardPort int      `json:"roaming_forward_port,omitempty"`
 }
 
 func (c *EasyTierRoamingConfig) clone(redactSecret bool) *EasyTierRoamingConfig {
@@ -319,6 +321,21 @@ func ParseRouterRoamingProfile(raw map[string]any, fallbackIP string, fallbackPo
 		} else if etCfg.RouterMeshIP == "" && prof.MeshTunnelIP != "" {
 			etCfg.RouterMeshIP = prof.MeshTunnelIP
 		}
+		if rawFwdAddr := firstNonEmptyStr(
+			firstString(etRaw, "roaming_forward_addr"),
+			firstString(meshSrc, "roaming_forward_addr"),
+			firstString(inner, "roaming_forward_addr"),
+		); rawFwdAddr != "" {
+			if cleanAddr, inlinePort := sanitizeRoamingForwardAddr(rawFwdAddr); cleanAddr != "" {
+				etCfg.RoamingForwardAddr = cleanAddr
+				if inlinePort >= 1 && inlinePort <= 65535 {
+					etCfg.RoamingForwardPort = inlinePort
+				}
+			}
+		}
+		if fwdPort := firstPositivePort(etRaw, meshSrc, inner); fwdPort > 0 {
+			etCfg.RoamingForwardPort = fwdPort
+		}
 		if etCfg.RouterMeshIP != "" && prof.MeshTunnelIP == "" {
 			prof.MeshTunnelIP = etCfg.RouterMeshIP
 		}
@@ -337,6 +354,35 @@ func ParseRouterRoamingProfile(raw map[string]any, fallbackIP string, fallbackPo
 		prof.RouterName = "成蹊 CairnOS"
 	}
 	return prof
+}
+
+func firstPositivePort(maps ...map[string]any) int {
+	for _, m := range maps {
+		if m == nil {
+			continue
+		}
+		raw, ok := m["roaming_forward_port"]
+		if !ok || raw == nil {
+			continue
+		}
+		var port int
+		switch v := raw.(type) {
+		case float64:
+			port = int(v)
+		case int:
+			port = v
+		case int64:
+			port = int(v)
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				port = int(n)
+			}
+		}
+		if port >= 1 && port <= 65535 {
+			return port
+		}
+	}
+	return 0
 }
 
 func sameIPv4Slash24(ipA, ipB string) bool {

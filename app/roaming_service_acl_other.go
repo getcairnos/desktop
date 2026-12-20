@@ -36,3 +36,11 @@ func hardenRoamingTokenDirACL(tokenPath string) error {
 func hardenRoamingTokenFileACL(tokenPath string) error {
 	return os.Chmod(tokenPath, 0600)
 }
+
+func hardenProgramDataBinDir(dir string) error {
+	return os.Chmod(dir, 0700)
+}
+
+func hardenProgramDataBinFile(path string) error {
+	return os.Chmod(path, 0600)
+}

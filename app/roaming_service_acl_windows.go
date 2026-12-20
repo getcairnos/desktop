@@ -420,3 +420,29 @@ func hardenRoamingTokenFileACL(tokenPath string) error {
 	trustedSID, allowWrite := resolveTrustedOwnerSIDForService(tokenPath)
 	return applySDDLToFile(tokenPath, BuildRoamingTokenSDDL(trustedSID, allowWrite))
 }
+
+// hardenProgramDataBinDir locks %PROGRAMDATA%\Cairn\bin strictly to SYSTEM + Administrators
+// (O:BA + protected DACL D:P with zero Users/Everyone/Authenticated Users access).
+func hardenProgramDataBinDir(dir string) error {
+	if isWindowsReparsePoint(dir) {
+		return fmt.Errorf("安全拦截：拒绝在重解析点目录中部署服务引擎 (%s)", dir)
+	}
+	const adminOnlyDirSDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+	if err := applyOwnerAndSDDLToFile(dir, adminOnlyDirSDDL); err != nil {
+		return fmt.Errorf("收紧服务引擎目录属主与 ACL 失败: %w", err)
+	}
+	return nil
+}
+
+// hardenProgramDataBinFile locks an individual staged binary/DLL inside %PROGRAMDATA%\Cairn\bin
+// strictly to SYSTEM + Administrators.
+func hardenProgramDataBinFile(path string) error {
+	if isWindowsReparsePoint(path) {
+		return fmt.Errorf("安全拦截：拒绝修改重解析点文件 (%s)", path)
+	}
+	const adminOnlyFileSDDL = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
+	if err := applyOwnerAndSDDLToFile(path, adminOnlyFileSDDL); err != nil {
+		return fmt.Errorf("收紧服务引擎文件属主与 ACL 失败: %w", err)
+	}
+	return nil
+}

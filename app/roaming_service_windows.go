@@ -400,6 +400,10 @@ func InstallRoamingServiceDirect() error {
 		return fmt.Errorf("初始化服务鉴权安全目录失败: %w", err)
 	}
 
+	// Best-effort stage easytier-core.exe + Packet.dll + wintun.dll into %PROGRAMDATA%\Cairn\bin
+	// with strict SYSTEM+Administrators DACL so LocalSystem CairnRoamingSvc never hits a per-user %LOCALAPPDATA% 403.
+	_ = stageEasyTierBinariesToProgramData(exePath)
+
 	if out, sErr := runHiddenSC("start", RoamingServiceName); sErr != nil {
 		// If already running (error 1056), treat as success.
 		if !strings.Contains(out, "1056") {
@@ -434,6 +438,9 @@ func UninstallRoamingServiceDirect() error {
 	tokPath := GetRoamingServiceTokenPath()
 	_ = os.Remove(tokPath)
 	_ = os.Remove(GetRoamingServiceOwnerSIDPath(tokPath))
+	if progDataBin := GetProgramDataEasyTierBinDir(); progDataBin != "" && !isWindowsReparsePoint(progDataBin) {
+		_ = os.RemoveAll(progDataBin)
+	}
 	return nil
 }
 

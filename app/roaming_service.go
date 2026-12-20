@@ -776,11 +776,284 @@ func canonicalAllowedDirStrict(dir string) (string, bool) {
 	return filepath.Clean(resolved), true
 }
 
+// GetProgramDataEasyTierBinDir returns %PROGRAMDATA%\Cairn\bin on Windows (machine-wide
+// SYSTEM/Administrators-controlled staging directory for CairnRoamingSvc).
+func GetProgramDataEasyTierBinDir() string {
+	progData := strings.TrimSpace(os.Getenv("PROGRAMDATA"))
+	if progData == "" {
+		return ""
+	}
+	return filepath.Join(progData, "Cairn", "bin")
+}
+
+// stageEasyTierBinariesToProgramData copies a verified EasyTier TUN bundle
+// (easytier-core.exe + Packet.dll + wintun.dll + .sha256 sidecar) into the
+// SYSTEM/Administrators-protected %PROGRAMDATA%\Cairn\bin directory during elevated
+// service installation/repair. This eliminates the Windows LocalSystem %LOCALAPPDATA%
+// mismatch without ever relaxing CairnRoamingSvc's path whitelist to user-writable dirs.
+func stageEasyTierBinariesToProgramData(exePath string) error {
+	destDir := GetProgramDataEasyTierBinDir()
+	if destDir == "" {
+		return nil
+	}
+	return stageEasyTierBinariesToDir(exePath, destDir, false)
+}
+
+func stageEasyTierBinariesToDir(exePath, destDir string, skipPE bool) error {
+	destDir = filepath.Clean(strings.TrimSpace(destDir))
+	if destDir == "" {
+		return nil
+	}
+	srcBin := findEasyTierSourceForStaging(exePath)
+	if srcBin == "" {
+		return nil
+	}
+	if isWindowsReparsePoint(srcBin) {
+		return fmt.Errorf("拒绝从符号链接/重解析点复制服务引擎: %s", srcBin)
+	}
+	resolvedSrc, err := filepath.EvalSymlinks(srcBin)
+	if err != nil || strings.TrimSpace(resolvedSrc) == "" {
+		return fmt.Errorf("无法解析服务引擎源路径: %w", err)
+	}
+	srcDir := filepath.Dir(resolvedSrc)
+	if runtime.GOOS == "windows" {
+		if !isRegularFileInDirWithoutEscape(srcDir, easyTierPacketDLLName) || !isRegularFileInDirWithoutEscape(srcDir, easyTierWintunDLLName) {
+			return fmt.Errorf("源目录缺少完整的 %s/%s，跳过同步至受控服务目录", easyTierPacketDLLName, easyTierWintunDLLName)
+		}
+	}
+
+	// Check reparse points BEFORE MkdirAll so a pre-existing junction cannot redirect directory creation.
+	parentDir := filepath.Dir(destDir)
+	if isWindowsReparsePoint(parentDir) {
+		return fmt.Errorf("安全拦截：受控服务父目录不允许为重解析点 (%s)", parentDir)
+	}
+	if isWindowsReparsePoint(destDir) {
+		return fmt.Errorf("安全拦截：受控服务引擎目录不允许为重解析点 (%s)", destDir)
+	}
+	if err := os.MkdirAll(parentDir, 0755); err != nil {
+		return fmt.Errorf("创建受控服务父目录失败: %w", err)
+	}
+	if isWindowsReparsePoint(parentDir) {
+		return fmt.Errorf("安全拦截：受控服务父目录不允许为重解析点 (%s)", parentDir)
+	}
+	if err := os.MkdirAll(destDir, 0700); err != nil {
+		return fmt.Errorf("创建受控服务引擎目录失败: %w", err)
+	}
+	if isWindowsReparsePoint(destDir) {
+		return fmt.Errorf("安全拦截：受控服务引擎目录不允许为重解析点 (%s)", destDir)
+	}
+	// Harden destDir ACL BEFORE copying any temp files so no unprivileged user can tamper with staged files.
+	if err := hardenProgramDataBinDir(destDir); err != nil {
+		return err
+	}
+
+	filesToCopy := []string{easyTierBinaryName}
+	if runtime.GOOS == "windows" {
+		filesToCopy = append(filesToCopy, easyTierPacketDLLName, easyTierWintunDLLName)
+	}
+
+	// Phase 1: Copy all files into O_EXCL temp files inside the already-hardened destDir.
+	stagedTemps := make(map[string]string, len(filesToCopy))
+	cleanupTemps := func() {
+		for _, tmp := range stagedTemps {
+			_ = os.Remove(tmp)
+		}
+	}
+	for _, name := range filesToCopy {
+		srcFile := filepath.Join(srcDir, name)
+		dstFile := filepath.Join(destDir, name)
+		tmpFile, copyErr := copyFileToTempProtected(srcFile, dstFile)
+		if copyErr != nil {
+			cleanupTemps()
+			return fmt.Errorf("复制 %s 至受控临时文件失败: %w", name, copyErr)
+		}
+		stagedTemps[name] = tmpFile
+	}
+
+	// Phase 2: Validate ALL staged copies AFTER copying (eliminates TOCTOU against user-writable srcDir).
+	if runtime.GOOS == "windows" && !skipPE {
+		for _, name := range filesToCopy {
+			if err := validateWindowsPEHeader(stagedTemps[name]); err != nil {
+				cleanupTemps()
+				return fmt.Errorf("安全拦截：受控副本 %s PE 格式校验失败: %w", name, err)
+			}
+		}
+	}
+
+	// Verify easytier-core.exe SHA-256 against any configured trusted pin (build-time or protected ProgramData pin)
+	// before committing, so an untrusted binary can never be blessed into %PROGRAMDATA%\Cairn\bin.
+	stagedExeTmp := stagedTemps[easyTierBinaryName]
+	actualSHA, shaErr := computeFileSHA256Hex(stagedExeTmp)
+	if shaErr != nil {
+		cleanupTemps()
+		return fmt.Errorf("计算受控服务引擎 SHA-256 失败: %w", shaErr)
+	}
+	expectedPin, pinErr := resolveTrustedStagingPinSHA256()
+	if pinErr != nil {
+		cleanupTemps()
+		return pinErr
+	}
+	if expectedPin != "" {
+		if subtle.ConstantTimeCompare([]byte(strings.ToLower(actualSHA)), []byte(expectedPin)) != 1 {
+			cleanupTemps()
+			return fmt.Errorf("安全拦截：easytier-core.exe SHA-256 与受信指纹不匹配，已拒绝同步至受控服务目录")
+		}
+	} else {
+		// Fail-closed if a co-located .sha256 manifest exists in srcDir and is malformed or mismatched.
+		srcSidecar := filepath.Join(srcDir, easyTierBinaryName+".sha256")
+		if _, stErr := os.Lstat(srcSidecar); stErr == nil {
+			if isWindowsReparsePoint(srcSidecar) {
+				cleanupTemps()
+				return fmt.Errorf("安全拦截：源校验文件为重解析点，已拒绝同步")
+			}
+			rawSidecar, rErr := os.ReadFile(srcSidecar)
+			if rErr != nil {
+				cleanupTemps()
+				return fmt.Errorf("安全拦截：无法读取源校验文件: %w", rErr)
+			}
+			parsedSidecar := parseSHA256Sidecar(string(rawSidecar))
+			if parsedSidecar == "" || subtle.ConstantTimeCompare([]byte(strings.ToLower(actualSHA)), []byte(parsedSidecar)) != 1 {
+				cleanupTemps()
+				return fmt.Errorf("安全拦截：easytier-core.exe 与源 .sha256 校验清单不匹配，已拒绝同步至受控服务目录")
+			}
+		}
+	}
+
+	// Phase 3: Commit all validated temp files atomically and lock each file's ACL.
+	sidecarPath := filepath.Join(destDir, easyTierBinaryName+".sha256")
+	for _, name := range filesToCopy {
+		dstFile := filepath.Join(destDir, name)
+		if err := commitTempFileAtomic(stagedTemps[name], dstFile, name); err != nil {
+			cleanupTemps()
+			_ = os.Remove(sidecarPath)
+			return fmt.Errorf("提交 %s 至受控服务目录失败: %w", name, err)
+		}
+		delete(stagedTemps, name)
+		if err := hardenProgramDataBinFile(dstFile); err != nil {
+			cleanupTemps()
+			_ = os.Remove(sidecarPath)
+			return err
+		}
+	}
+
+	// Phase 4: Atomically write & harden the .sha256 sidecar using O_EXCL temp file.
+	if err := writeSHA256SidecarAtomic(filepath.Join(destDir, easyTierBinaryName), actualSHA); err != nil {
+		_ = os.Remove(sidecarPath)
+		return err
+	}
+	_ = hardenProgramDataBinFile(sidecarPath)
+	return nil
+}
+
+func resolveTrustedStagingPinSHA256() (string, error) {
+	if pin := strings.ToLower(strings.TrimSpace(TrustedEasyTierCoreSHA256)); pin != "" {
+		return pin, nil
+	}
+	if progData := strings.TrimSpace(os.Getenv("PROGRAMDATA")); progData != "" {
+		progPinPath := filepath.Join(progData, "Cairn", "easytier_trusted.sha256")
+		if _, stErr := os.Lstat(progPinPath); stErr == nil {
+			if !isTrustedAdminOrSystemFile(progPinPath) {
+				return "", fmt.Errorf("安全拦截：受控受信指纹文件 %s 属主/权限异常，已拒绝同步", progPinPath)
+			}
+			raw, rErr := os.ReadFile(progPinPath)
+			if rErr != nil {
+				return "", fmt.Errorf("安全拦截：无法读取受信指纹文件 %s: %w", progPinPath, rErr)
+			}
+			parsed := parseSHA256Sidecar(string(raw))
+			if parsed == "" {
+				return "", fmt.Errorf("安全拦截：受信指纹文件 %s 格式无效，已拒绝同步", progPinPath)
+			}
+			return parsed, nil
+		}
+	}
+	return "", nil
+}
+
+func writeSHA256SidecarAtomic(binPath, shaHex string) error {
+	sidecarPath := binPath + ".sha256"
+	if isWindowsReparsePoint(sidecarPath) {
+		return fmt.Errorf("安全拦截：拒绝写入重解析点校验文件 (%s)", sidecarPath)
+	}
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", sidecarPath, os.Getpid(), time.Now().UnixNano())
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	content := strings.ToLower(strings.TrimSpace(shaHex)) + "  " + filepath.Base(binPath) + "\n"
+	_, wErr := f.WriteString(content)
+	cErr := f.Close()
+	if wErr != nil || cErr != nil {
+		_ = os.Remove(tmpPath)
+		if wErr != nil {
+			return wErr
+		}
+		return cErr
+	}
+	return commitTempFileAtomic(tmpPath, sidecarPath, filepath.Base(sidecarPath))
+}
+
+func findEasyTierSourceForStaging(exePath string) string {
+	var candidates []string
+	if cleanExe := strings.TrimSpace(exePath); cleanExe != "" {
+		exeDir := filepath.Dir(cleanExe)
+		candidates = append(candidates, filepath.Join(exeDir, easyTierBinaryName))
+		if strings.EqualFold(filepath.Base(exeDir), "CairnHelper") {
+			candidates = append(candidates, filepath.Join(filepath.Dir(exeDir), "Cairn", "bin", easyTierBinaryName))
+		}
+	}
+	if inst := strings.TrimSpace(GetEasyTierCoreInstallPath()); inst != "" {
+		candidates = append(candidates, inst)
+	}
+	for _, c := range candidates {
+		if isEasyTierBinaryCompleteForTun(c) && !isWindowsReparsePoint(c) {
+			return c
+		}
+	}
+	return ""
+}
+
+func copyFileToTempProtected(srcPath, dstPath string) (string, error) {
+	if isWindowsReparsePoint(srcPath) || isWindowsReparsePoint(dstPath) {
+		return "", fmt.Errorf("拒绝读写重解析点文件")
+	}
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+
+	tmpPath := fmt.Sprintf("%s.stage.%d.%d", dstPath, os.Getpid(), time.Now().UnixNano())
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", err
+	}
+	const maxStageSize = 128 * 1024 * 1024
+	n, copyErr := io.Copy(out, io.LimitReader(in, maxStageSize+1))
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil || n == 0 || n > maxStageSize {
+		_ = os.Remove(tmpPath)
+		if copyErr != nil {
+			return "", copyErr
+		}
+		if closeErr != nil {
+			return "", closeErr
+		}
+		return "", fmt.Errorf("文件体积异常 (%d 字节)", n)
+	}
+	return tmpPath, nil
+}
+
 // defaultAllowedTunBinDirs returns the strict set of controlled installation directories from which
 // CairnRoamingSvc is allowed to launch easytier-core.exe. Temporary/public user-writable directories
 // and unprotected %PROGRAMDATA%\Cairn\bin directories are explicitly excluded.
 func defaultAllowedTunBinDirs() []string {
 	var raw []string
+	// Prioritize machine-wide %PROGRAMDATA%\Cairn\bin ONLY when strictly owned by SYSTEM/Administrators with a protected DACL.
+	if progDataBin := GetProgramDataEasyTierBinDir(); progDataBin != "" {
+		if isTrustedAdminOrSystemDir(progDataBin) {
+			raw = append(raw, progDataBin)
+		}
+	}
 	if selfExe, err := os.Executable(); err == nil && strings.TrimSpace(selfExe) != "" {
 		if absExe, aErr := filepath.Abs(selfExe); aErr == nil {
 			selfExe = absExe
@@ -795,13 +1068,6 @@ func defaultAllowedTunBinDirs() []string {
 			if strings.EqualFold(filepath.Base(selfDir), "CairnHelper") {
 				raw = append(raw, filepath.Join(filepath.Dir(selfDir), "Cairn", "bin"))
 			}
-		}
-	}
-	// Only trust %PROGRAMDATA%\Cairn\bin if it is strictly owned by SYSTEM/Administrators with a protected DACL.
-	if progData := strings.TrimSpace(os.Getenv("PROGRAMDATA")); progData != "" {
-		progDataBin := filepath.Join(progData, "Cairn", "bin")
-		if isTrustedAdminOrSystemDir(progDataBin) {
-			raw = append(raw, progDataBin)
 		}
 	}
 	if installBin := strings.TrimSpace(GetEasyTierCoreInstallPath()); installBin != "" {
@@ -942,11 +1208,21 @@ func (s *RoamingServiceServer) resolveAndValidateTunBinary(rawBinPath string) (s
 	var candidatePath string
 	if rawBinPath == "" {
 		// Allow clients to omit BinPath and let the service pick easytier-core.exe from its controlled dirs.
+		// Prefer a directory that has the full TUN bundle (easytier-core.exe + Packet.dll + wintun.dll).
 		for _, d := range strictAllowedDirs {
 			cand := filepath.Join(d, easyTierBinaryName)
-			if isRegularFile(cand) && !isWindowsReparsePoint(cand) {
+			if isEasyTierBinaryCompleteForTun(cand) && !isWindowsReparsePoint(cand) {
 				candidatePath = cand
 				break
+			}
+		}
+		if candidatePath == "" {
+			for _, d := range strictAllowedDirs {
+				cand := filepath.Join(d, easyTierBinaryName)
+				if isRegularFile(cand) && !isWindowsReparsePoint(cand) {
+					candidatePath = cand
+					break
+				}
 			}
 		}
 		if candidatePath == "" {
