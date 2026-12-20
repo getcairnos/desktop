@@ -127,6 +127,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/purity/run", wp.handlePurityRun)
 	mux.HandleFunc("/api/quartet/l7-signal", wp.handleQuartetL7Signal)
 	mux.HandleFunc("/api/roaming/status", wp.handleRoamingStatus)
+	mux.HandleFunc("/api/roaming/rebind-home", wp.handleRoamingRebindHome)
 	mux.HandleFunc("/api/roaming/guard/status", wp.handleRoamingGuardStatus)
 	mux.HandleFunc("/api/roaming/guard/config", wp.handleRoamingGuardConfig)
 	mux.HandleFunc("/api/roaming/away-prompt/dismiss", wp.handleRoamingAwayPromptDismiss)
@@ -192,6 +193,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/diag/full-report", wp.handleDiagFullReport)
 	mux.HandleFunc("/api/diag/auto-fix", wp.handleDiagAutoFix)
 	mux.HandleFunc("/api/diag/notify-admin", wp.handleDiagNotifyAdmin)
+	mux.HandleFunc("/api/joint-diag", wp.handleJointDiag)
 	mux.HandleFunc("/api/dev-proxy/status", wp.handleDevProxyStatus)
 	mux.HandleFunc("/api/dev-proxy/clean", wp.handleDevProxyClean)
 	mux.HandleFunc("/api/dev-proxy/restore", wp.handleDevProxyRestore)
@@ -966,6 +968,11 @@ func (wp *WebPanelServer) handleAntiRiskAlerts(w http.ResponseWriter, r *http.Re
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
+	}
+	if r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true") {
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		_ = wp.app.GetRoamingStatus(ctx, true)
+		cancel()
 	}
 	writeJSON(w, http.StatusOK, wp.app.GetAntiRiskAlerts())
 }

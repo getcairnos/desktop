@@ -162,26 +162,33 @@ func VerifyThreeFactorLANFingerprintWithChallenge(
 		res.MismatchReason = fmt.Sprintf("router_unreachable_on_same_subnet: 同网段网关 %s 未响应成蹊路由身份接口", matchedGW)
 		return res
 	}
-	// When GatewayID is already bound, a missing/empty observed ID must NEVER silently downgrade.
-	if expectedID != "" {
-		if obsID == "" {
-			res.Verified = false
-			res.MismatchReason = fmt.Sprintf("gateway_id_missing: 已绑定网关身份 ID（%s），但当前网关未返回身份标识，拒绝降级判为已在家", expectedID)
-			return res
-		}
-		if !strings.EqualFold(expectedID, obsID) {
-			res.Verified = false
-			res.MismatchReason = fmt.Sprintf("gateway_id_mismatch: 网关身份 ID 不匹配（期望 %s，当前 %s），疑似接入其他路由器", expectedID, obsID)
-			return res
-		}
-	}
 
-	// Factor 3b: Mandatory cryptographic HMAC-SHA256 challenge when router identity endpoint responded.
+	// Factor 3a: Mandatory cryptographic HMAC-SHA256 challenge when router identity endpoint was probed.
+	// Checked BEFORE expectedID/obsID missing check so real challenge errors (hmac_challenge_error,
+	// hmac_challenge_unauthorized, gateway_id_mismatch, etc.) are never masked as gateway_id_missing.
 	if challengeAttempted {
 		res.ChallengeVerified = challengeOK
 		if !challengeOK {
 			res.Verified = false
 			res.MismatchReason = firstNonEmptyStr(strings.TrimSpace(challengeReason), "hmac_challenge_failed: 路由器 HMAC-SHA256 身份挑战校验失败，疑似同网段伪造网关")
+			return res
+		}
+	}
+
+	// Factor 3b: When GatewayID is already bound, a missing/empty observed ID must NEVER silently downgrade.
+	if expectedID != "" {
+		if obsID == "" {
+			res.Verified = false
+			if strings.TrimSpace(challengeReason) != "" {
+				res.MismatchReason = strings.TrimSpace(challengeReason)
+			} else {
+				res.MismatchReason = fmt.Sprintf("gateway_id_missing: 已绑定网关身份 ID（%s），但当前网关未返回身份标识，拒绝降级判为已在家", expectedID)
+			}
+			return res
+		}
+		if !strings.EqualFold(expectedID, obsID) {
+			res.Verified = false
+			res.MismatchReason = fmt.Sprintf("gateway_id_mismatch: 网关身份 ID 不匹配（期望 %s，当前 %s），疑似接入其他路由器", expectedID, obsID)
 			return res
 		}
 	}

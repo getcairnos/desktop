@@ -279,6 +279,9 @@ const panelBodyHTML = `<body>
           <button type="button" class="btn" id="btnQuickFlushDns">刷新 DNS</button>
           <button type="button" class="btn btn-primary" id="btnOpenAIDrawer">AI 诊断</button>
         </div>
+        <div class="joint-diag-export-row">
+          <button type="button" class="btn btn-xs btn-joint-export" id="btnExportJointDiag" title="导出已脱敏的电脑+路由器联合排障包，可直接发给客服排查">导出联合排障包（电脑+路由器）</button>
+        </div>
         <div class="doctor-result-box hidden" id="doctorResultBox"></div>
         <div class="msg-hint" id="localStatusHint"></div>
       </section>
@@ -475,7 +478,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill">v1.5.2</span>
+        <span class="brand-ver" id="helperVersionPill">v1.5.3</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

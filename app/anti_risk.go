@@ -15,7 +15,7 @@ const DefaultAntiRiskSnoozeDuration = 30 * time.Minute
 type AntiRiskCardAction struct {
 	ID       string `json:"id"`
 	Label    string `json:"label"`
-	Kind     string `json:"kind"` // "repair" | "jump" | "recheck"
+	Kind     string `json:"kind"` // "repair" | "jump" | "recheck" | "enable_roaming" | "rebind_home"
 	Style    string `json:"style,omitempty"` // "primary" | "soft"
 	Endpoint string `json:"endpoint,omitempty"`
 	JumpURL  string `json:"jump_url,omitempty"`
@@ -392,27 +392,9 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 		})
 	}
 
-	// 6. Three-factor LAN fingerprint mismatch (hotel/public Wi-Fi same-subnet collision)
+	// 6. Three-factor LAN fingerprint mismatch / verification alert (branched by lan_mismatch_reason)
 	if !in.LANVerified && strings.TrimSpace(in.LANMismatchReason) != "" {
-		rawCards = append(rawCards, AntiRiskAlertCard{
-			ID:              "local:lan_mismatch",
-			Category:        "lan_mismatch",
-			Severity:        "critical",
-			Title:           "检测到同网段外部网络撞车（非家庭成蹊路由器）",
-			RiskExplanation: in.LANMismatchReason + "。当前虽处于相同私网网段，但并非您绑定的家庭成蹊路由器，直接访问 AI 存在裸连风险。",
-			Guidance:        "请勿在未连回家庭隧道时使用高风控 AI 账号，建议通过「随身成蹊」异地组网安全连回家庭路由器。",
-			ActiveRiskApps:  riskApps,
-			Ecosystems:      ecosystems,
-			Actions: []AntiRiskCardAction{
-				{
-					ID:      "open_roaming",
-					Label:   "查看随身成蹊状态",
-					Kind:    "jump",
-					JumpURL: "#popoverRoamingCard",
-				},
-			},
-			CreatedAt: nowStr,
-		})
+		rawCards = append(rawCards, buildLANMismatchAlertCard(routerBase, in.LANMismatchReason, nowStr, riskApps, ecosystems))
 	}
 
 	// 7. Router residential_risk / PinTripped / proxy_health alerts (deduplicated by ID)
@@ -524,4 +506,168 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 		SnoozedCount:      snoozedCount,
 		DismissedCount:    dismissedCount,
 	}
+}
+
+func lanMismatchReasonCode(reason string) string {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(trimmed, ':'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	return strings.ToLower(strings.TrimSpace(trimmed))
+}
+
+func buildLANMismatchAlertCard(
+	routerBase string,
+	reason string,
+	nowStr string,
+	riskApps []string,
+	ecosystems []string,
+) AntiRiskAlertCard {
+	code := lanMismatchReasonCode(reason)
+	card := AntiRiskAlertCard{
+		ID:             "local:lan_mismatch",
+		Category:       "lan_mismatch",
+		Severity:       "critical",
+		ActiveRiskApps: riskApps,
+		Ecosystems:     ecosystems,
+		CreatedAt:      nowStr,
+	}
+
+	switch {
+	case code == "router_identity_unsupported":
+		card.Severity = "warn"
+		card.Title = "当前成蹊路由器固件较旧（暂不支持网关身份核验）"
+		card.RiskExplanation = reason + "。当前路由器固件尚未提供新版网关身份挑战接口，无法完成三因子防伪核验。"
+		card.Guidance = "建议升级成蹊路由器至最新固件以启用完整三因子内网身份校验；升级完成后点击「重新检测」即可恢复绿灯。"
+		card.Actions = []AntiRiskCardAction{
+			{
+				ID:    "recheck_alerts",
+				Label: "重新检测",
+				Kind:  "recheck",
+				Style: "primary",
+			},
+			{
+				ID:      "upgrade_router_firmware",
+				Label:   "前往升级固件",
+				Kind:    "jump",
+				Style:   "soft",
+				JumpURL: BuildRouterJumpURL(routerBase, DesktopJumpTarget{Tab: "settings", SubTab: "system"}),
+			},
+		}
+
+	case code == "hmac_challenge_unauthorized":
+		card.Severity = "critical"
+		card.Title = "路由器身份核验未授权（配对凭证可能已失效）"
+		card.RiskExplanation = reason + "。当前路由器拒绝了本机配对令牌，可能是路由器已重置、换绑或重新生成了配对凭证。"
+		card.Guidance = "请先点击「重新检测」复核；若仍提示未授权，请点击「切换/重新配对」重新连接您的成蹊路由器。"
+		card.Actions = []AntiRiskCardAction{
+			{
+				ID:    "recheck_alerts",
+				Label: "重新检测",
+				Kind:  "recheck",
+				Style: "primary",
+			},
+			{
+				ID:      "repair_re_pair",
+				Label:   "切换/重新配对",
+				Kind:    "jump",
+				Style:   "soft",
+				JumpURL: "#pairDrawerCard",
+			},
+			{
+				ID:      "open_roaming",
+				Label:   "查看随身成蹊状态",
+				Kind:    "jump",
+				Style:   "soft",
+				JumpURL: "#popoverRoamingCard",
+			},
+		}
+
+	case code == "hmac_challenge_error" ||
+		code == "hmac_challenge_empty_response" ||
+		code == "hmac_challenge_entropy_error" ||
+		code == "hmac_challenge_nonce_mismatch" ||
+		code == "hmac_challenge_invalid_input" ||
+		strings.HasPrefix(code, "hmac_challenge_missing_") ||
+		code == "gateway_mac_unresolved":
+		card.Severity = "warn"
+		card.Title = "网关身份核验暂时异常（路由器可能正在重启或切换网络）"
+		card.RiskExplanation = reason + "。本次网关身份核验未能正常完成，可能因路由器重启、升级或网络刚切换所致。"
+		card.Guidance = "系统将自动进行短间隔重试；您也可以点击「重新检测」立即重新核验，通过后将自动解除熔断保护。"
+		card.Actions = []AntiRiskCardAction{
+			{
+				ID:    "recheck_alerts",
+				Label: "重新检测",
+				Kind:  "recheck",
+				Style: "primary",
+			},
+			{
+				ID:      "open_roaming",
+				Label:   "查看随身成蹊状态",
+				Kind:    "jump",
+				Style:   "soft",
+				JumpURL: "#popoverRoamingCard",
+			},
+		}
+
+	case code == "gateway_id_mismatch":
+		card.Severity = "critical"
+		card.Title = "检测到成蹊路由器身份 ID 变更（可能已更换或重置路由器）"
+		card.RiskExplanation = reason + "。当前局域网网关是一台成蹊路由器，但其身份 ID 与此前绑定的家庭路由器不一致。"
+		card.Guidance = "若您确实更换了新路由器或执行过恢复出厂，管理员可点击「确认是我的路由器并重新绑定」更新家庭指纹；否则请勿直接访问高风控 AI 账号。"
+		card.Actions = []AntiRiskCardAction{
+			{
+				ID:       "rebind_home_router",
+				Label:    "确认是我的路由器并重新绑定",
+				Kind:     "rebind_home",
+				Style:    "primary",
+				Endpoint: "/api/roaming/rebind-home",
+			},
+			{
+				ID:    "recheck_alerts",
+				Label: "重新检测",
+				Kind:  "recheck",
+				Style: "soft",
+			},
+			{
+				ID:      "open_roaming",
+				Label:   "查看随身成蹊状态",
+				Kind:    "jump",
+				Style:   "soft",
+				JumpURL: "#popoverRoamingCard",
+			},
+		}
+
+	default:
+		card.Severity = "critical"
+		card.Title = "检测到同网段外部网络撞车（非家庭成蹊路由器）"
+		card.RiskExplanation = reason + "。当前虽处于相同私网网段，但并非您绑定的家庭成蹊路由器，直接访问 AI 存在裸连风险。"
+		card.Guidance = "请勿在未连回家庭隧道时使用高风控 AI 账号，建议立即开启「随身成蹊」异地组网安全连回家庭路由器。"
+		card.Actions = []AntiRiskCardAction{
+			{
+				ID:    "enable_roaming_guard",
+				Label: "立即开启随身成蹊护航",
+				Kind:  "enable_roaming",
+				Style: "primary",
+			},
+			{
+				ID:    "recheck_alerts",
+				Label: "重新检测",
+				Kind:  "recheck",
+				Style: "soft",
+			},
+			{
+				ID:      "open_roaming",
+				Label:   "查看随身成蹊状态",
+				Kind:    "jump",
+				Style:   "soft",
+				JumpURL: "#popoverRoamingCard",
+			},
+		}
+	}
+
+	return card
 }

@@ -148,6 +148,13 @@ const panelScriptHTML = `<script>
       if (url === '#popoverRoamingCard') {
         state.roamingCardManualExpanded = true;
         updateRoamingCardVisibility();
+      } else if (url === '#pairDrawerCard') {
+        state.pairExpandedManual = true;
+        var pBox = $('pairDrawerCard');
+        if (pBox) pBox.className = 'pair-box';
+        var pToggle = $('btnTogglePairBox');
+        if (pToggle) pToggle.textContent = '收起';
+        discoverLanRoutersInto($('pairDiscoverRow'), $('pairRouterIpInput'), false);
       }
       var target = document.getElementById(url.slice(1));
       if (target && target.scrollIntoView) {
@@ -595,6 +602,12 @@ const panelScriptHTML = `<script>
         if (act.kind === 'recheck' || act.id === 'recheck_alerts') {
           var rcCls = act.style === 'primary' ? 'btn btn-xs btn-primary' : 'btn btn-xs';
           btns.push('<button type="button" class="' + rcCls + '" data-ar-recheck="1" data-ar-action-id="' + (actId || 'recheck_alerts') + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '重新检测') + '</button>');
+        } else if (act.kind === 'rebind_home') {
+          var rbCls = isSoft ? 'btn btn-xs' : 'btn btn-xs btn-primary';
+          btns.push('<button type="button" class="' + rbCls + '" data-ar-rebind-home="' + escHTML(act.endpoint || '/api/roaming/rebind-home') + '" data-ar-action-id="' + actId + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '确认是我的路由器并重新绑定') + '</button>');
+        } else if (act.kind === 'enable_roaming') {
+          var erCls = isSoft ? 'btn btn-xs' : 'btn btn-xs btn-primary';
+          btns.push('<button type="button" class="' + erCls + '" data-ar-enable-roaming="1" data-ar-action-id="' + actId + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '立即开启随身成蹊护航') + '</button>');
         } else if (act.kind === 'repair' && act.endpoint) {
           var repCls = isSoft ? 'btn btn-xs' : 'btn btn-xs btn-primary';
           btns.push('<button type="button" class="' + repCls + '" data-ar-repair="' + escHTML(act.endpoint) + '" data-ar-action-id="' + actId + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '一键修复') + '</button>');
@@ -790,6 +803,9 @@ const panelScriptHTML = `<script>
       } else {
         msg = snap.bus_detail || '当前未连接到成蹊路由器，请在下方完成配对或连接。';
       }
+      if (snap.paired && snap.lan_verified === false && snap.lan_mismatch_reason) {
+        btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-recheck="1" data-local-action="recheck_alerts" data-local-alert-id="local:lan_mismatch">重新检测</button>');
+      }
       btns.push('<button type="button" class="btn btn-xs" data-local-jump="' + escHTML(adminTarget) + '">前往路由器配置 ↗</button>');
     } else if (key === 'dns') {
       var servers = Array.isArray(conflicts.dns_servers) ? conflicts.dns_servers.join(', ') : '';
@@ -922,6 +938,7 @@ const panelScriptHTML = `<script>
 
   function renderRoaming(st) {
     if (!st) return;
+    state.roamingSnap = st;
     if (st.local_entry_url || st.unified_entry_url) {
       state.optimalAdminUrl = st.local_entry_url || st.unified_entry_url;
     } else {
@@ -2015,7 +2032,7 @@ const panelScriptHTML = `<script>
     });
   }
 
-  async function runRoamingServiceAction(action, triggerBtn, busyLabel, restoreLabel) {
+  async function runRoamingServiceAction(action, triggerBtn, busyLabel, restoreLabel, hintElOverride) {
     if (state.roamingSvcBusy) return false;
     state.roamingSvcBusy = true;
     var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('chkSettingsRoamingAuto'), $('btnAwayAIEnable')];
@@ -2027,7 +2044,7 @@ const panelScriptHTML = `<script>
     var waitHint = action === 'uninstall'
       ? '请在系统管理员授权弹窗中点「是」，正在停用并卸载护航服务...'
       : '请在系统管理员授权弹窗中点「是」，正在自动开启护航服务...';
-    var hintEl = state.activeTab === 'settings' ? $('settingsHint') : $('ucHintText');
+    var hintEl = hintElOverride || (state.activeTab === 'settings' ? $('settingsHint') : $('ucHintText'));
     setHint(hintEl, waitHint, '');
     var scheduledRefresh = false;
     var succeeded = false;
@@ -3263,9 +3280,16 @@ const panelScriptHTML = `<script>
       var recheckBtn = ev.target.closest('[data-ar-recheck]');
       if (recheckBtn) {
         var rcAlertId = recheckBtn.getAttribute('data-ar-alert-id') || '';
+        var origRcLabel = recheckBtn.textContent;
         recheckBtn.disabled = true;
+        recheckBtn.textContent = '检测中...';
         try {
-          await refreshSecurityAndRepair();
+          if (rcAlertId === 'local:lan_mismatch') {
+            await apiJSON('/api/roaming/status?refresh=1');
+            await refreshAll(true);
+          } else {
+            await refreshSecurityAndRepair();
+          }
           var rcAlerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
           var rcStillExists = rcAlertId && rcAlerts.some(function (a) { return a && a.id === rcAlertId; });
           if (!rcStillExists) {
@@ -3280,7 +3304,94 @@ const panelScriptHTML = `<script>
         } catch (e) {
           setHint($('antiRiskHint'), '复检失败：' + e.message, 'err');
         } finally {
+          recheckBtn.textContent = origRcLabel;
           recheckBtn.disabled = false;
+        }
+        return;
+      }
+      var rebindBtn = ev.target.closest('[data-ar-rebind-home]');
+      if (rebindBtn) {
+        var rbEp = rebindBtn.getAttribute('data-ar-rebind-home') || '/api/roaming/rebind-home';
+        var rbAlertId = rebindBtn.getAttribute('data-ar-alert-id') || 'local:lan_mismatch';
+        if (!window.confirm('确认当前连接的局域网网关是您的成蹊路由器吗？\n\n确认后将从当前路由器重新同步网关身份 ID 与 MAC 指纹，并立即重新核验以解除熔断保护。')) {
+          return;
+        }
+        var origRbLabel = rebindBtn.textContent;
+        rebindBtn.disabled = true;
+        rebindBtn.textContent = '绑定中...';
+        try {
+          var rbRes = await apiJSON(rbEp, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ confirm: true })
+          });
+          if (rbRes.ok) {
+            if (rbRes.data && rbRes.data.alerts) renderAntiRiskAlerts(rbRes.data.alerts);
+            if (rbRes.data && rbRes.data.status) renderStatus(rbRes.data.status);
+            if (rbRes.data && rbRes.data.guard) renderRoamingGuard(rbRes.data.guard);
+            await refreshAll(true);
+            var rbAlerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
+            var rbStill = rbAlerts.some(function (a) { return a && a.id === rbAlertId; });
+            var rbMsg = (rbRes.data && rbRes.data.message) || '已重新绑定当前成蹊路由器并完成内网核验';
+            if (!rbStill && rbAlerts.length === 0) {
+              setHint($('localStatusHint'), rbMsg, 'ok');
+            } else {
+              setHint($('antiRiskHint'), rbMsg, rbStill ? 'warn' : 'ok');
+            }
+          } else {
+            setHint($('antiRiskHint'), (rbRes.data && rbRes.data.error) || '重新绑定失败', 'err');
+          }
+        } catch (e) {
+          setHint($('antiRiskHint'), '重新绑定失败：' + e.message, 'err');
+        } finally {
+          rebindBtn.textContent = origRbLabel;
+          rebindBtn.disabled = false;
+        }
+        return;
+      }
+      var enableRoamBtn = ev.target.closest('[data-ar-enable-roaming]');
+      if (enableRoamBtn) {
+        var origErLabel = enableRoamBtn.textContent;
+        var rSnap = state.roamingSnap || null;
+        if (rSnap && rSnap.service_installed) {
+          enableRoamBtn.disabled = true;
+          enableRoamBtn.textContent = '开启中...';
+          try {
+            if (!rSnap.tun_mode_enabled) {
+              await apiJSON('/api/roaming-service/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: true })
+              });
+            }
+            var retryRes = await apiJSON('/api/roaming-service/retry', { method: 'POST' });
+            await refreshAll(true);
+            if (retryRes.ok) {
+              setHint($('antiRiskHint'), (retryRes.data && retryRes.data.message) || '已触发随身成蹊护航连回家庭路由器', 'ok');
+            } else {
+              setHint($('antiRiskHint'), (retryRes.data && retryRes.data.error) || '开启随身成蹊护航失败', 'err');
+            }
+          } catch (e) {
+            setHint($('antiRiskHint'), '开启随身成蹊护航失败：' + e.message, 'err');
+          } finally {
+            enableRoamBtn.textContent = origErLabel;
+            enableRoamBtn.disabled = false;
+          }
+        } else if (rSnap && rSnap.easytier_configured) {
+          await runRoamingServiceAction('install', enableRoamBtn, '开启中...', origErLabel, $('antiRiskHint'));
+          await refreshAll(true);
+        } else {
+          handleSafeJump('#popoverRoamingCard');
+          var ucDrawer = $('ucCodeDrawer');
+          var ucBtn = $('btnToggleUcDrawer');
+          if (ucDrawer && ucDrawer.classList.contains('hidden')) {
+            state.ucDrawerExpanded = true;
+            ucDrawer.className = 'pair-box';
+            if (ucBtn) ucBtn.textContent = '收起接入码';
+          }
+          var ucInput = $('ucCodeInput');
+          if (ucInput) ucInput.focus();
+          setHint($('ucHintText'), '请粘贴管理员提供的随身成蹊接入码以开启异地护航', '');
         }
         return;
       }
@@ -3346,7 +3457,12 @@ const panelScriptHTML = `<script>
         var lrcAlertId = localRecheckBtn.getAttribute('data-local-alert-id') || '';
         localRecheckBtn.disabled = true;
         try {
-          await refreshSecurityAndRepair();
+          if (lrcAlertId === 'local:lan_mismatch') {
+            await apiJSON('/api/roaming/status?refresh=1');
+            await refreshAll(true);
+          } else {
+            await refreshSecurityAndRepair();
+          }
           var lrcAlerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
           var lrcStill = lrcAlertId && lrcAlerts.some(function (a) { return a && a.id === lrcAlertId; });
           if (!lrcStill) {
@@ -4108,6 +4224,57 @@ const panelScriptHTML = `<script>
   var openAIBtn = $('btnOpenAIDrawer');
   if (openAIBtn) {
     openAIBtn.addEventListener('click', function () { openAIDrawer(''); });
+  }
+  function formatJointDiagTimestamp(d) {
+    function pad2(n) { return (n < 10 ? '0' : '') + n; }
+    return d.getFullYear()
+      + pad2(d.getMonth() + 1)
+      + pad2(d.getDate())
+      + '-'
+      + pad2(d.getHours())
+      + pad2(d.getMinutes())
+      + pad2(d.getSeconds());
+  }
+  var exportJointDiagBtn = $('btnExportJointDiag');
+  if (exportJointDiagBtn) {
+    exportJointDiagBtn.addEventListener('click', async function () {
+      var btn = this;
+      btn.disabled = true;
+      btn.textContent = '正在导出联合排障包...';
+      setHint($('localStatusHint'), '正在采集电脑与路由器脱敏诊断信息...', '');
+      try {
+        var resp = await fetch('/api/joint-diag', { cache: 'no-store' });
+        var rawText = await resp.text();
+        if (!resp.ok) {
+          throw new Error('HTTP ' + resp.status);
+        }
+        var parsed = null;
+        try { parsed = JSON.parse(rawText); } catch (_) { parsed = null; }
+        if (!parsed || !parsed.format) {
+          throw new Error('诊断包格式异常');
+        }
+        var fileName = 'cairn-joint-diag-' + formatJointDiagTimestamp(new Date()) + '.json';
+        var blob = new Blob([rawText], { type: 'application/json;charset=utf-8' });
+        var dlUrl = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = dlUrl;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function () { URL.revokeObjectURL(dlUrl); }, 1000);
+        if (parsed && parsed.router_error) {
+          setHint($('localStatusHint'), '已导出本机排障包（路由器暂不可达，已脱敏，可直接发给客服排查）', 'ok');
+        } else {
+          setHint($('localStatusHint'), '已导出联合排障包（已脱敏，可直接发给客服排查）', 'ok');
+        }
+      } catch (e) {
+        setHint($('localStatusHint'), '导出联合排障包失败：' + (e && e.message ? e.message : '未知错误'), 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '导出联合排障包（电脑+路由器）';
+      }
+    });
   }
   var closeAIBtn = $('btnCloseAIDrawer');
   if (closeAIBtn) {

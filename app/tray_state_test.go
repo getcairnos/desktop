@@ -18,10 +18,10 @@ func TestComputeTrayVisualState_AllOnlineAndOfflineModes(t *testing.T) {
 		if !st.Connected {
 			t.Fatalf("expected Connected=true for direct LAN bus connection")
 		}
-		if !strings.Contains(st.StatusLine, "已连接成蹊路由器 (192.168.101.1)") {
+		if st.StatusLine != "● 已连接 · 局域网直连" {
 			t.Fatalf("unexpected StatusLine: %q", st.StatusLine)
 		}
-		if !strings.Contains(st.Tooltip, "已连接 (192.168.101.1)") {
+		if !strings.Contains(st.Tooltip, "已连接 (192.168.101.1)") || !strings.Contains(st.Tooltip, FormatAppVersionDisplay()) {
 			t.Fatalf("unexpected Tooltip: %q", st.Tooltip)
 		}
 	})
@@ -36,7 +36,7 @@ func TestComputeTrayVisualState_AllOnlineAndOfflineModes(t *testing.T) {
 		if !st.Connected {
 			t.Fatalf("expected Connected=true when zero-driver roaming tunnel is connected")
 		}
-		if !strings.Contains(st.StatusLine, "回家漫游已连通") {
+		if !strings.Contains(st.StatusLine, "漫游已连通") {
 			t.Fatalf("unexpected StatusLine: %q", st.StatusLine)
 		}
 		if !strings.Contains(st.Tooltip, "回家漫游已连通") {
@@ -81,7 +81,7 @@ func TestComputeTrayVisualState_AllOnlineAndOfflineModes(t *testing.T) {
 		if st.Connected || st.Pairing {
 			t.Fatalf("expected grey offline (Connected=false, Pairing=false), got Connected=%v Pairing=%v", st.Connected, st.Pairing)
 		}
-		if !strings.Contains(st.StatusLine, "未连接成蹊路由器") {
+		if st.StatusLine != "○ 未连接" {
 			t.Fatalf("unexpected StatusLine: %q", st.StatusLine)
 		}
 		if !strings.Contains(st.Tooltip, "未连接") {
@@ -108,7 +108,7 @@ func TestComputeTrayVisualState_AllOnlineAndOfflineModes(t *testing.T) {
 		if !st.Alert || st.Connected || st.Pairing {
 			t.Fatalf("expected red alert (Alert=true, Connected=false, Pairing=false), got Alert=%v Connected=%v Pairing=%v", st.Alert, st.Connected, st.Pairing)
 		}
-		if !strings.Contains(st.StatusLine, "断链熔断保护中") {
+		if st.StatusLine != "● 熔断保护中" {
 			t.Fatalf("unexpected StatusLine: %q", st.StatusLine)
 		}
 	})
@@ -285,5 +285,42 @@ func TestTrayP14A_SavedRoutersSplitModeAndQuickDiag(t *testing.T) {
 	})
 	if !strings.Contains(balloon, "存在提醒") || !strings.Contains(balloon, "CRND-20261219-AB12CD") {
 		t.Fatalf("unexpected quick diag balloon: %q", balloon)
+	}
+}
+
+func TestTrayContextMenuLabelsCompact(t *testing.T) {
+	states := []TrayVisualStateInput{
+		{BusState: BusStateDisconnected, RouterIP: "192.168.101.1"},
+		{BusState: BusStateConnected, RouterIP: "192.168.101.1"},
+		{BusState: BusStateConnected, RouterIP: "192.168.101.1", RoamingTunnelConnected: true},
+		{BusState: BusStateDisconnected, RouterIP: "192.168.101.1", RoamingTunActive: true, RoamingTunnelMode: RoamingTunnelModeEasyTierTun},
+		{BusState: BusStateDisconnected, RouterIP: "192.168.101.1", RoamingTunnelConnected: true},
+		{BusState: BusStateDisconnected, RouterIP: "192.168.101.1", RoamingFailClosed: true},
+		{BusState: BusStateConnecting, RouterIP: "192.168.101.1"},
+		{BusState: BusStateAuthExpired, RouterIP: "192.168.101.1"},
+		{Pairing: true, RouterIP: "192.168.101.1"},
+		{BusState: BusStateDisconnected, RouterIP: "192.168.101.1", RoamingTunnelMode: RoamingTunnelModeConnecting},
+	}
+
+	ver := FormatAppVersionDisplay()
+	for i, in := range states {
+		st := ComputeTrayVisualState(in)
+		header := formatTrayStatusHeader(st)
+		if strings.Contains(header, "192.168.101.1") {
+			t.Fatalf("case %d: top tray status header must not contain router IP: %q", i, header)
+		}
+		if ver != "" && strings.Contains(header, ver) {
+			t.Fatalf("case %d: top tray status header must not contain version tag: %q", i, header)
+		}
+		if len([]rune(header)) > 16 {
+			t.Fatalf("case %d: top tray status header too wide (%d runes): %q", i, len([]rune(header)), header)
+		}
+		if ver != "" && !strings.Contains(st.Tooltip, ver) {
+			t.Fatalf("case %d: hover tooltip should preserve version %q, got %q", i, ver, st.Tooltip)
+		}
+	}
+
+	if lbl := formatTrayOpenRouterLabel(); lbl != "打开路由器后台" {
+		t.Fatalf("expected compact open router label %q, got %q", "打开路由器后台", lbl)
 	}
 }

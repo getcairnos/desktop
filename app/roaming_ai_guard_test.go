@@ -472,7 +472,7 @@ func TestHelperSettingsSplitModeAndWebPanelGuardAPI(t *testing.T) {
 		BusState:          BusStateDisconnected,
 		RoamingFailClosed: true,
 	})
-	if !strings.Contains(tv.StatusLine, "断链熔断") || !strings.Contains(tv.Tooltip, "断链熔断") {
+	if !strings.Contains(tv.StatusLine, "熔断保护") || !strings.Contains(tv.Tooltip, "断链熔断") {
 		t.Fatalf("expected Fail-Closed alert in tray state, got %+v", tv)
 	}
 

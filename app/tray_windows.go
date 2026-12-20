@@ -409,6 +409,21 @@ func resolveTrayRouterMenuCmd(cmd uintptr, routers []TrayRouterItem) (TrayRouter
 	return routers[idx], true
 }
 
+func formatTrayStatusHeader(st TrayVisualState) string {
+	header := strings.TrimSpace(st.StatusLine)
+	if header == "" {
+		if st.Connected {
+			return "● 已连接"
+		}
+		return "○ 未连接"
+	}
+	return header
+}
+
+func formatTrayOpenRouterLabel() string {
+	return "打开路由器后台"
+}
+
 func (t *TrayManager) showContextMenu() {
 	st := t.cb.GetVisualState()
 	hMenu, _, _ := procCreatePopupMenu.Call()
@@ -417,21 +432,13 @@ func (t *TrayManager) showContextMenu() {
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	statusHeader := st.StatusLine
-	if !st.Connected && strings.HasPrefix(statusHeader, "○ 未连接成蹊路由器") {
-		statusHeader = "○ 未连接成蹊路由器"
-	}
-	verLabel := FormatAppVersionDisplay()
-	if verLabel != "" && !strings.Contains(statusHeader, verLabel) {
-		statusHeader = statusHeader + " · " + verLabel
-	}
-	appendMenuItem(hMenu, mfString|mfGrayed|mfDisabled, 0, statusHeader)
+	appendMenuItem(hMenu, mfString|mfGrayed|mfDisabled, 0, formatTrayStatusHeader(st))
 	appendMenuItem(hMenu, mfSeparator, 0, "")
 	appendMenuItem(hMenu, mfString, menuIDOpenPanel, "打开主面板")
 	appendMenuItem(hMenu, mfString, menuIDOpenAIDrawer, "AI 诊断")
 	appendMenuItem(hMenu, mfString, menuIDQuickDiag, "一键本机体检")
 	if !st.Connected {
-		appendMenuItem(hMenu, mfString, menuIDQuickPair, "一键连接成蹊路由器")
+		appendMenuItem(hMenu, mfString, menuIDQuickPair, "一键连接路由器")
 	}
 
 	shownRouters := st.SavedRouters
@@ -490,6 +497,11 @@ func (t *TrayManager) showContextMenu() {
 		appendMenuItem(hMoreMenu, mfString, menuIDEnvOverseasStd, "对齐海外标准环境（同步时区·保中文）")
 		appendMenuItem(hMoreMenu, mfString, menuIDEnvOverseasDeep, "对齐海外深度环境（同步时区+系统语言）")
 
+		if verLabel := FormatAppVersionDisplay(); verLabel != "" {
+			appendMenuItem(hMoreMenu, mfSeparator, 0, "")
+			appendMenuItem(hMoreMenu, mfString|mfGrayed|mfDisabled, 0, "版本 "+verLabel)
+		}
+
 		appendMenuItem(hMenu, mfSeparator, 0, "")
 		appendMenuItem(hMenu, mfString|mfPopup, hMoreMenu, "更多工具")
 	}
@@ -502,11 +514,7 @@ func (t *TrayManager) showContextMenu() {
 	}
 	appendMenuItem(hMenu, autoFlags, menuIDAutoStart, "开机自动启动")
 
-	routerLabel := "打开路由器管理后台"
-	if st.RouterIP != "" {
-		routerLabel = "打开路由器管理后台 (" + st.RouterIP + ")"
-	}
-	appendMenuItem(hMenu, mfString, menuIDOpenRouter, routerLabel)
+	appendMenuItem(hMenu, mfString, menuIDOpenRouter, formatTrayOpenRouterLabel())
 	appendMenuItem(hMenu, mfString, menuIDExit, "退出")
 
 	var pt winPoint

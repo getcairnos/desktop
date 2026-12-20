@@ -59,6 +59,72 @@ func (wp *WebPanelServer) handleRoamingStatus(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, wp.app.GetRoamingStatus(ctx, refresh))
 }
 
+func (wp *WebPanelServer) handleRoamingRebindHome(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
+	}
+	_, _, creds := wp.app.getRouterConnSnapshot()
+	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"ok":    false,
+			"error": "尚未配对成蹊路由器，请先完成配对",
+		})
+		return
+	}
+	if !creds.EffectiveCanWrite() {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"code":  "FORBIDDEN_READONLY",
+			"error": readOnlyForbiddenMsg,
+		})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
+	var req struct {
+		Confirm *bool `json:"confirm"`
+	}
+	if r.ContentLength != 0 {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Confirm != nil && !*req.Confirm {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "必须经管理员确认后才允许重新绑定家庭路由器指纹",
+			})
+			return
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	st, err := wp.app.RebindHomeRouter(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":             false,
+			"error":          err.Error(),
+			"roaming_status": st,
+			"alerts":         wp.app.GetAntiRiskAlerts(),
+		})
+		return
+	}
+	msg := "已重新绑定当前成蹊路由器身份并完成内网核验。"
+	if !st.LANVerified && strings.TrimSpace(st.LANMismatchReason) != "" {
+		msg = "已更新家庭路由器档案，但当前内网核验仍未通过：" + st.LANMismatchReason
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"message":        msg,
+		"roaming_status": st,
+		"guard":          wp.app.GetRoamingGuardStatus(),
+		"alerts":         wp.app.GetAntiRiskAlerts(),
+		"status":         wp.app.StatusSnapshot(),
+	})
+}
+
 func (wp *WebPanelServer) handleRoamingGuardStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})

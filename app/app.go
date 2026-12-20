@@ -187,6 +187,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.IsNotificationsMuted,
 		a.onFeedBalloon,
 	)
+	a.roaming.SetHostID(a.clientID)
 	a.roamingTunnel = NewRoamingTunnelManager(
 		a.roamingAutoTunnel,
 		a.roamingProxyPort,
@@ -798,7 +799,12 @@ func (a *AppController) onBusStateChanged(st BusState, detail string) {
 		a.pairMessage = ""
 	}
 	tray := a.tray
+	roaming := a.roaming
 	a.mu.Unlock()
+
+	if st == BusStateConnected && prev != BusStateConnected && roaming != nil {
+		roaming.ProbeNow()
+	}
 
 	if tray == nil {
 		return
@@ -1880,6 +1886,21 @@ func (a *AppController) GetRoamingStatus(ctx context.Context, refresh bool) Roam
 		}
 	}
 	return st
+}
+
+// RebindHomeRouter re-fetches /api/ai-butler/roaming-profile from the currently connected Cairn router,
+// updates the bound home_profile (gateway_id / gateway_mac), and immediately runs a fresh LAN verification
+// so ROAMING_FAIL_CLOSED clears right away.
+func (a *AppController) RebindHomeRouter(ctx context.Context) (RoamingStatus, error) {
+	if a.roaming == nil {
+		return RoamingStatus{}, fmt.Errorf("随身成蹊守护模块未初始化")
+	}
+	if err := a.roaming.RebindHomeProfile(ctx); err != nil {
+		return a.GetRoamingStatus(ctx, false), err
+	}
+	st := a.GetRoamingStatus(ctx, true)
+	a.requestTrayRefresh()
+	return st, nil
 }
 
 func (a *AppController) GetRoamingTunnelStatus() RoamingTunnelStatus {

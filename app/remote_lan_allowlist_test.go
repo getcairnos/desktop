@@ -107,7 +107,7 @@ func TestRemoteLan_AllowedServicesDefensiveFilterAndLaunchGuard(t *testing.T) {
 
 func TestWebPanelV140_HTMLAndScriptFeaturesSmoke(t *testing.T) {
 	for _, token := range []string{
-		`id="helperVersionPill">v1.5.2<`,
+		`id="helperVersionPill">v1.5.3<`,
 		`id="btnPairCaptureQR"`,
 		`id="btnPairPickQR"`,
 		`id="rlAllowedServicesPill"`,

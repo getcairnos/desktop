@@ -594,6 +594,7 @@ type RoamingGuardManager struct {
 	lifecycleMu        sync.Mutex
 	mu                 sync.Mutex
 	cachePath          string
+	hostID             string
 	checkInterval      time.Duration
 	getRouterConn      func() (routerIP string, routerPort int, creds *PairingCache)
 	getMute            func() bool
@@ -678,6 +679,13 @@ func defaultRoamingNetSnapshot() ([]string, []string) {
 		}
 	}
 	return snap.DefaultGateways, tunNames
+}
+
+// SetHostID configures the local host identifier sent via X-Cairn-Host-ID on router identity probes.
+func (m *RoamingGuardManager) SetHostID(id string) {
+	m.mu.Lock()
+	m.hostID = strings.TrimSpace(id)
+	m.mu.Unlock()
 }
 
 // ProbeNow wakes up the background RoamingGuardManager loop immediately (non-blocking)
@@ -852,6 +860,79 @@ func (m *RoamingGuardManager) SetHomeProfile(prof RoamingHomeProfile) error {
 	return nil
 }
 
+// RebindHomeProfile re-fetches /api/ai-butler/roaming-profile from the currently connected Cairn router,
+// replaces the bound home_profile (including gateway_id and gateway_mac), and persists it to disk.
+func (m *RoamingGuardManager) RebindHomeProfile(ctx context.Context) error {
+	routerIP, routerPort := DefaultRouterIP, DefaultRouterPort
+	var creds *PairingCache
+	if m.getRouterConn != nil {
+		routerIP, routerPort, creds = m.getRouterConn()
+	}
+	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
+		return fmt.Errorf("尚未配对成蹊路由器，无法重新绑定家庭网关指纹")
+	}
+	token := strings.TrimSpace(creds.McpToken)
+	homeIP := strings.TrimSpace(routerIP)
+	if homeIP == "" {
+		homeIP = DefaultRouterIP
+	}
+	homePort := routerPort
+	if homePort <= 0 {
+		homePort = DefaultRouterPort
+	}
+
+	m.mu.Lock()
+	rcOverride := m.clientOverride
+	arpLookupFn := m.arpLookupFn
+	hostID := m.hostID
+	m.mu.Unlock()
+
+	lanRC := rcOverride
+	if lanRC == nil {
+		lanRC = NewRouterClient(homeIP, homePort)
+	}
+
+	profURL := lanRC.baseURL() + "/api/ai-butler/roaming-profile"
+	parsed, _, _, err := lanRC.doJSON(ctx, http.MethodGet, profURL, token, nil, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("无法从当前路由器拉取家庭档案（%v）", err)
+	}
+	if len(parsed) == 0 {
+		return fmt.Errorf("当前路由器返回了空的家庭档案")
+	}
+
+	// Pass prev=nil so stale gateway_id / gateway_mac from the previous router are completely replaced.
+	newProf := ParseRouterRoamingProfile(parsed, homeIP, homePort, nil)
+
+	// Refresh gateway_mac from local ARP table if router profile did not include it.
+	var obsMAC string
+	if arpLookupFn != nil {
+		obsMAC = NormalizeMAC(arpLookupFn(homeIP))
+	} else if rcOverride == nil {
+		obsMAC = NormalizeMAC(LookupARPMACForIP(homeIP))
+	}
+	if newProf.GatewayMAC == "" && obsMAC != "" {
+		newProf.GatewayMAC = obsMAC
+	}
+
+	// Always verify cryptographic router identity via HMAC-SHA256 challenge BEFORE overwriting home_profile,
+	// so a spoofed same-subnet gateway returning 200 on /api/ai-butler/roaming-profile can never hijack or wipe binding.
+	att, ok, cid, chReason := probeRouterIdentityChallenge(ctx, lanRC, token, "", hostID, 4*time.Second)
+	if att && !ok {
+		return fmt.Errorf("当前网关未通过成蹊路由器 HMAC 身份核验，拒绝重新绑定（%s）", firstNonEmptyStr(strings.TrimSpace(chReason), "hmac_challenge_failed"))
+	}
+	if ok && strings.TrimSpace(cid) != "" {
+		newProf.GatewayID = strings.TrimSpace(cid)
+	} else if !att {
+		// Legacy firmware (404 on /api/pairing/router-identity): reject empty/non-Cairn payloads so we never wipe GatewayID.
+		if strings.TrimSpace(newProf.GatewayID) == "" && strings.TrimSpace(newProf.AnchorExitIP) == "" {
+			return fmt.Errorf("当前网关未返回有效的成蹊路由器身份档案，拒绝重新绑定")
+		}
+	}
+
+	return m.SetHomeProfile(newProf)
+}
+
 // NotifyZeroDriverTunnelConnected immediately upgrades the roaming guard state to roaming_tunnel_home
 // when the built-in EasyTier --no-tun tunnel connects while away from the office LAN.
 func (m *RoamingGuardManager) NotifyZeroDriverTunnelConnected(endpoint string, latencyMs int64) {
@@ -938,6 +1019,7 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 	onHomeLANEntered := m.onHomeLANEntered
 	arpLookupFn := m.arpLookupFn
 	arpWarmupFn := m.arpWarmupFn
+	hostID := m.hostID
 	m.mu.Unlock()
 
 	if lanProbeTimeout <= 0 {
@@ -1121,7 +1203,7 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 		if prevProf != nil {
 			expectedID = strings.TrimSpace(prevProf.GatewayID)
 		}
-		att, ok, cid, reason := probeRouterIdentityChallenge(ctx, lanRC, token, expectedID, lanProbeTimeout)
+		att, ok, cid, reason := probeRouterIdentityChallenge(ctx, lanRC, token, expectedID, hostID, lanProbeTimeout)
 		challengeAttempted = att
 		challengeOK = ok
 		challengeReason = reason
@@ -1247,10 +1329,12 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 	}
 
 	// Schedule a short, capped one-shot retry when CheckOnce finishes in a transitional
-	// state (0 valid gateways or home-LAN topology detected while LAN probe hasn't settled yet)
+	// state (0 valid gateways, home-LAN topology detected while LAN probe hasn't settled yet,
+	// or a transient router-identity challenge error while the router is restarting/upgrading)
 	// so we never stall waiting for the 10-minute keepalive ticker.
 	hasExplicitEmptyGateways := len(filterValidGateways(gateways)) == 0
-	isTransitional := hasPaired && (hasExplicitEmptyGateways || (homeLANTopo && !lanReach))
+	isTransientChallengeErr := lanReach && !effectiveLANReach && isTransientLANChallengeReason(lanFP.MismatchReason)
+	isTransitional := hasPaired && (hasExplicitEmptyGateways || (homeLANTopo && !lanReach) || isTransientChallengeErr)
 	m.mu.Lock()
 	if !isTransitional {
 		m.transitionRetryCount = 0
@@ -1348,15 +1432,33 @@ func (m *RoamingGuardManager) syncProfileFromClient(
 	return ParseRouterRoamingProfile(nil, homeIP, homePort, prev), supported
 }
 
+// isTransientLANChallengeReason reports whether a LAN verification failure is likely transient
+// (e.g. router restarting/upgrading or brief timeout) and warrants a bounded short retry.
+func isTransientLANChallengeReason(reason string) bool {
+	low := strings.ToLower(strings.TrimSpace(reason))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "hmac_challenge_error") ||
+		strings.HasPrefix(low, "hmac_challenge_empty_response") ||
+		strings.HasPrefix(low, "gateway_mac_unresolved") ||
+		strings.Contains(low, "deadline exceeded") ||
+		strings.Contains(low, "timeout")
+}
+
 // probeRouterIdentityChallenge requests GET /api/pairing/router-identity?nonce=<16-byte-hex>
-// with Authorization: Bearer <token> and verifies the router's HMAC-SHA256 challenge signature.
-// Legacy firmware returning HTTP 404 smoothly falls back to existing gateway_id verification;
+// with Authorization: Bearer <token> (and X-Cairn-Host-ID when available) and verifies the
+// router's HMAC-SHA256 challenge signature.
+// Legacy firmware returning HTTP 404 reports router_identity_unsupported without marking
+// challengeAttempted=true so unbound legacy routers still pass Factor 1+2, while bound routers
+// surface router_identity_unsupported instead of gateway_id_missing.
 // HTTP 200 with invalid HMAC or mismatched router_id is strictly rejected.
 func probeRouterIdentityChallenge(
 	ctx context.Context,
 	rc *RouterClient,
 	token string,
 	expectedRouterID string,
+	hostID string,
 	timeout time.Duration,
 ) (attempted bool, ok bool, observedRouterID string, reason string) {
 	if rc == nil || strings.TrimSpace(token) == "" {
@@ -1371,12 +1473,16 @@ func probeRouterIdentityChallenge(
 		timeout = DefaultRoamingLANProbeTimeout
 	}
 
+	var extraHeaders map[string]string
+	if hid := strings.TrimSpace(hostID); hid != "" {
+		extraHeaders = map[string]string{"X-Cairn-Host-ID": hid}
+	}
+
 	fullURL := rc.baseURL() + "/api/pairing/router-identity?nonce=" + url.QueryEscape(nonce)
-	parsed, _, _, err := rc.doJSON(ctx, http.MethodGet, fullURL, token, nil, timeout)
+	parsed, _, _, err := rc.doJSONWithHeaders(ctx, http.MethodGet, fullURL, token, nil, extraHeaders, timeout)
 	if err != nil {
 		if IsHTTPStatus(err, http.StatusNotFound) {
-			// Legacy firmware without /api/pairing/router-identity: fall back to strict Factor 1+2+3 (IP+MAC+gateway_id).
-			return false, false, "", ""
+			return false, false, "", "router_identity_unsupported: 当前成蹊路由器固件版本较旧，暂不支持网关身份校验接口（/api/pairing/router-identity 返回 404）"
 		}
 		if IsHTTPStatus(err, http.StatusUnauthorized) || IsHTTPStatus(err, http.StatusForbidden) {
 			return true, false, "", "hmac_challenge_unauthorized: 路由器拒绝身份挑战令牌，疑似非已配对路由器"

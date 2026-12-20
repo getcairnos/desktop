@@ -700,6 +700,13 @@ html[data-active-tab="settings"] .tab-pane[data-pane="settings"] {
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
 }
+.joint-diag-export-row {
+  margin-top: 6px;
+}
+.btn-joint-export {
+  width: 100%;
+  justify-content: center;
+}
 .doctor-result-box {
   margin-top: 8px;
   padding: 8px 10px;
