@@ -288,9 +288,13 @@ const panelBodyHTML = `<body>
             <span class="section-title">随身 AI 护航</span>
             <span class="pill" id="roamingStatePill">待命</span>
           </div>
-          <button type="button" class="btn btn-xs" id="btnToggleUcDrawer" title="向管理员获取接入码或 6 位配对码即可接入，无需路由器后台权限">+ 粘贴接入码</button>
+          <div class="section-head-actions">
+            <button type="button" class="btn btn-xs btn-primary hidden" id="btnSyncRoamingFromRouter" title="直接从已连接的成蹊路由器自动同步异地组网与随身护航配置，无需手动复制接入码">一键同步配置</button>
+            <button type="button" class="btn btn-xs" id="btnToggleUcDrawer" title="向管理员获取接入码或 6 位配对码即可接入，无需路由器后台权限">+ 粘贴接入码</button>
+          </div>
         </div>
-        <div class="roaming-card-tip" title="向管理员获取接入码或 6 位配对码即可接入，无需路由器后台权限">向管理员获取接入码或配对码即可接入，无需后台权限</div>
+        <div class="roaming-card-tip" title="已连入路由器可一键同步配置，或向管理员获取接入码接入">已连入路由器可一键同步配置，或粘贴接入码接入</div>
+        <div class="msg-hint" id="roamingSyncHint"></div>
 
         <!-- 已绑定异地组网节点时才紧凑展示，未绑定时隐藏不占屏 -->
         <div class="rl-bound-wrap hidden" id="popoverRemoteLanCard">

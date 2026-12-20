@@ -27,8 +27,9 @@ import (
 const (
 	DefaultEasyTierPublicPeer = "tcp://public.easytier.top:11010"
 
-	RoamingTunnelModeDirectLAN     = "direct_lan"
-	RoamingTunnelModeTunnel        = "tunnel"
+	RoamingTunnelModeDirectLAN      = "direct_lan"
+	RoamingTunnelModeExternalTunnel = "external_tunnel"
+	RoamingTunnelModeTunnel         = "tunnel"
 	RoamingTunnelModeEasyTierTun   = "easytier_tun"
 	RoamingTunnelModeConnecting    = "connecting"
 	RoamingTunnelModeMissingBinary = "missing_binary"
@@ -1219,7 +1220,7 @@ func (m *RoamingTunnelManager) OnRoamingStateChanged(st RoamingStatus, profWithS
 			} else {
 				target = m.resolveDirectTargetURL(prof, directOvr)
 			}
-			m.activeMode = RoamingTunnelModeDirectLAN
+			m.activeMode = RoamingTunnelModeExternalTunnel
 			m.activeTargetURL = target
 		}
 		m.updatedAt = time.Now().Format("15:04:05")
@@ -2231,7 +2232,7 @@ func (m *RoamingTunnelManager) serveUnifiedProxy(w http.ResponseWriter, r *http.
 	localPort := m.localProxyPort
 	m.mu.RUnlock()
 
-	if targetStr == "" || (mode != RoamingTunnelModeDirectLAN && mode != RoamingTunnelModeTunnel && mode != RoamingTunnelModeEasyTierTun) {
+	if targetStr == "" || (mode != RoamingTunnelModeDirectLAN && mode != RoamingTunnelModeExternalTunnel && mode != RoamingTunnelModeTunnel && mode != RoamingTunnelModeEasyTierTun) {
 		msg := "当前未连通路由器，请确认已连入局域网或开启随身 AI 护航。"
 		switch mode {
 		case RoamingTunnelModeConnecting:
@@ -2793,6 +2794,8 @@ func modeLabelForRoamingTunnel(mode string, binaryFound bool, packetDLLMissing b
 	switch mode {
 	case RoamingTunnelModeDirectLAN:
 		return "在公司 · 直连代理中"
+	case RoamingTunnelModeExternalTunnel:
+		return "外出漫游 · 外部隧道已连通"
 	case RoamingTunnelModeEasyTierTun:
 		return "外出漫游 · 原 IP 透明直连已连通"
 	case RoamingTunnelModeTunnel:

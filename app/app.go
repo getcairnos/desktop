@@ -49,10 +49,14 @@ type AppController struct {
 	creds            *PairingCache
 	busState         BusState
 	busDetail        string
-	pairing          bool
-	pairMessage      string
-	pairCancel       context.CancelFunc
-	lastSync         []McpClientSyncResult
+	pairing            bool
+	pairMessage        string
+	pairCancel         context.CancelFunc
+	pairGen            uint64
+	pairPendingReqID   string
+	pairPendingRouter  string
+	pairPendingExpires time.Time
+	lastSync           []McpClientSyncResult
 	lastToolCall     string
 	panelURL         string
 
@@ -116,9 +120,10 @@ type AppController struct {
 	panel             *WebPanelServer
 	releaseSingle     func()
 
-	// Optional test hooks for ApplyRoamingInviteCode / finishPairing / shutdown
+	// Optional test hooks for ApplyRoamingInviteCode / finishPairing / shutdown / pairing
 	roamingInviteDirectClientOvr *RouterClient
 	roamingInviteWaitTimeout     time.Duration
+	pairClientOvr                *RouterClient
 	syncMcpClientsFn             func(mcpURL, token, serverName string) []McpClientSyncResult
 	disarmRoamingSvcFn           func(ctx context.Context)
 
@@ -368,6 +373,12 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		}
 	}
 	a.roaming.onNetChange = func() {
+		if a.sentinel != nil {
+			a.sentinel.TriggerReconnect()
+		}
+		if a.compute != nil {
+			a.compute.TriggerHeartbeatNow()
+		}
 		if a.deviceEnv != nil {
 			a.deviceEnv.TriggerReport()
 		}
@@ -1364,9 +1375,27 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 	if strings.TrimSpace(targetIP) != "" {
 		a.routerIP = strings.TrimSpace(targetIP)
 	}
+	ip := a.routerIP
+	port := a.routerPort
+	targetKey := fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(ip)), port)
+	// Reuse existing in-flight or pending pairing request for the same router instead of stacking duplicates.
+	if a.pairing && a.pairPendingRouter == targetKey && (a.pairPendingReqID == "" || time.Now().Before(a.pairPendingExpires)) {
+		if a.pairPendingReqID != "" {
+			a.pairMessage = fmt.Sprintf("已有待审批的连接请求，正在等待管理员批准…（编号 %s）", a.pairPendingReqID)
+		} else {
+			a.pairMessage = "正在向路由器发起一键配对请求，请勿重复点击..."
+		}
+		a.mu.Unlock()
+		return nil
+	}
 	if a.pairCancel != nil {
 		a.pairCancel()
 	}
+	a.pairGen++
+	myGen := a.pairGen
+	a.pairPendingReqID = ""
+	a.pairPendingRouter = targetKey
+	a.pairPendingExpires = time.Time{}
 	if a.bgCtx == nil {
 		a.bgCtx, a.bgCancel = context.WithCancel(context.Background())
 	}
@@ -1374,33 +1403,55 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 	a.pairCancel = cancel
 	a.pairing = true
 	a.pairMessage = "正在向路由器发起一键配对请求..."
-	ip := a.routerIP
-	port := a.routerPort
 	cid := a.clientID
 	cname := a.clientName
 	tray := a.tray
+	pairOvr := a.pairClientOvr
 	a.mu.Unlock()
 
-	rc := NewRouterClient(ip, port)
+	rc := pairOvr
+	if rc == nil {
+		rc = NewRouterClient(ip, port)
+	}
 	reqID, imm, err := rc.CreatePairRequest(ctx, cid, cname)
 	if err != nil {
 		cancel()
+		var isCurrent bool
 		a.mu.Lock()
-		a.pairing = false
-		a.pairMessage = err.Error()
+		if a.pairGen == myGen {
+			isCurrent = true
+			a.pairing = false
+			a.pairMessage = err.Error()
+			a.pairPendingReqID = ""
+			a.pairPendingRouter = ""
+			a.pairPendingExpires = time.Time{}
+		}
 		a.mu.Unlock()
-		if tray != nil {
+		if isCurrent && tray != nil {
 			tray.RequestUpdate(AppNameCN+" · 发起配对失败", err.Error())
 		}
 		return err
 	}
 	if imm != nil {
 		cancel()
-		a.finishPairing(*imm)
+		a.mu.RLock()
+		stillCurrent := a.pairGen == myGen && ctx.Err() == nil
+		a.mu.RUnlock()
+		if stillCurrent {
+			a.finishPairing(*imm)
+		}
 		return nil
 	}
 
 	a.mu.Lock()
+	if a.pairGen != myGen || ctx.Err() != nil {
+		a.mu.Unlock()
+		cancel()
+		return nil
+	}
+	a.pairPendingReqID = reqID
+	a.pairPendingRouter = targetKey
+	a.pairPendingExpires = time.Now().Add(time.Duration(DefaultPairSec) * time.Second)
 	a.pairMessage = fmt.Sprintf("已发送接入申请，等待管理员批准…（编号 %s）", reqID)
 	a.mu.Unlock()
 
@@ -1411,29 +1462,51 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 	if !a.runAsync(func(_ context.Context) {
 		defer cancel()
 		creds, waitErr := rc.WaitWebApproval(ctx, reqID, 2*time.Second, time.Duration(DefaultPairSec)*time.Second, func(id, st string) {
+			var isCurrent bool
 			a.mu.Lock()
-			a.pairMessage = fmt.Sprintf("已发送接入申请，等待管理员批准…（编号 %s）", id)
+			if a.pairGen == myGen && a.pairPendingReqID == reqID {
+				isCurrent = true
+				a.pairMessage = fmt.Sprintf("已发送接入申请，等待管理员批准…（编号 %s）", id)
+			}
 			a.mu.Unlock()
-			if tray != nil {
+			if isCurrent && tray != nil {
 				tray.RequestUpdate("", "")
 			}
 		})
 		if waitErr != nil {
+			var isCurrent bool
 			a.mu.Lock()
-			a.pairing = false
-			a.pairMessage = waitErr.Error()
+			if a.pairGen == myGen && a.pairPendingReqID == reqID {
+				isCurrent = true
+				a.pairing = false
+				a.pairMessage = waitErr.Error()
+				a.pairPendingReqID = ""
+				a.pairPendingRouter = ""
+				a.pairPendingExpires = time.Time{}
+			}
 			a.mu.Unlock()
-			if tray != nil {
+			if isCurrent && tray != nil {
 				tray.RequestUpdate(AppNameCN+" · 配对未完成", waitErr.Error())
 			}
 			return
 		}
-		if ctx.Err() != nil {
+		a.mu.RLock()
+		stillCurrent := a.pairGen == myGen && ctx.Err() == nil
+		a.mu.RUnlock()
+		if !stillCurrent {
 			return
 		}
 		a.finishPairing(creds)
 	}) {
 		cancel()
+		a.mu.Lock()
+		if a.pairGen == myGen && a.pairPendingReqID == reqID {
+			a.pairing = false
+			a.pairPendingReqID = ""
+			a.pairPendingRouter = ""
+			a.pairPendingExpires = time.Time{}
+		}
+		a.mu.Unlock()
 	}
 
 	return nil
@@ -1483,6 +1556,9 @@ func (a *AppController) finishPairing(creds PairingCache) {
 	a.routerPort = creds.RouterPort
 	a.pairing = false
 	a.pairMessage = ""
+	a.pairPendingReqID = ""
+	a.pairPendingRouter = ""
+	a.pairPendingExpires = time.Time{}
 	a.lastSync = syncResults
 	a.savedRouters = UpsertSavedRouter(a.savedRouters, SavedRouterProfile{
 		RouterIP:   creds.RouterIP,
@@ -2111,6 +2187,41 @@ func (a *AppController) RebindHomeRouter(ctx context.Context) (RoamingStatus, er
 	return st, nil
 }
 
+// SyncRoamingConfigFromRouter pulls EasyTier roaming configuration directly from the paired
+// router's /api/ai-butler/roaming-profile endpoint, saves it securely (0600), enables
+// RoamingAutoTunnelEnabled by default, and refreshes roaming/tunnel status.
+func (a *AppController) SyncRoamingConfigFromRouter(ctx context.Context) (*SyncEasyTierConfigResult, RoamingStatus, RoamingTunnelStatus, error) {
+	if a.roaming == nil {
+		return nil, RoamingStatus{}, RoamingTunnelStatus{}, fmt.Errorf("随身 AI 护航模块未初始化")
+	}
+	res, err := a.roaming.SyncEasyTierConfigFromRouter(ctx)
+	if err != nil {
+		return nil, a.GetRoamingStatus(ctx, false), a.GetRoamingTunnelStatus(), err
+	}
+
+	a.mu.Lock()
+	a.roamingAutoTunnel = true
+	sPath := a.settingsPath
+	settings := a.currentSettingsLocked()
+	a.mu.Unlock()
+
+	if strings.TrimSpace(sPath) != "" {
+		_ = SaveHelperSettingsAt(sPath, settings)
+	}
+	if a.roamingTunnel != nil {
+		_ = a.roamingTunnel.Start()
+		autoOn := true
+		_ = a.roamingTunnel.ApplyConfig(&autoOn, nil)
+	}
+
+	st := a.GetRoamingStatus(ctx, true)
+	if a.roamingTunnel != nil {
+		a.roamingTunnel.OnRoamingStateChanged(st, a.roaming.HomeProfileWithSecret())
+	}
+	a.requestTrayRefresh()
+	return res, st, a.GetRoamingTunnelStatus(), nil
+}
+
 func (a *AppController) GetRoamingTunnelStatus() RoamingTunnelStatus {
 	if a.roamingTunnel == nil {
 		return RoamingTunnelStatus{}
@@ -2230,6 +2341,7 @@ func (a *AppController) GetLocalAIPoolStatus(ctx context.Context, rescan bool) L
 	a.mu.RLock()
 	customCopy := make([]CustomLocalAIEndpoint, len(a.customAIEndpoints))
 	copy(customCopy, a.customAIEndpoints)
+	busState := a.busState
 	a.mu.RUnlock()
 
 	var gwSt ComputeGatewayStatus
@@ -2293,12 +2405,16 @@ func (a *AppController) GetLocalAIPoolStatus(ctx context.Context, rescan bool) L
 	case bridgeSt.Draining:
 		mode = "draining_fallback"
 		modeLabel = "休眠回退轻量 API"
-	case bridgeSt.Authorized && gwSt.Running && activeCnt > 0:
+	case bridgeSt.Authorized && bridgeSt.Connected && busState == BusStateConnected && gwSt.Running && activeCnt > 0:
 		mode = "pc_cli_sharing"
 		modeLabel = "PC 订阅 CLI 共享中"
 	case activeCnt > 0:
 		mode = "local_ready"
-		modeLabel = fmt.Sprintf("本机 AI 池就绪（%d 个引擎）", activeCnt)
+		if bridgeSt.Authorized && (busState != BusStateConnected || !bridgeSt.Connected) {
+			modeLabel = fmt.Sprintf("本机就绪 · 已离网（%d 个引擎）", activeCnt)
+		} else {
+			modeLabel = fmt.Sprintf("本机 AI 池就绪（%d 个引擎）", activeCnt)
+		}
 	}
 
 	return LocalAIPoolStatus{

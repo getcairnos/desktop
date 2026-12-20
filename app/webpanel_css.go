@@ -454,6 +454,10 @@ html[data-active-tab="settings"] .tab-pane[data-pane="settings"] {
   gap: 6px;
   flex-shrink: 0;
 }
+.section-head-actions .btn-xs {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 /* Strict 22px Status Pills (ADR-016, subtle 1px tonal border) */
 .pill {
   display: inline-flex;

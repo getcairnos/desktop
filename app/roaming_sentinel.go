@@ -124,7 +124,7 @@ func (s *RoamingSentinel) Evaluate(in RoamingSentinelInput) RoamingSentinelStatu
 			CheckedAt:      checkedAt,
 		}
 
-	case in.LANVerified || in.RouterConnected:
+	case in.LANVerified:
 		st = RoamingSentinelStatus{
 			State:          RoamingSentinelStateProtectedLAN,
 			LeftHomeRouter: false,

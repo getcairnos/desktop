@@ -24,7 +24,7 @@ const (
 	RoamingStateRoamingExposed    = "roaming_exposed"
 
 	DefaultRoamingCheckInterval          = 18 * time.Second
-	DefaultRoamingEventKeepaliveInterval = 10 * time.Minute
+	DefaultRoamingEventKeepaliveInterval = 45 * time.Second
 	DefaultRoamingLANProbeTimeout        = 600 * time.Millisecond
 )
 
@@ -931,6 +931,176 @@ func (m *RoamingGuardManager) RebindHomeProfile(ctx context.Context) error {
 	}
 
 	return m.SetHomeProfile(newProf)
+}
+
+// RoamingSyncError represents a structured user-facing error from SyncEasyTierConfigFromRouter.
+type RoamingSyncError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *RoamingSyncError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// SyncEasyTierConfigResult is the sanitized white-box response returned after syncing
+// EasyTier roaming parameters from the paired router (never includes NetworkSecret).
+type SyncEasyTierConfigResult struct {
+	RouterName        string `json:"router_name"`
+	NetworkName       string `json:"network_name"`
+	RouterMeshIP      string `json:"router_mesh_ip"`
+	PeersCount        int    `json:"peers_count"`
+	EnableKCP         bool   `json:"enable_kcp"`
+	AutoTunnelEnabled bool   `json:"auto_tunnel_enabled"`
+	Message           string `json:"message"`
+}
+
+// SyncEasyTierConfigFromRouter explicitly fetches GET /api/ai-butler/roaming-profile from the
+// currently paired router, validates that EasyTier remote LAN is enabled, and persists the
+// roaming profile with 0600 permissions without ever exposing NetworkSecret in logs or results.
+func (m *RoamingGuardManager) SyncEasyTierConfigFromRouter(ctx context.Context) (*SyncEasyTierConfigResult, error) {
+	routerIP, routerPort := DefaultRouterIP, DefaultRouterPort
+	var creds *PairingCache
+	if m.getRouterConn != nil {
+		routerIP, routerPort, creds = m.getRouterConn()
+	}
+	if creds == nil || strings.TrimSpace(creds.McpToken) == "" {
+		return nil, &RoamingSyncError{
+			StatusCode: http.StatusUnauthorized,
+			Code:       "NOT_PAIRED",
+			Message:    "尚未连接成蹊路由器，请先完成配对后再一键同步配置",
+		}
+	}
+	token := strings.TrimSpace(creds.McpToken)
+	homeIP := strings.TrimSpace(routerIP)
+	if homeIP == "" {
+		homeIP = DefaultRouterIP
+	}
+	homePort := routerPort
+	if homePort <= 0 {
+		homePort = DefaultRouterPort
+	}
+
+	m.mu.Lock()
+	rcOverride := m.clientOverride
+	arpLookupFn := m.arpLookupFn
+	prevProf := cloneRoamingHomeProfile(m.homeProfile, false)
+	m.mu.Unlock()
+
+	rc := rcOverride
+	if rc == nil {
+		rc = NewRouterClientForCreds(*creds)
+	}
+
+	profURL := rc.baseURL() + "/api/ai-butler/roaming-profile"
+	parsed, _, status, err := rc.doJSON(ctx, http.MethodGet, profURL, token, nil, 6*time.Second)
+	if err != nil {
+		switch {
+		case status == http.StatusUnauthorized || status == http.StatusForbidden:
+			return nil, &RoamingSyncError{
+				StatusCode: status,
+				Code:       "AUTH_FAILED",
+				Message:    "路由器鉴权未通过，请重新配对或检查当前账号权限",
+			}
+		case status == http.StatusNotFound || status == http.StatusMethodNotAllowed:
+			return nil, &RoamingSyncError{
+				StatusCode: http.StatusBadGateway,
+				Code:       "UNSUPPORTED_FIRMWARE",
+				Message:    "当前路由器固件暂不支持自动同步随身护航配置，请升级固件或粘贴接入码",
+			}
+		default:
+			return nil, &RoamingSyncError{
+				StatusCode: http.StatusBadGateway,
+				Code:       "ROUTER_UNREACHABLE",
+				Message:    "无法连接路由器同步配置，请确认电脑已接入路由器局域网",
+			}
+		}
+	}
+	if len(parsed) == 0 {
+		return nil, &RoamingSyncError{
+			StatusCode: http.StatusBadGateway,
+			Code:       "EMPTY_PROFILE",
+			Message:    "路由器返回的配置为空，请稍后重试或粘贴接入码",
+		}
+	}
+
+	// Pass prev=nil so stale EasyTier/Mesh config from a previous router or disabled state is NEVER inherited.
+	newProf := ParseRouterRoamingProfile(parsed, homeIP, homePort, nil)
+	et := newProf.EasyTierRoaming
+	if et == nil || !et.Enabled || strings.TrimSpace(et.NetworkName) == "" || strings.TrimSpace(et.RouterMeshIP) == "" {
+		return nil, &RoamingSyncError{
+			StatusCode: http.StatusBadRequest,
+			Code:       "ROUTER_MESH_NOT_ENABLED",
+			Message:    "路由器尚未开启异地组网，请先在路由器后台开启",
+		}
+	}
+
+	// Preserve existing identity & anchor egress fields for the same router when omitted in a minimal response.
+	if prevProf != nil && strings.EqualFold(strings.TrimSpace(prevProf.HomeLANIP), strings.TrimSpace(newProf.HomeLANIP)) &&
+		(prevProf.GatewayID == "" || newProf.GatewayID == "" || strings.EqualFold(prevProf.GatewayID, newProf.GatewayID)) {
+		if newProf.GatewayID == "" {
+			newProf.GatewayID = prevProf.GatewayID
+		}
+		if newProf.GatewayMAC == "" {
+			newProf.GatewayMAC = prevProf.GatewayMAC
+		}
+		if newProf.LANCIDR == "" {
+			newProf.LANCIDR = prevProf.LANCIDR
+		}
+		if newProf.AnchorSlotID == "" {
+			newProf.AnchorSlotID = prevProf.AnchorSlotID
+		}
+		if newProf.AnchorSlotName == "" {
+			newProf.AnchorSlotName = prevProf.AnchorSlotName
+		}
+		if newProf.AnchorExitIP == "" {
+			newProf.AnchorExitIP = prevProf.AnchorExitIP
+		}
+		if newProf.AnchorCountryCode == "" {
+			newProf.AnchorCountryCode = prevProf.AnchorCountryCode
+		}
+		if newProf.AnchorCountry == "" {
+			newProf.AnchorCountry = prevProf.AnchorCountry
+		}
+		if newProf.AnchorIANATZ == "" {
+			newProf.AnchorIANATZ = prevProf.AnchorIANATZ
+		}
+		if !newProf.IsResidential && prevProf.IsResidential {
+			newProf.IsResidential = true
+		}
+	}
+
+	var obsMAC string
+	if arpLookupFn != nil {
+		obsMAC = NormalizeMAC(arpLookupFn(homeIP))
+	} else if rcOverride == nil {
+		obsMAC = NormalizeMAC(LookupARPMACForIP(homeIP))
+	}
+	if newProf.GatewayMAC == "" && obsMAC != "" {
+		newProf.GatewayMAC = obsMAC
+	}
+
+	if err := m.SetHomeProfile(newProf); err != nil {
+		return nil, &RoamingSyncError{
+			StatusCode: http.StatusInternalServerError,
+			Code:       "PERSIST_FAILED",
+			Message:    fmt.Sprintf("保存随身护航配置失败：%v", err),
+		}
+	}
+
+	return &SyncEasyTierConfigResult{
+		RouterName:        newProf.RouterName,
+		NetworkName:       et.NetworkName,
+		RouterMeshIP:      et.RouterMeshIP,
+		PeersCount:        len(et.Peers),
+		EnableKCP:         et.EnableKCP,
+		AutoTunnelEnabled: true,
+		Message:           fmt.Sprintf("已从路由器同步随身 AI 护航配置（网络：%s），无感自动漫游已就绪", et.NetworkName),
+	}, nil
 }
 
 // NotifyZeroDriverTunnelConnected immediately upgrades the roaming guard state to roaming_tunnel_home

@@ -549,6 +549,10 @@ const panelScriptHTML = `<script>
     if (toggleBtn) {
       toggleBtn.textContent = showPair ? '收起' : '切换/接入';
     }
+    var pairStartBtn = $('btnPairStart');
+    if (pairStartBtn && !pairStartBtn.disabled) {
+      pairStartBtn.textContent = snap.pairing ? '等待批准中...' : '请求连接';
+    }
 
     if (typeof snap.on_cairn_lan === 'boolean') {
       state.onCairnLan = snap.on_cairn_lan;
@@ -559,6 +563,7 @@ const panelScriptHTML = `<script>
     renderAwayAIPrompt(snap.away_ai_prompt || null);
     renderAntiBanGuard(snap.antiban_guard || null);
     updateRoamingCardVisibility();
+    updateRoamingSyncBtnVisibility();
 
     var chkAuto = $('chkAutoStart');
     if (chkAuto) chkAuto.checked = !!snap.auto_start;
@@ -1024,6 +1029,14 @@ const panelScriptHTML = `<script>
     }
   }
 
+  function updateRoamingSyncBtnVisibility() {
+    var btn = $('btnSyncRoamingFromRouter');
+    if (!btn) return;
+    var connected = !!(state.paired && state.statusSnap && state.statusSnap.bus_state === 'connected');
+    var configured = !!(state.roamingSnap && state.roamingSnap.easytier_configured);
+    btn.classList.toggle('hidden', !(connected && !configured));
+  }
+
   function renderRoaming(st) {
     if (!st) return;
     state.roamingSnap = st;
@@ -1040,14 +1053,15 @@ const panelScriptHTML = `<script>
       setPill(autoPill, roamingAutoActive ? '已开启' : '未开启', roamingAutoActive ? 'ok' : '');
     }
     state.roamingAuto = roamingAutoActive;
-    state.roamingConnected = !!(st.tunnel_connected || st.tun_active);
+    state.roamingConnected = !!(st.tunnel_connected || st.tun_active || st.mode === 'external_tunnel');
 
     var pill = $('roamingStatePill');
     var sub = $('roamingServiceSub');
     var isFullTun = !!(st.tun_active || st.mode === 'easytier_tun');
     var isDegradedNoTun = !isFullTun && !!(st.tun_degraded || st.mode === 'tunnel' || (st.tunnel_connected && !st.tun_active) || (st.tunnel_running && !st.tun_active && st.mode !== 'connecting'));
+    var isExternalTunnel = st.mode === 'external_tunnel';
     var isConnecting = st.mode === 'connecting';
-    var isHomeLan = !!(st.in_home_lan || st.mode === 'direct_lan' || st.roaming_state === 'at_home_lan');
+    var isHomeLan = st.roaming_state === 'at_home_lan';
     if (isHomeLan) {
       state.onCairnLan = true;
     } else if (st.roaming_state === 'roaming_exposed' || st.roaming_state === 'roaming_tunnel_home') {
@@ -1065,20 +1079,45 @@ const panelScriptHTML = `<script>
       sub.textContent = st.tun_fallback_error
         ? ('原 IP 透传 / 远程桌面暂不可用（' + st.tun_fallback_error + '）')
         : '原 IP 透传 / 远程桌面暂不可用，可点修复恢复';
+    } else if (isExternalTunnel) {
+      setPill(pill, '外部隧道已通', 'ok');
+      sub.textContent = st.last_error || '已通过外部组网隧道连回路由器，固定出口守护中';
     } else if (isConnecting) {
       setPill(pill, '连接中', 'warn');
       sub.textContent = st.service_status_text || '正在建立异地安全隧道...';
     } else if (isHomeLan) {
       setPill(pill, '局域网直连', 'ok');
-      sub.textContent = '当前位于家里局域网，离家后自动接管';
+      sub.textContent = st.easytier_configured
+        ? '当前位于路由器局域网，离网后自动接管漫游'
+        : '当前位于路由器局域网，可点「一键同步配置」备好离网护航';
+    } else if (st.mode === 'not_configured') {
+      setPill(pill, '未配置护航', 'warn');
+      sub.textContent = st.last_error || '路由器尚未开启或同步异地组网，可点「一键同步配置」或粘贴接入码';
+    } else if (st.mode === 'missing_binary') {
+      setPill(pill, '缺少漫游引擎', 'warn');
+      sub.textContent = st.last_error || (st.packet_dll_missing
+        ? '缺少 Packet.dll，请解压完整绿色包运行'
+        : '缺少 easytier-core.exe，请解压完整绿色包或在局域网下载引擎');
+    } else if (st.mode === 'unavailable') {
+      setPill(pill, '暂不可用', 'warn');
+      sub.textContent = st.last_error || '当前网络切换中或路由器暂不可达，稍后将自动重试';
+    } else if (st.mode === 'disabled') {
+      setPill(pill, '已关闭', '');
+      sub.textContent = st.last_error || '无感自动漫游已关闭，离网后不会自动回连';
     } else if (st.service_installed) {
       setPill(pill, st.tun_mode_enabled ? '待命' : '已关闭', '');
       sub.textContent = st.service_status_text || st.status_text || '出差护航服务已安装待命';
+    } else if (st.easytier_configured) {
+      setPill(pill, '已同步待命', 'ok');
+      sub.textContent = st.easytier_network_name
+        ? ('已同步组网「' + st.easytier_network_name + '」，离网后自动建立加密通道')
+        : '已同步路由器组网配置，离网后自动建立加密通道';
     } else {
       setPill(pill, '未配置接入码', '');
-      sub.textContent = '开启后离家自动建立加密通道连回家中路由器';
+      sub.textContent = st.last_error || '开启后离家自动建立加密通道连回家中路由器';
     }
     if (sub) sub.title = sub.textContent;
+    updateRoamingSyncBtnVisibility();
 
     var svcRow = $('roamingServiceActionRow');
     var svcBadge = $('roamingSvcStatusBadge');
@@ -1919,7 +1958,8 @@ const panelScriptHTML = `<script>
         body: JSON.stringify({ router_ip: ip })
       });
       if (res.ok) {
-        setHint($('pairHintText'), '连接请求已发起，请联系管理员在路由器端批准。', 'ok');
+        var pairMsg = (res.data && res.data.status && res.data.status.pair_message) || '连接请求已发起，请联系管理员在路由器端批准。';
+        setHint($('pairHintText'), pairMsg, 'ok');
         if (res.data.status) renderStatus(res.data.status);
       } else {
         setHint($('pairHintText'), res.data.error || '发起配对失败', 'err');
@@ -3259,6 +3299,42 @@ const panelScriptHTML = `<script>
     });
   }
   setActiveTab(document.documentElement.getAttribute('data-active-tab') || 'connect', false);
+
+  var syncRoamingBtn = $('btnSyncRoamingFromRouter');
+  if (syncRoamingBtn) {
+    syncRoamingBtn.addEventListener('click', async function () {
+      var btn = this;
+      var hintEl = $('roamingSyncHint');
+      btn.disabled = true;
+      var prevLabel = btn.textContent;
+      btn.textContent = '同步中...';
+      setHint(hintEl, '正在从已连接的路由器同步随身 AI 护航配置...', '');
+      try {
+        var res = await apiJSON('/api/roaming/sync-from-router', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        if (res.data && res.data.tunnel_status) {
+          renderRoaming(res.data.tunnel_status);
+        }
+        if (res.data && res.data.status) {
+          renderStatus(res.data.status);
+        }
+        if (res.ok) {
+          setHint(hintEl, (res.data && res.data.message) || '已从路由器同步随身 AI 护航配置，无感自动漫游已就绪', 'ok');
+        } else {
+          setHint(hintEl, (res.data && res.data.error) || '从路由器同步随身护航配置失败', 'err');
+        }
+      } catch (e) {
+        setHint(hintEl, '同步请求失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevLabel;
+        updateRoamingSyncBtnVisibility();
+      }
+    });
+  }
 
   var ucToggleBtn = $('btnToggleUcDrawer');
   if (ucToggleBtn) {

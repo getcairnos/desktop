@@ -125,6 +125,54 @@ func (wp *WebPanelServer) handleRoamingRebindHome(w http.ResponseWriter, r *http
 	})
 }
 
+func (wp *WebPanelServer) handleRoamingSyncFromRouter(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+
+	res, roamingSt, tunnelSt, err := wp.app.SyncRoamingConfigFromRouter(ctx)
+	if err != nil {
+		statusCode := http.StatusBadRequest
+		errCode := ""
+		var syncErr *RoamingSyncError
+		if errors.As(err, &syncErr) {
+			if syncErr.StatusCode >= 400 {
+				statusCode = syncErr.StatusCode
+			}
+			errCode = syncErr.Code
+		}
+		writeJSON(w, statusCode, map[string]any{
+			"ok":             false,
+			"code":           errCode,
+			"error":          err.Error(),
+			"roaming_status": roamingSt,
+			"tunnel_status":  tunnelSt,
+			"status":         wp.app.StatusSnapshot(),
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"message":             res.Message,
+		"router_name":         res.RouterName,
+		"network_name":        res.NetworkName,
+		"router_mesh_ip":      res.RouterMeshIP,
+		"peers_count":         res.PeersCount,
+		"enable_kcp":          res.EnableKCP,
+		"auto_tunnel_enabled": res.AutoTunnelEnabled,
+		"roaming_status":      roamingSt,
+		"tunnel_status":       tunnelSt,
+		"status":              wp.app.StatusSnapshot(),
+	})
+}
+
 func (wp *WebPanelServer) handleRoamingGuardStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})

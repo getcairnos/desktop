@@ -144,6 +144,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/quartet/l7-signal", wp.handleQuartetL7Signal)
 	mux.HandleFunc("/api/roaming/status", wp.handleRoamingStatus)
 	mux.HandleFunc("/api/roaming/rebind-home", wp.handleRoamingRebindHome)
+	mux.HandleFunc("/api/roaming/sync-from-router", wp.handleRoamingSyncFromRouter)
 	mux.HandleFunc("/api/roaming/guard/status", wp.handleRoamingGuardStatus)
 	mux.HandleFunc("/api/roaming/guard/config", wp.handleRoamingGuardConfig)
 	mux.HandleFunc("/api/roaming/away-prompt/dismiss", wp.handleRoamingAwayPromptDismiss)
