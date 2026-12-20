@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	setupAppVersion    = "1.5.0"
+	setupAppVersion    = "1.5.1"
 	setupAppNameCN     = "成蹊电脑助手安装程序"
 	setupTrayWndClass  = "CairnHelperTrayWnd"
 	setupWmCairnQuit   = 0x8000 + 4

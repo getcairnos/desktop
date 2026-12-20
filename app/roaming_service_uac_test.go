@@ -323,7 +323,7 @@ func TestStartupZeroDisturbanceAndConsistentPanelWindow(t *testing.T) {
 	if !strings.Contains(joined, "--window-position=") {
 		t.Fatalf("expected centered --window-position flag in panel browser args, got %v", args)
 	}
-	if !isPanelWindowTitle(AppNameCN) || !isPanelWindowTitle(AppNameCN+" - Microsoft Edge") || isPanelWindowTitle("Other Window") {
+	if !isPanelWindowTitle(AppNameCN) || isPanelWindowTitle(AppNameCN+" - Microsoft Edge") || isPanelWindowTitle(AppNameCN+" - Google Chrome") || isPanelWindowTitle("Other Window") {
 		t.Fatalf("unexpected isPanelWindowTitle matching behavior")
 	}
 }
