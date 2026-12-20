@@ -99,6 +99,10 @@ const panelBodyHTML = `<body>
           <div style="min-width:0;flex:1">
             <div class="router-name" id="routerDisplayName">成蹊路由器</div>
             <div class="router-sub" id="routerStatusSub">正在检测连接状态...</div>
+            <div class="guardian-summary-row hidden" id="guardianSummaryRow">
+              <span class="guardian-summary-text" id="guardianSummaryText"></span>
+              <span class="pill ok hidden" id="routerAiDlpPill" title="路由器已启用 AI 敏感信息脱敏防护">AI 脱敏</span>
+            </div>
           </div>
         </div>
 

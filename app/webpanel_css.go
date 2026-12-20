@@ -846,6 +846,25 @@ html[data-active-tab="settings"] .tab-pane[data-pane="settings"] {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.guardian-summary-row {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.guardian-summary-row.hidden {
+  display: none;
+}
+.guardian-summary-text {
+  font-size: var(--text-xs);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
 .pair-box {
   margin-top: 8px;
   padding-top: 8px;

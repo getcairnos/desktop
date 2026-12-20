@@ -53,6 +53,8 @@ type AppController struct {
 
 	sentinel       *ToolBusSentinel
 	feed           *DesktopFeedManager
+	handshakeMgr   *HandshakeManager
+	sseClient      *RouterSSEClient
 	deviceEnv      *DeviceEnvReporter
 	procCatalog    *ProcessCatalogManager
 	repair         *RepairManager
@@ -159,6 +161,42 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	a.sentinel = NewToolBusSentinel(a.clientID, a.clientName, a.onBusStateChanged, a.onBusInvocation)
 	a.sentinel.SetDispatcher(a.dispatchBusTool)
 	a.feed = NewDesktopFeedManager(a.IsNotificationsMuted, a.onFeedBalloon)
+	a.sseClient = NewRouterSSEClient(RouterSSECallbacks{
+		IsMuted:  a.IsNotificationsMuted,
+		OnNotify: a.onFeedBalloon,
+		OnEvent: func(ev RouterSSEEvent) {
+			evType := strings.ToLower(strings.TrimSpace(ev.Event))
+			if evType == "proxy.failover" || evType == "guard.alert" {
+				if a.feed != nil {
+					a.feed.TriggerRefresh()
+				}
+				a.requestTrayRefresh()
+			}
+		},
+		OnHandshakeInvalidate: func() {
+			if a.handshakeMgr != nil {
+				a.handshakeMgr.TriggerRefresh()
+			}
+		},
+	})
+	a.handshakeMgr = NewHandshakeManager(func(hs ClientHandshakeSnapshot, _ GuardianStatsSnapshot) {
+		a.mu.RLock()
+		var creds PairingCache
+		hasCreds := false
+		if a.creds != nil {
+			creds = *a.creds
+			hasCreds = true
+		}
+		shuttingDown := a.shuttingDown
+		a.mu.RUnlock()
+		if shuttingDown || !hasCreds {
+			return
+		}
+		if a.sseClient != nil {
+			a.sseClient.Sync(creds, hs)
+		}
+		a.requestTrayRefresh()
+	})
 	a.antiBan = NewAntiBanGuardManager()
 	a.compute = NewComputeBridgeManager(a.clientID, a.clientName, a.GetComputeConfig)
 	a.computeGateway = NewComputeGatewayServer(a.compute.EnginesSnapshot, a.compute.RecordExternalAudit)
@@ -241,6 +279,9 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		if a.feed != nil {
 			a.feed.TriggerRefresh()
 		}
+		if a.handshakeMgr != nil {
+			a.handshakeMgr.TriggerRefresh()
+		}
 	}
 	a.roaming.onNetChange = func() {
 		if a.deviceEnv != nil {
@@ -262,6 +303,9 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		if a.feed != nil {
 			a.feed.TriggerRefresh()
 		}
+		if a.handshakeMgr != nil {
+			a.handshakeMgr.TriggerRefresh()
+		}
 		if a.deviceEnv != nil {
 			a.deviceEnv.TriggerReport()
 		}
@@ -278,6 +322,12 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	a.roamingTunnel.SetOnStateChanged(a.requestTrayRefresh)
 	a.feed.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
 	a.feed.SetForegroundProvider(a.IsPanelForeground)
+	if a.handshakeMgr != nil {
+		a.handshakeMgr.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
+	}
+	if a.sseClient != nil {
+		a.sseClient.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
+	}
 	a.sentinel.SetBusBaseResolver(func() string {
 		if a.roamingTunnel == nil {
 			return ""
@@ -770,6 +820,9 @@ func (a *AppController) LoadCacheAndConnect() bool {
 
 	a.sentinel.Start(*cached, nil)
 	a.feed.Start(*cached, nil)
+	if a.handshakeMgr != nil {
+		a.handshakeMgr.Start(*cached, nil)
+	}
 	a.runAsync(func(ctx context.Context) { a.syncProcessCatalogWithContext(ctx) })
 	a.runAsync(func(ctx context.Context) { a.maybeAutoEnableComputeShareWithContext(ctx) })
 	a.compute.Start(*cached, nil)
@@ -928,9 +981,12 @@ type StatusSnapshot struct {
 	LANMismatchReason string                `json:"lan_mismatch_reason,omitempty"`
 	OnCairnLAN        bool                  `json:"on_cairn_lan"`
 	RoamingAuto       bool                  `json:"roaming_auto"`
-	AwayAIPrompt      AwayAIPromptStatus    `json:"away_ai_prompt"`
-	AntiBanGuard      AntiBanGuardStatus    `json:"antiban_guard"`
-	LastToolCall      string                `json:"last_tool_call"`
+	AwayAIPrompt      AwayAIPromptStatus      `json:"away_ai_prompt"`
+	AntiBanGuard      AntiBanGuardStatus      `json:"antiban_guard"`
+	RouterHandshake   ClientHandshakeSnapshot `json:"router_handshake,omitempty"`
+	GuardianStats     GuardianStatsSnapshot   `json:"guardian_stats,omitempty"`
+	SSEStatus         RouterSSEStatus         `json:"sse_status,omitempty"`
+	LastToolCall      string                  `json:"last_tool_call"`
 	LastSync          []McpClientSyncResult `json:"last_sync"`
 }
 
@@ -994,6 +1050,12 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 	snap.RoamingAuto = a.isRoamingAutoEnabled()
 	snap.AwayAIPrompt = a.computeAwayAIPromptSnapshot(nil)
 	snap.AntiBanGuard = a.GetAntiBanGuardStatus()
+	if a.handshakeMgr != nil {
+		snap.RouterHandshake, snap.GuardianStats = a.handshakeMgr.Snapshot()
+	}
+	if a.sseClient != nil {
+		snap.SSEStatus = a.sseClient.Status()
+	}
 	return snap
 }
 
@@ -1082,6 +1144,9 @@ func (a *AppController) SwitchSavedRouter(id string) (StatusSnapshot, error) {
 
 	a.sentinel.Start(creds, nil)
 	a.feed.Start(creds, nil)
+	if a.handshakeMgr != nil {
+		a.handshakeMgr.Start(creds, nil)
+	}
 	a.compute.Start(creds, nil)
 	a.launchPostConnectSyncTasks()
 	if a.deviceEnv != nil {
@@ -1323,6 +1388,9 @@ func (a *AppController) finishPairing(creds PairingCache) {
 
 	a.sentinel.Start(creds, nil)
 	a.feed.Start(creds, nil)
+	if a.handshakeMgr != nil {
+		a.handshakeMgr.Start(creds, nil)
+	}
 	a.compute.Start(creds, nil)
 	a.launchPostConnectSyncTasks()
 
@@ -2818,6 +2886,12 @@ func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
 
 	if a.sentinel != nil {
 		a.sentinel.Stop()
+	}
+	if a.sseClient != nil {
+		a.sseClient.Stop()
+	}
+	if a.handshakeMgr != nil {
+		a.handshakeMgr.Stop()
 	}
 	if a.feed != nil {
 		a.feed.Stop()

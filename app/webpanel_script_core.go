@@ -469,6 +469,43 @@ const panelScriptHTML = `<script>
     $('routerStatusSub').textContent = subText;
     $('routerStatusSub').title = subText;
 
+    var guardRow = $('guardianSummaryRow');
+    var guardText = $('guardianSummaryText');
+    var dlpPill = $('routerAiDlpPill');
+    if (guardRow && guardText) {
+      var gs = snap.guardian_stats || {};
+      var hs = snap.router_handshake || {};
+      var hsFeat = hs.features || {};
+      var sseSt = snap.sse_status || {};
+      var summaryStr = '';
+      if (gs.available) {
+        if (gs.summary_text) {
+          summaryStr = gs.summary_text;
+        } else {
+          var gParts = [];
+          if (gs.streak_days > 0) gParts.push('连续护航 ' + gs.streak_days + ' 天');
+          if (gs.blocked_count > 0) gParts.push('累计拦截 ' + gs.blocked_count + ' 次');
+          summaryStr = gParts.length > 0 ? gParts.join(' · ') : '安全守护运行中';
+        }
+      }
+      var showDlp = Boolean(hs.supported && hsFeat.ai_dlp_status);
+      if (dlpPill) {
+        dlpPill.classList.toggle('hidden', !showDlp);
+      }
+      if (summaryStr || showDlp) {
+        guardText.textContent = summaryStr || '已启用实时安全能力协同';
+        var tipParts = [];
+        if (summaryStr) tipParts.push(summaryStr);
+        if (sseSt.connected) tipParts.push('实时事件流已连接');
+        if (hs.license && hs.license.tier) tipParts.push('授权等级：' + hs.license.tier);
+        guardText.title = tipParts.join(' · ');
+        guardRow.classList.remove('hidden');
+      } else {
+        guardText.textContent = '';
+        guardRow.classList.add('hidden');
+      }
+    }
+
     var busDetail = $('busDetailText');
     if (busDetail) {
       if (snap.last_tool_call) {
