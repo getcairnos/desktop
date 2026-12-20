@@ -381,6 +381,28 @@ func (wp *WebPanelServer) handleRoamingServiceRetry(w http.ResponseWriter, r *ht
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "message": msg})
 }
 
+func (wp *WebPanelServer) handleRoamingUpgradeFullTunnel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	res, err := wp.app.UpgradeToFullTunnel(ctx)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, ErrRoamingServiceOpInProgress) {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, res)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (wp *WebPanelServer) handleRoamingServiceUninstall(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
@@ -855,14 +877,20 @@ func (wp *WebPanelServer) handleLaunchRDP(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的 JSON 请求"})
 		return
 	}
-	validIP, err := LaunchWindowsRDP(req.IP)
+	target, bridged, localAddr, err := wp.app.LaunchRDPSmart(req.IP)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	msg := "已拉起系统远程桌面连接 " + target
+	if bridged {
+		msg = "已通过安全通道本地桥接启动远程桌面连接 " + target + "（本地映射 " + localAddr + "）"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"ip":      validIP,
-		"message": "已拉起系统远程桌面连接 " + validIP,
+		"ok":         true,
+		"ip":         target,
+		"bridged":    bridged,
+		"local_addr": localAddr,
+		"message":    msg,
 	})
 }

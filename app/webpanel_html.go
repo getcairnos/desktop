@@ -294,6 +294,10 @@ const panelBodyHTML = `<body>
           </div>
         </div>
         <div class="roaming-status-line" id="roamingServiceSub" title="离网自动开启 AI 专注护航，回网自动释放直连">随身护航待命</div>
+        <div class="roaming-upgrade-bar hidden" id="roamingUpgradeBar">
+          <span class="roaming-upgrade-tip" id="roamingUpgradeTip">支持 Windows 远程桌面与内网 IP 直连</span>
+          <button type="button" class="btn btn-xs btn-primary" id="btnUpgradeFullTunnel" title="自动补齐 wintun.dll 并开启后台护航服务，支持 Windows 远程桌面与内网 IP 直连">一键开启完整通道</button>
+        </div>
         <div class="msg-hint" id="roamingSyncHint"></div>
 
         <div class="toggle-row">

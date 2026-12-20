@@ -101,6 +101,7 @@ type AppController struct {
 	purity     *SlotPurityManager
 	roaming       *RoamingGuardManager
 	roamingTunnel *RoamingTunnelManager
+	rdpBridge     *RDPSocks5BridgeManager
 	aiGuard                *RoamingAIGuardEngine
 	roamingIngress         *RoamingIngressClient
 	roamingPolicy          *RoamingPolicySyncer
@@ -326,6 +327,8 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.roamingProxyPort,
 		a.getRouterConnSnapshot,
 	)
+	a.rdpBridge = NewRDPSocks5BridgeManager()
+	a.roamingTunnel.SetOnTunnelStopped(a.rdpBridge.CloseAll)
 	a.aiGuard = NewRoamingAIGuardEngine(a.roamingSplitMode, a.roamingFailClosed)
 	a.roamingIngress = NewRoamingIngressClient(RoamingIngressConfig{ClientID: a.clientID}, a.aiGuard)
 	a.roamingIngress.SetCallbacks(func(reason string) {
@@ -3108,6 +3111,153 @@ func (a *AppController) RetryRoamingTun() (RoamingTunnelStatus, error) {
 	return a.GetRoamingTunnelStatus(), nil
 }
 
+// RoamingUpgradeResult describes the outcome of one-click upgrading from zero-driver (--no-tun)
+// mode to full CairnRoamingSvc TUN mode.
+type RoamingUpgradeResult struct {
+	OK               bool                 `json:"ok"`
+	Stage            string               `json:"stage"`
+	WintunBackfilled bool                 `json:"wintun_backfilled,omitempty"`
+	ServiceInstalled bool                 `json:"service_installed"`
+	TunActive        bool                 `json:"tun_active"`
+	Cancelled        bool                 `json:"cancelled,omitempty"`
+	Message          string               `json:"message,omitempty"`
+	Error            string               `json:"error,omitempty"`
+	Status           RoamingTunnelStatus  `json:"status"`
+	Guard            RoamingAIGuardStatus `json:"guard"`
+}
+
+// UpgradeToFullTunnel executes the one-click full TUN upgrade pipeline:
+//  1. Ensure easytier-core.exe is present (best-effort download if missing)
+//  2. Ensure wintun.dll is present alongside easytier-core.exe (router -> bundle -> official mirrors)
+//  3. Install/repair/start CairnRoamingSvc via one-shot UAC (syncs wintun.dll into %PROGRAMDATA%\Cairn\bin)
+//  4. Enable TUN mode and re-evaluate/restart tunnel into full TUN mode.
+// If the user cancels UAC, keeps zero-driver mode intact and returns Cancelled=true.
+func (a *AppController) UpgradeToFullTunnel(ctx context.Context) (RoamingUpgradeResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res := RoamingUpgradeResult{
+		Stage: "init",
+	}
+	if a.roamingTunnel == nil {
+		res.Error = "漫游隧道模块未初始化"
+		res.Guard = a.GetRoamingGuardStatus()
+		return res, errors.New(res.Error)
+	}
+
+	st := a.roamingTunnel.Status()
+	// Step 1: Ensure easytier-core.exe exists
+	if !st.BinaryFound {
+		res.Stage = "download_engine"
+		if _, err := a.roamingTunnel.DownloadEasyTierCoreFromRouter(ctx); err != nil {
+			res.Status = a.GetRoamingTunnelStatus()
+			res.Guard = a.GetRoamingGuardStatus()
+			res.Error = fmt.Sprintf("未检测到漫游引擎且自动下载失败：%v", err)
+			return res, errors.New(res.Error)
+		}
+		st = a.roamingTunnel.Status()
+	}
+
+	// Step 2: Ensure wintun.dll exists alongside easytier-core.exe
+	if st.BinaryFound && !st.WintunDLLFound {
+		res.Stage = "backfill_wintun"
+		if _, err := a.roamingTunnel.EnsureWintunDLLFromRouter(ctx, filepath.Dir(st.BinaryPath)); err != nil {
+			res.Status = a.GetRoamingTunnelStatus()
+			res.Guard = a.GetRoamingGuardStatus()
+			res.Error = fmt.Sprintf("自动补齐 wintun.dll 失败：%v（当前轻量隧道仍可正常使用）", err)
+			return res, errors.New(res.Error)
+		}
+		res.WintunBackfilled = true
+		st = a.roamingTunnel.Status()
+	}
+
+	// Step 3: Install or repair CairnRoamingSvc (also syncs wintun.dll into %PROGRAMDATA%\Cairn\bin)
+	needSvcInstall := !st.ServiceInstalled || !st.ServiceRunning || st.ServicePathMismatch || st.ServiceNeedsRepair || res.WintunBackfilled
+	if needSvcInstall {
+		res.Stage = "install_service"
+		if _, err := a.InstallRoamingService(); err != nil {
+			res.Status = a.GetRoamingTunnelStatus()
+			res.Guard = a.GetRoamingGuardStatus()
+			res.ServiceInstalled = res.Status.ServiceInstalled
+			if errors.Is(err, ErrRoamingServiceElevationCancelled) {
+				res.Cancelled = true
+				res.Error = "你取消了系统管理员授权，当前仍保持轻量隧道可用"
+				return res, err
+			}
+			res.Error = err.Error()
+			return res, err
+		}
+	}
+
+	// Step 4: Ensure auto-tunnel & TUN mode are enabled and immediately switch into full TUN mode
+	res.Stage = "activate_tun"
+	enableTrue := true
+	_, _ = a.SetRoamingTunnelConfig(&enableTrue, &enableTrue, nil)
+	a.probeRoamingLiveAndReevaluate()
+
+	// Wait briefly (bounded) for TUN activation to settle when away from home LAN.
+	waitDeadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(waitDeadline) {
+		st = a.GetRoamingTunnelStatus()
+		if st.TunActive || st.RoamingState == RoamingStateAtHomeLAN {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break
+		case <-time.After(200 * time.Millisecond):
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+
+	st = a.GetRoamingTunnelStatus()
+	guard := a.GetRoamingGuardStatus()
+	res.OK = true
+	res.Stage = "done"
+	res.Status = st
+	res.Guard = guard
+	res.ServiceInstalled = st.ServiceInstalled
+	res.TunActive = st.TunActive
+	switch {
+	case st.TunActive:
+		res.Message = "完整安全通道已开启，现在可直接通过内网 IP 访问资源与 Windows 远程桌面。"
+	case st.RoamingState == RoamingStateAtHomeLAN:
+		res.Message = "完整通道组件与护航服务已就绪；当前位于局域网，外出连热点后将自动启用。"
+	case st.ServiceRunning:
+		res.Message = "已补齐组件并启动护航服务，正在切换至完整安全通道..."
+	default:
+		res.Message = "已完成组件补齐与服务配置，请稍候刷新查看完整通道状态。"
+	}
+	return res, nil
+}
+
+// LaunchRDPSmart launches Windows Remote Desktop (mstsc.exe) for raw target.
+// When currently connected in zero-driver (--no-tun) roaming mode with local loopback SOCKS5
+// available, it automatically creates a controlled 127.0.0.1 ephemeral TCP-over-SOCKS5 bridge
+// for strict RFC1918 IPv4 targets; on direct LAN or full TUN mode it launches mstsc natively.
+func (a *AppController) LaunchRDPSmart(raw string) (target string, bridged bool, localAddr string, err error) {
+	if a != nil && a.roamingTunnel != nil && a.rdpBridge != nil {
+		if socks5Addr := a.roamingTunnel.ActiveNoTunSocks5Addr(); socks5Addr != "" {
+			displayTarget, hostPort, valErr := ValidateStrictRFC1918RDPTarget(raw)
+			if valErr != nil {
+				return "", false, "", valErr
+			}
+			bridgeAddr, bErr := a.rdpBridge.EnsureBridge(socks5Addr, hostPort)
+			if bErr != nil {
+				return displayTarget, false, "", bErr
+			}
+			if launchErr := launchRDPCmdFn(bridgeAddr); launchErr != nil {
+				return displayTarget, true, bridgeAddr, launchErr
+			}
+			return displayTarget, true, bridgeAddr, nil
+		}
+	}
+	nativeTarget, nativeErr := LaunchSafeRDPTarget(raw)
+	return nativeTarget, false, "", nativeErr
+}
+
 func (a *AppController) UninstallRoamingService() (RoamingTunnelStatus, error) {
 	if !a.roamingSvcOpBusy.CompareAndSwap(false, true) {
 		return a.GetRoamingTunnelStatus(), ErrRoamingServiceOpInProgress
@@ -3566,6 +3716,9 @@ func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
 	a.mu.Unlock()
 
 	a.stopTunnelExitProbeTimer()
+	if a.rdpBridge != nil {
+		a.rdpBridge.CloseAll()
+	}
 	if pairCancel != nil {
 		pairCancel()
 	}

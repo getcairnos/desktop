@@ -1089,6 +1089,31 @@ input[type="text"]:focus {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.roaming-upgrade-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  margin-bottom: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  background: var(--card-alt);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+.roaming-upgrade-bar.hidden { display: none; }
+.roaming-upgrade-tip {
+  font-size: var(--text-badge);
+  color: var(--text-2);
+  min-width: 0;
+  flex: 1 1 160px;
+  line-height: 1.35;
+}
+.roaming-upgrade-bar .btn-xs {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .roaming-adv-drawer {
   margin-top: 8px;
   padding-top: 8px;

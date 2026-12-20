@@ -1175,6 +1175,31 @@ const panelScriptHTML = `<script>
       sub.textContent = st.last_error || '开启后离家自动建立加密通道连回家中路由器';
     }
     if (sub) sub.title = sub.textContent;
+    var upgradeBar = $('roamingUpgradeBar');
+    var upgradeTip = $('roamingUpgradeTip');
+    var upgradeBtn = $('btnUpgradeFullTunnel');
+    var needFullTunnelUpgrade = !isFullTun && !isHomeLan && (
+      isDegradedNoTun ||
+      (st.tunnel_running && (!st.wintun_dll_found || !st.service_installed || !st.service_running)) ||
+      (st.tun_fallback_error && st.tun_fallback_error.indexOf('wintun.dll') >= 0)
+    );
+    if (upgradeBar) {
+      upgradeBar.classList.toggle('hidden', !needFullTunnelUpgrade);
+    }
+    if (upgradeTip && needFullTunnelUpgrade) {
+      if (!st.wintun_dll_found) {
+        upgradeTip.textContent = '缺少 wintun.dll，开启后支持远程桌面与内网 IP 直连';
+      } else if (!st.service_installed || !st.service_running) {
+        upgradeTip.textContent = '开启后台护航服务，支持远程桌面与内网 IP 直连';
+      } else {
+        upgradeTip.textContent = '当前为轻量模式，开启后支持远程桌面与内网 IP 直连';
+      }
+      upgradeTip.title = upgradeTip.textContent;
+    }
+    if (upgradeBtn && !state.roamingSvcBusy) {
+      upgradeBtn.disabled = false;
+      upgradeBtn.textContent = '一键开启完整通道';
+    }
     var syncHintEl = $('roamingSyncHint');
     if (syncHintEl) {
       if (showDataPlaneDownHint) {
@@ -2139,7 +2164,7 @@ const panelScriptHTML = `<script>
   async function runRoamingServiceAction(action, triggerBtn, busyLabel, restoreLabel, hintElOverride) {
     if (state.roamingSvcBusy) return false;
     state.roamingSvcBusy = true;
-    var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('chkSettingsRoamingAuto'), $('btnAwayAIEnable')];
+    var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('chkSettingsRoamingAuto'), $('btnAwayAIEnable'), $('btnUpgradeFullTunnel')];
     for (var i = 0; i < allBtns.length; i++) {
       if (allBtns[i]) allBtns[i].disabled = true;
     }
@@ -2184,6 +2209,51 @@ const panelScriptHTML = `<script>
       }
     }
     return succeeded;
+  }
+
+  if ($('btnUpgradeFullTunnel')) {
+    $('btnUpgradeFullTunnel').addEventListener('click', async function () {
+      if (state.roamingSvcBusy) return;
+      state.roamingSvcBusy = true;
+      var btn = $('btnUpgradeFullTunnel');
+      var allBtns = [$('btnInstallRoamingSvc'), $('btnUninstallRoamingSvc'), $('chkSettingsRoamingAuto'), $('btnAwayAIEnable'), btn];
+      for (var i = 0; i < allBtns.length; i++) {
+        if (allBtns[i]) allBtns[i].disabled = true;
+      }
+      if (btn) btn.textContent = '正在开启...';
+      var hintEl = $('roamingSyncHint');
+      setHint(hintEl, '正在自动补齐 wintun.dll 并开启护航服务，请在系统授权弹窗中点「是」...', '');
+      var scheduledRefresh = false;
+      try {
+        var res = await apiJSON('/api/roaming/upgrade-full-tunnel', { method: 'POST' });
+        if (res.data && res.data.status) {
+          renderRoaming(res.data.status);
+        }
+        if (res.data && res.data.guard) {
+          renderRoamingGuard(res.data.guard);
+        }
+        if (res.ok) {
+          setHint(hintEl, (res.data && res.data.message) || '完整安全通道已开启！', 'ok');
+          scheduledRefresh = true;
+          setTimeout(refreshAll, 800);
+        } else if (res.data && res.data.cancelled) {
+          setHint(hintEl, res.data.error || '你取消了系统管理员授权，当前仍保持轻量隧道可用', '');
+        } else {
+          setHint(hintEl, (res.data && res.data.error) || '开启完整通道失败，请稍后重试', 'err');
+        }
+      } catch (e) {
+        setHint(hintEl, '开启完整通道失败：' + e.message, 'err');
+      } finally {
+        state.roamingSvcBusy = false;
+        for (var j = 0; j < allBtns.length; j++) {
+          if (allBtns[j]) allBtns[j].disabled = false;
+        }
+        if (btn) btn.textContent = '一键开启完整通道';
+        if (!scheduledRefresh) {
+          refreshAll();
+        }
+      }
+    });
   }
 
   if ($('btnInstallRoamingSvc')) {

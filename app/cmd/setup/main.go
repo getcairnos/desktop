@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	setupAppVersion    = "1.8.5"
+	setupAppVersion    = "1.8.6"
 	setupAppNameCN     = "AI 电脑助手安装程序"
 	setupTrayWndClass  = "CairnHelperTrayWnd"
 	setupWmCairnQuit   = 0x8000 + 4

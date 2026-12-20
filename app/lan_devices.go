@@ -8,8 +8,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os/exec"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -107,25 +105,6 @@ func isPrivateOrMeshIPv4(ip net.IP) bool {
 	default:
 		return false
 	}
-}
-
-// LaunchWindowsRDP launches Windows Remote Desktop Connection (mstsc.exe /v:<ip>) without invoking a shell.
-func LaunchWindowsRDP(rawIP string) (string, error) {
-	validIP, err := ValidatePrivateLanIPv4(rawIP)
-	if err != nil {
-		return "", err
-	}
-	if runtime.GOOS != "windows" {
-		return validIP, fmt.Errorf("一键远程桌面仅支持 Windows 系统")
-	}
-	cmd := exec.Command("mstsc.exe", "/v:"+validIP)
-	if err := cmd.Start(); err != nil {
-		return validIP, fmt.Errorf("启动系统远程桌面 (mstsc.exe) 失败: %w", err)
-	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
-	}
-	return validIP, nil
 }
 
 func localNonLoopbackIPv4Set() map[string]bool {

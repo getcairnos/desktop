@@ -61,6 +61,11 @@ var (
 		"tcp://easytier.weiai.org.cn:11010",
 		"tcp://183.230.36.171:11010",
 	}
+	defaultWintunMirrorZipURLs = []string{
+		"https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
+		"https://gh-proxy.org/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
+		"https://cdn.gh-proxy.com/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip",
+	}
 )
 
 func isObsoletePublicEasyTierPeer(uri string) bool {
@@ -439,6 +444,45 @@ func buildEasyTierNoTunArgs(cfg EasyTierRoamingConfig, homeLANIP string, interna
 	return args
 }
 
+// writeEasyTierLoopbackSocks5Config writes a minimal, secret-free TOML config file
+// instructing easytier-core to bind its built-in SOCKS5 proxy strictly to 127.0.0.1:<port>
+// (whereas CLI `--socks5 <port>` binds 0.0.0.0:<port>).
+func writeEasyTierLoopbackSocks5Config(socks5Port int) (string, error) {
+	if socks5Port < 1 || socks5Port > 65535 {
+		return "", fmt.Errorf("无效的本地 SOCKS5 端口: %d", socks5Port)
+	}
+	f, err := os.CreateTemp("", "cairn-et-socks5-*.toml")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	_ = f.Chmod(0600)
+	content := fmt.Sprintf("socks5_proxy = \"socks5://127.0.0.1:%d\"\n", socks5Port)
+	if _, wErr := f.WriteString(content); wErr != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", wErr
+	}
+	if cErr := f.Close(); cErr != nil {
+		_ = os.Remove(path)
+		return "", cErr
+	}
+	return path, nil
+}
+
+// buildEasyTierNoTunArgsWithSocks5 builds zero-driver EasyTier CLI arguments with an optional
+// minimal loopback-only SOCKS5 TOML config file (preceding CLI flags, which override TOML).
+func buildEasyTierNoTunArgsWithSocks5(cfg EasyTierRoamingConfig, homeLANIP string, internalForwardPort int, routerPort int, socks5CfgPath string) []string {
+	base := buildEasyTierNoTunArgs(cfg, homeLANIP, internalForwardPort, routerPort)
+	if strings.TrimSpace(socks5CfgPath) == "" {
+		return base
+	}
+	args := make([]string, 0, len(base)+2)
+	args = append(args, base...)
+	args = append(args, "-c", strings.TrimSpace(socks5CfgPath))
+	return args
+}
+
 // buildEasyTierTunArgs constructs full TUN virtual-adapter CLI arguments for easytier-core.exe
 // managed by CairnRoamingSvc. Compared to buildEasyTierNoTunArgs, it omits --no-tun so EasyTier
 // creates the Wintun adapter and injects the company router's LAN subnet route (e.g. 192.168.101.0/24),
@@ -498,10 +542,11 @@ type RoamingTunnelManager struct {
 	autoEnabled    bool
 	tunModeEnabled bool
 	localProxyPort int
-	getRouterConn  func() (routerIP string, routerPort int, creds *PairingCache)
-	onTunnelConn   func(endpoint string, latencyMs int64)
-	onTunnelExited func()
-	onStateChanged func()
+	getRouterConn   func() (routerIP string, routerPort int, creds *PairingCache)
+	onTunnelConn    func(endpoint string, latencyMs int64)
+	onTunnelExited  func()
+	onTunnelStopped func()
+	onStateChanged  func()
 
 	// Service IPC client & testable hooks
 	svcClient          *RoamingServiceClient
@@ -513,9 +558,11 @@ type RoamingTunnelManager struct {
 	svcStopTunFn       func(ctx context.Context) (RoamingSvcStatusResp, error)
 	findBinaryFn       func() string
 	installPathFn      func() string
-	downloadBaseURLOvr string
-	directTargetOvr    string
+	downloadBaseURLOvr     string
+	wintunMirrorZipURLs    []string
+	directTargetOvr        string
 	pickForwardPortFn      func() (int, error)
+	pickSocks5PortFn       func() (int, error)
 	probePortFn            func(ctx context.Context, port int) (bool, int64)
 	probeRelayFn           func(ctx context.Context, peers []string) bool
 	fetchRelayPoolFn       func(ctx context.Context) []string
@@ -543,6 +590,8 @@ type RoamingTunnelManager struct {
 	tunVirtualIP       string
 	lastTunFallbackErr string
 	tunnelForwardPort  int
+	tunnelSocks5Port   int
+	tunnelSocks5CfgPath string
 	tunnelLatencyMs    int64
 	tunnelGatewayFP    string
 	tunnelCancel       context.CancelFunc
@@ -618,6 +667,7 @@ func NewRoamingTunnelManager(
 		},
 	}
 	m.pickForwardPortFn = pickFreeLoopbackPort
+	m.pickSocks5PortFn = pickFreeLoopbackPort
 	m.probePortFn = defaultProbeLoopbackPort
 	m.probeRelayFn = defaultProbeEasyTierRelayReachable
 	m.startProcessFn = defaultStartEasyTierProcess
@@ -652,6 +702,39 @@ func (m *RoamingTunnelManager) notifyTunnelExited() {
 	if fn != nil {
 		fn()
 	}
+}
+
+func (m *RoamingTunnelManager) SetOnTunnelStopped(fn func()) {
+	m.mu.Lock()
+	m.onTunnelStopped = fn
+	m.mu.Unlock()
+}
+
+func (m *RoamingTunnelManager) notifyTunnelStopped() {
+	m.mu.RLock()
+	fn := m.onTunnelStopped
+	m.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// ActiveNoTunSocks5Addr returns "127.0.0.1:<port>" when currently connected via the
+// zero-driver (--no-tun) roaming tunnel with local loopback SOCKS5 enabled.
+// Returns "" when on direct LAN, full TUN mode, or disconnected.
+func (m *RoamingTunnelManager) ActiveNoTunSocks5Addr() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.tunnelRunning || !m.tunnelConnected || m.tunActive {
+		return ""
+	}
+	if m.activeMode != RoamingTunnelModeTunnel {
+		return ""
+	}
+	if m.tunnelSocks5Port <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("127.0.0.1:%d", m.tunnelSocks5Port)
 }
 
 func (m *RoamingTunnelManager) SetOnStateChanged(fn func()) {
@@ -2069,9 +2152,33 @@ func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg E
 		m.mu.Unlock()
 		return
 	}
+	pickSocks5Fn := m.pickSocks5PortFn
+	if pickSocks5Fn == nil {
+		pickSocks5Fn = pickFreeLoopbackPort
+	}
+	m.mu.Unlock()
+
+	// Best-effort allocate a loopback-only SOCKS5 port for zero-driver RDP bridging.
+	var socks5Port int
+	var socks5CfgPath string
+	if p, sErr := pickSocks5Fn(); sErr == nil && p > 0 && p != fwdPort {
+		if cfgPath, wErr := writeEasyTierLoopbackSocks5Config(p); wErr == nil {
+			socks5Port = p
+			socks5CfgPath = cfgPath
+		}
+	}
+
+	m.mu.Lock()
+	if m.stopped || m.tunnelRunning {
+		m.mu.Unlock()
+		if socks5CfgPath != "" {
+			_ = os.Remove(socks5CfgPath)
+		}
+		return
+	}
 	m.lastTunFallbackErr = tunFallbackErr
 	ctx, cancel := context.WithCancel(context.Background())
-	args := buildEasyTierNoTunArgs(effectiveCfg, homeLANIP, fwdPort, routerPort)
+	args := buildEasyTierNoTunArgsWithSocks5(effectiveCfg, homeLANIP, fwdPort, routerPort, socks5CfgPath)
 	var extraEnv []string
 	if sec := strings.TrimSpace(effectiveCfg.NetworkSecret); sec != "" {
 		extraEnv = append(extraEnv, "ET_NETWORK_SECRET="+sec)
@@ -2081,6 +2188,9 @@ func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg E
 	cmd, logBuf, startErr := startFn(ctx, binPath, args, extraEnv)
 	if startErr != nil {
 		cancel()
+		if socks5CfgPath != "" {
+			_ = os.Remove(socks5CfgPath)
+		}
 		m.activeMode = RoamingTunnelModeUnavailable
 		m.lastError = fmt.Sprintf("启动 %s 失败: %v", easyTierBinaryName, startErr)
 		m.updatedAt = time.Now().Format("15:04:05")
@@ -2094,6 +2204,8 @@ func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg E
 	m.tunActive = false
 	m.tunVirtualIP = ""
 	m.tunnelForwardPort = fwdPort
+	m.tunnelSocks5Port = socks5Port
+	m.tunnelSocks5CfgPath = socks5CfgPath
 	m.tunnelLatencyMs = 0
 	m.tunnelGatewayFP = gwFP
 	m.tunnelCancel = cancel
@@ -2328,11 +2440,15 @@ func (m *RoamingTunnelManager) monitorEasyTierTunnel(
 					errMsg = errMsg + " (" + diag + ")"
 				}
 			}
+			var staleSocks5Cfg string
 			m.mu.Lock()
 			if m.tunnelCmd == cmd {
 				m.tunnelRunning = false
 				m.tunnelConnected = false
 				m.tunnelForwardPort = 0
+				m.tunnelSocks5Port = 0
+				staleSocks5Cfg = m.tunnelSocks5CfgPath
+				m.tunnelSocks5CfgPath = ""
 				m.tunnelCmd = nil
 				m.tunnelLogBuf = nil
 				m.tunnelCancel = nil
@@ -2345,6 +2461,10 @@ func (m *RoamingTunnelManager) monitorEasyTierTunnel(
 				m.updatedAt = time.Now().Format("15:04:05")
 			}
 			m.mu.Unlock()
+			if staleSocks5Cfg != "" {
+				_ = os.Remove(staleSocks5Cfg)
+			}
+			m.notifyTunnelStopped()
 			m.notifyStateChanged()
 			m.notifyTunnelExited()
 			return
@@ -2529,6 +2649,7 @@ func (m *RoamingTunnelManager) stopEasyTierTunnelWithOptions(stopServiceTun bool
 	wasActive := m.tunnelRunning || m.tunnelConnected || m.tunActive
 	wasTunActive := m.tunActive
 	stopTunFn := m.svcStopTunFn
+	socks5CfgPath := m.tunnelSocks5CfgPath
 	m.tunnelCancel = nil
 	m.tunnelDone = nil
 	m.tunnelCmd = nil
@@ -2537,12 +2658,15 @@ func (m *RoamingTunnelManager) stopEasyTierTunnelWithOptions(stopServiceTun bool
 	m.tunnelConnected = false
 	m.tunActive = false
 	m.tunnelForwardPort = 0
+	m.tunnelSocks5Port = 0
+	m.tunnelSocks5CfgPath = ""
 	m.tunnelLatencyMs = 0
 	m.tunnelGatewayFP = ""
 	m.connectingSince = time.Time{}
 	m.mu.Unlock()
 
 	m.closeProxyIdleConnections()
+	m.notifyTunnelStopped()
 
 	if cancel != nil {
 		cancel()
@@ -2560,6 +2684,9 @@ func (m *RoamingTunnelManager) stopEasyTierTunnelWithOptions(stopServiceTun bool
 		case <-done:
 		case <-time.After(2 * time.Second):
 		}
+	}
+	if socks5CfgPath != "" {
+		_ = os.Remove(socks5CfgPath)
 	}
 	if wasActive {
 		m.notifyStateChanged()
@@ -2740,8 +2867,51 @@ func commitTempFileAtomic(tmpPath, destPath, displayName string) error {
 	return nil
 }
 
-// extractNamedFileFromBundleZip extracts a single file matching targetName (case-insensitive basename)
-// from a downloaded green bundle zip archive into destPath.
+// validatePEHeaderMZ performs a basic Windows PE MZ magic check so HTML error pages
+// or corrupted mirror responses are never committed as .dll or .exe binaries.
+func validatePEHeaderMZ(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var hdr [2]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return fmt.Errorf("文件内容过短，不是有效的 Windows 可执行/动态库文件")
+	}
+	if hdr[0] != 'M' || hdr[1] != 'Z' {
+		return fmt.Errorf("文件缺少 MZ PE 头部（疑似返回了错误页或损坏文件）")
+	}
+	return nil
+}
+
+func scoreZipEntryArchMatch(entryPath string) int {
+	norm := strings.ToLower(strings.ReplaceAll(entryPath, "\\", "/"))
+	switch runtime.GOARCH {
+	case "amd64":
+		if strings.Contains(norm, "/amd64/") || strings.Contains(norm, "/x86_64/") || strings.Contains(norm, "x86_64") || strings.Contains(norm, "amd64") {
+			return 3
+		}
+		if strings.Contains(norm, "/x86/") || strings.Contains(norm, "/arm64/") || strings.Contains(norm, "/arm/") || strings.Contains(norm, "/386/") {
+			return 0
+		}
+		return 2
+	case "arm64":
+		if strings.Contains(norm, "/arm64/") || strings.Contains(norm, "arm64") {
+			return 3
+		}
+		if strings.Contains(norm, "/x86/") || strings.Contains(norm, "/amd64/") || strings.Contains(norm, "/x86_64/") {
+			return 0
+		}
+		return 2
+	default:
+		return 2
+	}
+}
+
+// extractNamedFileFromBundleZip extracts a single file matching targetName (case-insensitive basename,
+// whether at archive root or in a subdirectory) from a zip archive into destPath.
+// For Windows .dll/.exe targets, validates the MZ PE header before returning success.
 func extractNamedFileFromBundleZip(zipPath, targetName, destPath string, maxSize int64) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -2749,6 +2919,8 @@ func extractNamedFileFromBundleZip(zipPath, targetName, destPath string, maxSize
 	}
 	defer zr.Close()
 
+	var best *zip.File
+	bestScore := -1
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
@@ -2757,33 +2929,48 @@ func extractNamedFileFromBundleZip(zipPath, targetName, destPath string, maxSize
 		if !strings.EqualFold(base, targetName) {
 			continue
 		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
+		score := scoreZipEntryArchMatch(f.Name)
+		if score > bestScore {
+			best = f
+			bestScore = score
 		}
-		out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-		if err != nil {
-			rc.Close()
-			return err
-		}
-		n, copyErr := io.Copy(out, io.LimitReader(rc, maxSize+1))
-		closeErr := out.Close()
-		rc.Close()
-		if copyErr != nil {
-			_ = os.Remove(destPath)
-			return copyErr
-		}
-		if closeErr != nil {
-			_ = os.Remove(destPath)
-			return closeErr
-		}
-		if n == 0 || n > maxSize {
-			_ = os.Remove(destPath)
-			return fmt.Errorf("zip 内 %s 体积异常 (%d 字节)", targetName, n)
-		}
-		return nil
 	}
-	return fmt.Errorf("绿色包 zip 中未找到 %s", targetName)
+	if best == nil {
+		return fmt.Errorf("压缩包 zip 中未找到 %s", targetName)
+	}
+
+	rc, err := best.Open()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		rc.Close()
+		return err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(rc, maxSize+1))
+	closeErr := out.Close()
+	rc.Close()
+	if copyErr != nil {
+		_ = os.Remove(destPath)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(destPath)
+		return closeErr
+	}
+	if n == 0 || n > maxSize {
+		_ = os.Remove(destPath)
+		return fmt.Errorf("zip 内 %s 体积异常 (%d 字节)", targetName, n)
+	}
+	lowerTarget := strings.ToLower(strings.TrimSpace(targetName))
+	if strings.HasSuffix(lowerTarget, ".dll") || strings.HasSuffix(lowerTarget, ".exe") {
+		if peErr := validatePEHeaderMZ(destPath); peErr != nil {
+			_ = os.Remove(destPath)
+			return fmt.Errorf("zip 内 %s 校验失败: %w", targetName, peErr)
+		}
+	}
+	return nil
 }
 
 func (m *RoamingTunnelManager) resolveDownloadBaseURLAndToken() (string, string) {
@@ -2808,9 +2995,29 @@ func (m *RoamingTunnelManager) resolveDownloadBaseURLAndToken() (string, string)
 		}
 	}
 	if baseURL == "" {
-		baseURL = RouterBaseURL(ip, port)
+		// While roaming via zero-driver tunnel, route router downloads through the local unified proxy.
+		if unified := strings.TrimRight(strings.TrimSpace(m.ActiveUnifiedEntryURL()), "/"); unified != "" {
+			baseURL = unified
+		} else {
+			baseURL = RouterBaseURL(ip, port)
+		}
 	}
 	return baseURL, token
+}
+
+func (m *RoamingTunnelManager) effectiveWintunMirrorURLs() []string {
+	m.mu.RLock()
+	custom := m.wintunMirrorZipURLs
+	hasRouterOvr := strings.TrimSpace(m.downloadBaseURLOvr) != ""
+	m.mu.RUnlock()
+	if custom != nil {
+		return append([]string(nil), custom...)
+	}
+	// Keep unit tests that override router baseURL offline-deterministic unless mirror URLs are explicitly provided.
+	if hasRouterOvr {
+		return nil
+	}
+	return append([]string(nil), defaultWintunMirrorZipURLs...)
 }
 
 func newRouterDownloadHTTPClient() *http.Client {
@@ -2825,9 +3032,23 @@ func newRouterDownloadHTTPClient() *http.Client {
 	}
 }
 
-// downloadWintunDLLToDir downloads wintun.dll into destDir, trying direct /api/client-downloads/wintun.dll first
-// and automatically falling back to extracting wintun.dll from the router's green bundle zip if direct download returns 404/error.
-func downloadWintunDLLToDir(ctx context.Context, httpClient *http.Client, baseURL, token, destDir string) (string, error) {
+func newUpstreamMirrorDownloadHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 45 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout: 8 * time.Second,
+			}).DialContext,
+		},
+	}
+}
+
+// downloadWintunDLLToDir downloads wintun.dll into destDir with atomic write and MZ PE validation:
+//  1. Direct /api/client-downloads/wintun.dll from the paired router
+//  2. Extract wintun.dll from the router's green bundle zip
+//  3. Fallback to official EasyTier Windows release zip (and domestic mirrors)
+func downloadWintunDLLToDir(ctx context.Context, httpClient *http.Client, baseURL, token, destDir string, mirrorZipURLs ...string) (string, error) {
 	const maxDLLSize = 32 * 1024 * 1024
 	const maxZipSize = 128 * 1024 * 1024
 
@@ -2836,38 +3057,84 @@ func downloadWintunDLLToDir(ctx context.Context, httpClient *http.Client, baseUR
 	}
 	wintunDestPath := filepath.Join(destDir, easyTierWintunDLLName)
 
+	var errs []string
+
 	// 1. Direct download from /api/client-downloads/wintun.dll
-	wintunURL := baseURL + "/api/client-downloads/" + easyTierWintunDLLName
-	tmpWintun, directErr := downloadToTempFile(ctx, httpClient, wintunURL, token, wintunDestPath, easyTierWintunDLLName, maxDLLSize)
-	if directErr == nil {
-		if err := commitTempFileAtomic(tmpWintun, wintunDestPath, easyTierWintunDLLName); err != nil {
-			return "", err
+	if strings.TrimSpace(baseURL) != "" {
+		wintunURL := strings.TrimRight(baseURL, "/") + "/api/client-downloads/" + easyTierWintunDLLName
+		tmpWintun, directErr := downloadToTempFile(ctx, httpClient, wintunURL, token, wintunDestPath, easyTierWintunDLLName, maxDLLSize)
+		if directErr == nil {
+			if peErr := validatePEHeaderMZ(tmpWintun); peErr != nil {
+				_ = os.Remove(tmpWintun)
+				errs = append(errs, fmt.Sprintf("路由器直连 wintun.dll 校验失败(%v)", peErr))
+			} else {
+				if err := commitTempFileAtomic(tmpWintun, wintunDestPath, easyTierWintunDLLName); err != nil {
+					return "", err
+				}
+				return wintunDestPath, nil
+			}
+		} else {
+			errs = append(errs, fmt.Sprintf("路由器直连失败(%v)", directErr))
 		}
-		return wintunDestPath, nil
+
+		// 2. Fallback: download full green bundle zip from router and extract wintun.dll
+		zipURL := strings.TrimRight(baseURL, "/") + defaultSelfUpdateZipPath
+		zipDestPlaceholder := filepath.Join(destDir, "cairn-bundle-wintun.zip")
+		tmpZipPath, zipErr := downloadToTempFile(ctx, httpClient, zipURL, token, zipDestPlaceholder, "CairnHelper-Windows-完整绿色包.zip", maxZipSize)
+		if zipErr == nil {
+			tmpExtracted := fmt.Sprintf("%s.extract.%d.%d", wintunDestPath, os.Getpid(), time.Now().UnixNano())
+			exErr := extractNamedFileFromBundleZip(tmpZipPath, easyTierWintunDLLName, tmpExtracted, maxDLLSize)
+			_ = os.Remove(tmpZipPath)
+			if exErr == nil {
+				if err := commitTempFileAtomic(tmpExtracted, wintunDestPath, easyTierWintunDLLName); err != nil {
+					return "", err
+				}
+				return wintunDestPath, nil
+			}
+			_ = os.Remove(tmpExtracted)
+			errs = append(errs, fmt.Sprintf("绿色包解压失败(%v)", exErr))
+		} else {
+			errs = append(errs, fmt.Sprintf("绿色包下载失败(%v)", zipErr))
+		}
 	}
 
-	// 2. Fallback: download full green bundle zip and extract wintun.dll
-	zipURL := baseURL + defaultSelfUpdateZipPath
-	zipDestPlaceholder := filepath.Join(destDir, "cairn-bundle-wintun.zip")
-	tmpZipPath, zipErr := downloadToTempFile(ctx, httpClient, zipURL, token, zipDestPlaceholder, "CairnHelper-Windows-完整绿色包.zip", maxZipSize)
-	if zipErr != nil {
-		return "", fmt.Errorf("直接下载 wintun.dll 失败 (%v)，且从绿色包兜底提取失败 (%v)", directErr, zipErr)
+	// 3. Fallback: official EasyTier Windows release zip & domestic mirrors
+	if len(mirrorZipURLs) > 0 {
+		upstreamClient := newUpstreamMirrorDownloadHTTPClient()
+		for _, mirrorURL := range mirrorZipURLs {
+			u := strings.TrimSpace(mirrorURL)
+			if u == "" {
+				continue
+			}
+			attemptCtx, attemptCancel := context.WithTimeout(ctx, 25*time.Second)
+			zipDestPlaceholder := filepath.Join(destDir, "easytier-upstream-wintun.zip")
+			tmpZipPath, mErr := downloadToTempFile(attemptCtx, upstreamClient, u, "", zipDestPlaceholder, "EasyTier官方包", maxZipSize)
+			attemptCancel()
+			if mErr != nil {
+				errs = append(errs, fmt.Sprintf("镜像下载失败(%v)", mErr))
+				continue
+			}
+			tmpExtracted := fmt.Sprintf("%s.extract.%d.%d", wintunDestPath, os.Getpid(), time.Now().UnixNano())
+			exErr := extractNamedFileFromBundleZip(tmpZipPath, easyTierWintunDLLName, tmpExtracted, maxDLLSize)
+			_ = os.Remove(tmpZipPath)
+			if exErr != nil {
+				_ = os.Remove(tmpExtracted)
+				errs = append(errs, fmt.Sprintf("官方包解压失败(%v)", exErr))
+				continue
+			}
+			if err := commitTempFileAtomic(tmpExtracted, wintunDestPath, easyTierWintunDLLName); err != nil {
+				return "", err
+			}
+			return wintunDestPath, nil
+		}
 	}
-	defer os.Remove(tmpZipPath)
 
-	tmpExtracted := fmt.Sprintf("%s.extract.%d.%d", wintunDestPath, os.Getpid(), time.Now().UnixNano())
-	if exErr := extractNamedFileFromBundleZip(tmpZipPath, easyTierWintunDLLName, tmpExtracted, maxDLLSize); exErr != nil {
-		_ = os.Remove(tmpExtracted)
-		return "", fmt.Errorf("直接下载 wintun.dll 失败 (%v)，从绿色包解压失败 (%v)", directErr, exErr)
-	}
-	if err := commitTempFileAtomic(tmpExtracted, wintunDestPath, easyTierWintunDLLName); err != nil {
-		return "", err
-	}
-	return wintunDestPath, nil
+	return "", fmt.Errorf("补齐 wintun.dll 失败：%s", strings.Join(errs, "；"))
 }
 
 // EnsureWintunDLLFromRouter backfills missing wintun.dll into targetDir (defaulting to the directory
-// containing the active easytier-core.exe or expectedInstallPath).
+// containing the active easytier-core.exe or expectedInstallPath), trying router direct, router bundle,
+// and official EasyTier Windows release mirrors.
 func (m *RoamingTunnelManager) EnsureWintunDLLFromRouter(ctx context.Context, targetDir string) (string, error) {
 	m.downloadMu.Lock()
 	defer m.downloadMu.Unlock()
@@ -2881,7 +3148,7 @@ func (m *RoamingTunnelManager) EnsureWintunDLLFromRouter(ctx context.Context, ta
 	}
 	baseURL, token := m.resolveDownloadBaseURLAndToken()
 	httpClient := newRouterDownloadHTTPClient()
-	destPath, err := downloadWintunDLLToDir(ctx, httpClient, baseURL, token, targetDir)
+	destPath, err := downloadWintunDLLToDir(ctx, httpClient, baseURL, token, targetDir, m.effectiveWintunMirrorURLs()...)
 	if err != nil {
 		return "", err
 	}
@@ -2932,8 +3199,8 @@ func (m *RoamingTunnelManager) DownloadEasyTierCoreFromRouter(ctx context.Contex
 			_ = os.Remove(tmpExePath)
 			return "", err
 		}
-		// Best-effort download of wintun.dll (direct download with automatic green-bundle zip fallback).
-		_, _ = downloadWintunDLLToDir(ctx, httpClient, baseURL, token, destDir)
+		// Best-effort download of wintun.dll (router direct -> router green bundle -> EasyTier official release mirrors).
+		_, _ = downloadWintunDLLToDir(ctx, httpClient, baseURL, token, destDir, m.effectiveWintunMirrorURLs()...)
 	}
 
 	if err := commitTempFileAtomic(tmpExePath, destPath, easyTierBinaryName); err != nil {

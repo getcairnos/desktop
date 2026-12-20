@@ -526,15 +526,21 @@ func (wp *WebPanelServer) handleToolsRDP(w http.ResponseWriter, r *http.Request)
 	if raw == "" {
 		raw = strings.TrimSpace(req.IP)
 	}
-	target, err := LaunchSafeRDPTarget(raw)
+	target, bridged, localAddr, err := wp.app.LaunchRDPSmart(raw)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	msg := "已拉起系统远程桌面连接 " + target
+	if bridged {
+		msg = "已通过安全通道本地桥接启动远程桌面连接 " + target + "（本地映射 " + localAddr + "）"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"target":  target,
-		"message": "已拉起系统远程桌面连接 " + target,
+		"ok":         true,
+		"target":     target,
+		"bridged":    bridged,
+		"local_addr": localAddr,
+		"message":    msg,
 	})
 }
 

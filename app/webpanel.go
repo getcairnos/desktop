@@ -153,6 +153,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/roaming/tunnel/status", wp.handleRoamingTunnelStatus)
 	mux.HandleFunc("/api/roaming/tunnel/config", wp.handleRoamingTunnelConfig)
 	mux.HandleFunc("/api/roaming/tunnel/download-engine", wp.handleRoamingTunnelDownloadEngine)
+	mux.HandleFunc("/api/roaming/upgrade-full-tunnel", wp.handleRoamingUpgradeFullTunnel)
 	mux.HandleFunc("/api/roaming-service/status", wp.handleRoamingTunnelStatus)
 	mux.HandleFunc("/api/roaming-service/install", wp.handleRoamingServiceInstall)
 	mux.HandleFunc("/api/roaming-service/toggle", wp.handleRoamingServiceToggle)
