@@ -57,6 +57,7 @@ type AppController struct {
 	procCatalog    *ProcessCatalogManager
 	repair         *RepairManager
 	antiRisk       *AntiRiskGuardManager
+	antiBan        *AntiBanGuardManager
 	compute        *ComputeBridgeManager
 	computeGateway *ComputeGatewayServer
 	keepAwake      *KeepAwakeGuard
@@ -158,6 +159,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	a.sentinel = NewToolBusSentinel(a.clientID, a.clientName, a.onBusStateChanged, a.onBusInvocation)
 	a.sentinel.SetDispatcher(a.dispatchBusTool)
 	a.feed = NewDesktopFeedManager(a.IsNotificationsMuted, a.onFeedBalloon)
+	a.antiBan = NewAntiBanGuardManager()
 	a.compute = NewComputeBridgeManager(a.clientID, a.clientName, a.GetComputeConfig)
 	a.computeGateway = NewComputeGatewayServer(a.compute.EnginesSnapshot, a.compute.RecordExternalAudit)
 	a.keepAwake = NewKeepAwakeGuard(nil)
@@ -927,6 +929,7 @@ type StatusSnapshot struct {
 	OnCairnLAN        bool                  `json:"on_cairn_lan"`
 	RoamingAuto       bool                  `json:"roaming_auto"`
 	AwayAIPrompt      AwayAIPromptStatus    `json:"away_ai_prompt"`
+	AntiBanGuard      AntiBanGuardStatus    `json:"antiban_guard"`
 	LastToolCall      string                `json:"last_tool_call"`
 	LastSync          []McpClientSyncResult `json:"last_sync"`
 }
@@ -990,6 +993,7 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 	snap.OnCairnLAN = a.isOnCairnLAN()
 	snap.RoamingAuto = a.isRoamingAutoEnabled()
 	snap.AwayAIPrompt = a.computeAwayAIPromptSnapshot(nil)
+	snap.AntiBanGuard = a.GetAntiBanGuardStatus()
 	return snap
 }
 
@@ -2612,6 +2616,41 @@ func (a *AppController) DismissAntiRiskAlert(id string) {
 		return
 	}
 	a.antiRisk.Dismiss(id)
+}
+
+func (a *AppController) GetAntiBanGuardStatus() AntiBanGuardStatus {
+	if a.antiBan == nil {
+		return AntiBanGuardStatus{
+			RiskLevel:          "ok",
+			ActiveApps:         []HighRiskDesktopApp{},
+			Reasons:            []string{},
+			RecommendedActions: []AntiBanAction{},
+		}
+	}
+	var conflictingAdapters []DeviceEnvVPNAdapter
+	var routerEnvAlerts []DeviceEnvAlertNotice
+	if a.deviceEnv != nil {
+		lastSnap := a.deviceEnv.Snapshot()
+		conflictingAdapters = lastSnap.VPNTunAdapters
+		routerEnvAlerts = a.deviceEnv.LastAlerts()
+	}
+	var feedAlerts []DesktopAlertItem
+	if a.feed != nil {
+		feedAlerts = a.feed.Snapshot().Alerts
+	}
+	return a.antiBan.Evaluate(conflictingAdapters, routerEnvAlerts, feedAlerts)
+}
+
+func (a *AppController) SnoozeAntiBanGuard(minutes int) time.Time {
+	if a.antiBan == nil {
+		return time.Time{}
+	}
+	if minutes <= 0 {
+		minutes = int(DefaultAntiBanSnoozeDuration / time.Minute)
+	} else if minutes > MaxAntiBanSnoozeMinutes {
+		minutes = MaxAntiBanSnoozeMinutes
+	}
+	return a.antiBan.Snooze(time.Duration(minutes) * time.Minute)
 }
 
 func (a *AppController) CleanHostsConflicts() (HostsCleanResult, error) {

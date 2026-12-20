@@ -186,6 +186,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/anti-risk/snooze", wp.handleAntiRiskSnooze)
 	mux.HandleFunc("/api/anti-risk/dismiss", wp.handleAntiRiskDismiss)
 	mux.HandleFunc("/api/anti-risk/clean-hosts", wp.handleAntiRiskCleanHosts)
+	mux.HandleFunc("/api/antiban/snooze", wp.handleAntiBanSnooze)
 	mux.HandleFunc("/api/ai/chat", wp.handleAIChat)
 	mux.HandleFunc("/api/ai/capture-screen", wp.handleAICaptureScreen)
 	mux.HandleFunc("/api/ai/plan/confirm", wp.handleAIPlanConfirm)
@@ -1000,6 +1001,31 @@ func (wp *WebPanelServer) handleAntiRiskSnooze(w http.ResponseWriter, r *http.Re
 		"id":            strings.TrimSpace(req.ID),
 		"snoozed_until": until.Format(time.RFC3339),
 		"alerts":        wp.app.GetAntiRiskAlerts(),
+	})
+}
+
+func (wp *WebPanelServer) handleAntiBanSnooze(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Minutes int `json:"minutes"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+			return
+		}
+	}
+	if req.Minutes <= 0 {
+		req.Minutes = int(DefaultAntiBanSnoozeDuration / time.Minute)
+	}
+	until := wp.app.SnoozeAntiBanGuard(req.Minutes)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"snoozed_until": until.UTC().Format(time.RFC3339),
+		"antiban_guard": wp.app.GetAntiBanGuardStatus(),
 	})
 }
 

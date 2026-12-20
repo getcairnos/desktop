@@ -47,6 +47,26 @@ const panelBodyHTML = `<body>
         <button type="button" class="btn btn-xs anti-risk-banner-btn" id="btnOpenRiskDrawer">查看处理</button>
       </div>
 
+      <!-- 0.25 高风控桌面应用交互式守护卡片（仅在活跃高风控 App 与本机/出口风险同时存在且未暂缓时显示） -->
+      <section class="antiban-guard-card hidden" id="antiBanGuardCard" role="alert" aria-live="polite">
+        <div class="antiban-guard-head">
+          <div class="antiban-guard-title-wrap">
+            <span class="brand-dot err" id="antiBanGuardDot" aria-hidden="true"></span>
+            <span class="antiban-guard-title" id="antiBanGuardTitle">高风控应用运行守护</span>
+          </div>
+          <span class="pill err" id="antiBanGuardPill">高风险</span>
+        </div>
+        <div class="antiban-guard-apps" id="antiBanGuardApps"></div>
+        <div class="antiban-guard-reasons" id="antiBanGuardReasons"></div>
+        <div class="antiban-guard-guidance" id="antiBanGuardGuidance"></div>
+        <div class="antiban-guard-actions">
+          <button type="button" class="btn btn-xs btn-primary" id="btnAntiBanInspect">查看冲突与修复</button>
+          <button type="button" class="btn btn-xs" id="btnAntiBanJointDiag">导出联合排障包</button>
+          <button type="button" class="btn btn-xs" id="btnAntiBanSnooze">暂缓 30 分钟</button>
+        </div>
+        <div class="msg-hint" id="antiBanGuardHint"></div>
+      </section>
+
       <!-- 0.5 离网 + 海外 AI 情境感知按需引导卡（温和蓝/琥珀样式，绝不用报错红，默认 hidden） -->
       <section class="away-ai-card hidden" id="awayAIPromptCard" role="region" aria-live="polite">
         <div class="away-ai-head">

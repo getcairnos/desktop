@@ -130,6 +130,7 @@ type DeviceEnvSnapshot struct {
 	VPNTunConflict       bool                  `json:"vpn_tun_conflict"`
 	VPNTunAdapters       []DeviceEnvVPNAdapter `json:"vpn_tun_adapters,omitempty"`
 	ActiveRiskApps       []string              `json:"active_risk_apps,omitempty"`
+	ActiveHighRiskApps   []HighRiskDesktopApp  `json:"active_high_risk_apps,omitempty"`
 	HelperVersion        string                `json:"helper_version,omitempty"`
 	ReportedAt           string                `json:"reported_at,omitempty"`
 }
@@ -494,6 +495,7 @@ func collectLocalDeviceEnvSnapshot(routerIP string, connected bool, getRunningAp
 		VPNTunConflict:       len(local.ConflictingAdapters) > 0,
 		VPNTunAdapters:       local.ConflictingAdapters,
 		ActiveRiskApps:       riskApps,
+		ActiveHighRiskApps:   DetectActiveHighRiskDesktopApps(),
 		HelperVersion:        AppVersion,
 		ReportedAt:           time.Now().UTC().Format(time.RFC3339),
 	}
@@ -574,6 +576,9 @@ func (r *DeviceEnvReporter) Snapshot() DeviceEnvSnapshot {
 	}
 	if len(r.lastSnap.ActiveRiskApps) > 0 {
 		cp.ActiveRiskApps = append([]string(nil), r.lastSnap.ActiveRiskApps...)
+	}
+	if len(r.lastSnap.ActiveHighRiskApps) > 0 {
+		cp.ActiveHighRiskApps = append([]HighRiskDesktopApp(nil), r.lastSnap.ActiveHighRiskApps...)
 	}
 	if r.lastSnap.OSEnv != nil {
 		osCopy := *r.lastSnap.OSEnv

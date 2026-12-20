@@ -48,6 +48,7 @@ const panelScriptHTML = `<script>
     roamingConnected: false,
     roamingCardManualExpanded: false,
     awayAIPrompt: null,
+    antiBanGuard: null,
     routerProbeMap: {},
     routerProbeRecommendedID: '',
     routerProbing: false,
@@ -513,6 +514,7 @@ const panelScriptHTML = `<script>
       state.roamingAuto = snap.roaming_auto;
     }
     renderAwayAIPrompt(snap.away_ai_prompt || null);
+    renderAntiBanGuard(snap.antiban_guard || null);
     updateRoamingCardVisibility();
 
     var chkAuto = $('chkAutoStart');
@@ -907,6 +909,49 @@ const panelScriptHTML = `<script>
       descEl.textContent = prompt.message || '为避免出口 IP 变化触发账号风控，是否开启「随身 AI 护航」经我的路由器安全访问？';
     }
     card.className = 'away-ai-card';
+  }
+
+  function renderAntiBanGuard(guard) {
+    state.antiBanGuard = guard || null;
+    var card = $('antiBanGuardCard');
+    if (!card) return;
+    if (!guard || !guard.active || guard.snoozed || guard.risk_level === 'ok') {
+      card.className = 'antiban-guard-card hidden';
+      setHint($('antiBanGuardHint'), '', '');
+      return;
+    }
+    var isCritical = guard.risk_level === 'critical';
+    card.className = 'antiban-guard-card' + (isCritical ? '' : ' sev-warn');
+    var dot = $('antiBanGuardDot');
+    if (dot) dot.className = 'brand-dot ' + (isCritical ? 'err' : 'warn');
+    var pill = $('antiBanGuardPill');
+    if (pill) setPill(pill, isCritical ? '高风险' : '需注意', isCritical ? 'err' : 'warn');
+    var appsEl = $('antiBanGuardApps');
+    if (appsEl) {
+      var apps = Array.isArray(guard.active_apps) ? guard.active_apps : [];
+      if (apps.length > 0) {
+        appsEl.innerHTML = '<span>正在运行：</span>' + apps.map(function (a) {
+          var name = escHTML((a && (a.display_name || a.process_name)) || '');
+          var proc = escHTML((a && a.process_name) || '');
+          return '<span class="pill" title="' + proc + '">' + name + '</span>';
+        }).join('');
+        appsEl.classList.remove('hidden');
+      } else {
+        appsEl.innerHTML = '';
+        appsEl.classList.add('hidden');
+      }
+    }
+    var reasonsEl = $('antiBanGuardReasons');
+    if (reasonsEl) {
+      var reasons = Array.isArray(guard.reasons) ? guard.reasons : [];
+      reasonsEl.innerHTML = reasons.slice(0, 3).map(function (r) {
+        return '<span class="antiban-guard-reason-line">• ' + escHTML(r) + '</span>';
+      }).join('');
+    }
+    var guidanceEl = $('antiBanGuardGuidance');
+    if (guidanceEl) {
+      guidanceEl.textContent = guard.guidance || '为保护账号稳定，请勿更换固定落地出口；请先排查本机冲突代理/虚拟网卡。';
+    }
   }
 
   function updateRoamingCardVisibility() {
@@ -4235,44 +4280,92 @@ const panelScriptHTML = `<script>
       + pad2(d.getMinutes())
       + pad2(d.getSeconds());
   }
+  async function exportJointDiagBundle(btn, hintEl, idleLabel) {
+    if (!btn) return;
+    btn.disabled = true;
+    btn.textContent = '正在导出联合排障包...';
+    setHint(hintEl, '正在采集电脑与路由器脱敏诊断信息...', '');
+    try {
+      var resp = await fetch('/api/joint-diag', { cache: 'no-store' });
+      var rawText = await resp.text();
+      if (!resp.ok) {
+        throw new Error('HTTP ' + resp.status);
+      }
+      var parsed = null;
+      try { parsed = JSON.parse(rawText); } catch (_) { parsed = null; }
+      if (!parsed || !parsed.format) {
+        throw new Error('诊断包格式异常');
+      }
+      var fileName = 'cairn-joint-diag-' + formatJointDiagTimestamp(new Date()) + '.json';
+      var blob = new Blob([rawText], { type: 'application/json;charset=utf-8' });
+      var dlUrl = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(dlUrl); }, 1000);
+      if (parsed && parsed.router_error) {
+        setHint(hintEl, '已导出本机排障包（路由器暂不可达，已脱敏，可直接发给客服排查）', 'ok');
+      } else {
+        setHint(hintEl, '已导出联合排障包（已脱敏，可直接发给客服排查）', 'ok');
+      }
+    } catch (e) {
+      setHint(hintEl, '导出联合排障包失败：' + (e && e.message ? e.message : '未知错误'), 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = idleLabel;
+    }
+  }
   var exportJointDiagBtn = $('btnExportJointDiag');
   if (exportJointDiagBtn) {
-    exportJointDiagBtn.addEventListener('click', async function () {
+    exportJointDiagBtn.addEventListener('click', function () {
+      exportJointDiagBundle(this, $('localStatusHint'), '导出联合排障包（电脑+路由器）');
+    });
+  }
+  var antiBanInspectBtn = $('btnAntiBanInspect');
+  if (antiBanInspectBtn) {
+    antiBanInspectBtn.addEventListener('click', function () {
+      var alerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
+      if (alerts.length > 0) {
+        openRiskDrawer();
+        return;
+      }
+      setActiveTab('devices', true);
+      var statusCard = $('popoverLocalStatusCard');
+      if (statusCard && statusCard.scrollIntoView) {
+        statusCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  }
+  var antiBanJointDiagBtn = $('btnAntiBanJointDiag');
+  if (antiBanJointDiagBtn) {
+    antiBanJointDiagBtn.addEventListener('click', function () {
+      exportJointDiagBundle(this, $('antiBanGuardHint'), '导出联合排障包');
+    });
+  }
+  var antiBanSnoozeBtn = $('btnAntiBanSnooze');
+  if (antiBanSnoozeBtn) {
+    antiBanSnoozeBtn.addEventListener('click', async function () {
       var btn = this;
       btn.disabled = true;
-      btn.textContent = '正在导出联合排障包...';
-      setHint($('localStatusHint'), '正在采集电脑与路由器脱敏诊断信息...', '');
+      setHint($('antiBanGuardHint'), '正在暂缓提醒 30 分钟...', '');
       try {
-        var resp = await fetch('/api/joint-diag', { cache: 'no-store' });
-        var rawText = await resp.text();
-        if (!resp.ok) {
-          throw new Error('HTTP ' + resp.status);
+        var res = await apiJSON('/api/antiban/snooze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ minutes: 30 })
+        });
+        if (!res.ok) {
+          setHint($('antiBanGuardHint'), (res.data && res.data.error) || '暂缓失败，请重试', 'err');
+          return;
         }
-        var parsed = null;
-        try { parsed = JSON.parse(rawText); } catch (_) { parsed = null; }
-        if (!parsed || !parsed.format) {
-          throw new Error('诊断包格式异常');
-        }
-        var fileName = 'cairn-joint-diag-' + formatJointDiagTimestamp(new Date()) + '.json';
-        var blob = new Blob([rawText], { type: 'application/json;charset=utf-8' });
-        var dlUrl = URL.createObjectURL(blob);
-        var a = document.createElement('a');
-        a.href = dlUrl;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(function () { URL.revokeObjectURL(dlUrl); }, 1000);
-        if (parsed && parsed.router_error) {
-          setHint($('localStatusHint'), '已导出本机排障包（路由器暂不可达，已脱敏，可直接发给客服排查）', 'ok');
-        } else {
-          setHint($('localStatusHint'), '已导出联合排障包（已脱敏，可直接发给客服排查）', 'ok');
-        }
+        renderAntiBanGuard((res.data && res.data.antiban_guard) || { active: false, snoozed: true, risk_level: 'ok' });
       } catch (e) {
-        setHint($('localStatusHint'), '导出联合排障包失败：' + (e && e.message ? e.message : '未知错误'), 'err');
+        setHint($('antiBanGuardHint'), '暂缓失败：' + (e && e.message ? e.message : '网络异常'), 'err');
       } finally {
         btn.disabled = false;
-        btn.textContent = '导出联合排障包（电脑+路由器）';
       }
     });
   }

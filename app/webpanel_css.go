@@ -541,6 +541,96 @@ html[data-active-tab="settings"] .tab-pane[data-pane="settings"] {
   border-color: var(--amber);
   color: #111318;
 }
+/* Interactive High-Risk Desktop App Anti-Ban Guard Card */
+.antiban-guard-card {
+  flex-shrink: 0;
+  border-radius: var(--radius);
+  border: 1px solid rgba(229, 72, 77, 0.42);
+  background: var(--red-soft);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.antiban-guard-card.sev-warn {
+  border-color: rgba(255, 178, 36, 0.48);
+  background: var(--amber-soft);
+}
+.antiban-guard-card.hidden { display: none; }
+.antiban-guard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.antiban-guard-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.antiban-guard-title {
+  font-size: var(--text-action);
+  font-weight: 600;
+  color: var(--red-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.antiban-guard-card.sev-warn .antiban-guard-title {
+  color: var(--amber-text);
+}
+.antiban-guard-apps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: var(--text-badge);
+  color: var(--text-2);
+  min-width: 0;
+}
+.antiban-guard-apps .pill {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 11px;
+  background: var(--card);
+}
+.antiban-guard-reasons {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: var(--text-body);
+  color: var(--text);
+  line-height: 1.4;
+  word-break: break-word;
+}
+.antiban-guard-reason-line {
+  display: block;
+}
+.antiban-guard-guidance {
+  font-size: var(--text-badge);
+  color: var(--text-2);
+  line-height: 1.4;
+  word-break: break-word;
+}
+.antiban-guard-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.antiban-guard-actions .btn {
+  flex-shrink: 0;
+}
+.antiban-guard-card .msg-hint:empty {
+  display: none;
+}
 .risk-drawer {
   z-index: 32;
 }
