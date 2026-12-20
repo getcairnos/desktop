@@ -43,6 +43,7 @@ func TestRemoteLan_AllowedServicesDefensiveFilterAndLaunchGuard(t *testing.T) {
 
 	statePath := filepath.Join(t.TempDir(), "remote_lan_state.json")
 	mgr := NewRemoteLanManager(statePath, "dev-pc", nil)
+	defer mgr.Stop()
 	var launched []string
 	mgr.launchCmdFn = func(name string, args ...string) error {
 		launched = append(launched, name+" "+strings.Join(args, " "))
@@ -95,6 +96,7 @@ func TestRemoteLan_AllowedServicesDefensiveFilterAndLaunchGuard(t *testing.T) {
 
 	// Reload from disk and verify persistence of allowed_services
 	mgr2 := NewRemoteLanManager(statePath, "dev-pc", nil)
+	defer mgr2.Stop()
 	mgr2.mu.RLock()
 	if len(mgr2.state.Routers) != 1 || len(mgr2.state.Routers[0].AllowedServices) != 2 {
 		mgr2.mu.RUnlock()

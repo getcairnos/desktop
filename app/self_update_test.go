@@ -924,6 +924,7 @@ func TestSelfUpdateMaybeTriggerBackgroundCheck(t *testing.T) {
 	defer ts.Close()
 
 	mgr := NewSelfUpdateManager(nil, nil, nil)
+	defer mgr.Stop()
 	mgr.exePathFn = func() (string, error) { return exePath, nil }
 	mgr.baseURLOvr = ts.URL // 404 for router meta, deterministic offline
 	mgr.githubMetaURLOvr = ts.URL + "/latest.json"
@@ -1045,6 +1046,7 @@ func TestHandleUpdateStatusAutoQueryParam(t *testing.T) {
 	defer ts.Close()
 
 	mgr := NewSelfUpdateManager(nil, nil, nil)
+	defer mgr.Stop()
 	mgr.exePathFn = func() (string, error) { return exePath, nil }
 	mgr.baseURLOvr = ts.URL
 	mgr.githubMetaURLOvr = ts.URL + "/latest.json"

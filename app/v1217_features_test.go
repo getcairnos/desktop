@@ -213,6 +213,11 @@ func TestSavedRoutersPersistenceSwitchDeleteAndClearStalePairError(t *testing.T)
 	app := NewAppController("192.168.101.1", 80)
 	app.settingsPath = filepath.Join(tmpDir, "helper_settings.json")
 	app.cachePath = filepath.Join(tmpDir, "pairing.json")
+	app.roaming.cachePath = filepath.Join(tmpDir, "roaming_profile.json")
+	app.procCatalog.cachePath = filepath.Join(tmpDir, "ai_process_catalog.json")
+	app.roaming.networkSnapFn = func() ([]string, []string) { return []string{"172.20.10.1"}, nil }
+	app.roaming.localIPsFn = func() []string { return []string{"172.20.10.5"} }
+	app.computeShareUserToggled = true
 	app.syncMcpClientsFn = func(mcpURL, token, serverName string) []McpClientSyncResult { return nil }
 	defer app.Shutdown()
 

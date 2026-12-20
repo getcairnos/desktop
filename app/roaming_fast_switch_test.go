@@ -217,6 +217,7 @@ func TestRoamingGuardPreProbeTeardownAndHomeLANWakeup(t *testing.T) {
 		func() bool { return true },
 		nil,
 	)
+	defer rm.Stop()
 	rc := NewRouterClient("192.168.101.1", 80)
 	rc.BaseURL = routerSrv.URL
 	rm.clientOverride = rc
@@ -253,10 +254,10 @@ func TestRoamingGuardPreProbeTeardownAndHomeLANWakeup(t *testing.T) {
 	if elapsed >= 500*time.Millisecond {
 		t.Fatalf("expected CheckOnce not to block on 800ms profile sync, took %v", elapsed)
 	}
-	// Cancel any in-flight async profile sync before t.TempDir() cleanup to avoid Windows RemoveAll race.
+	// Deterministically cancel and wait for any in-flight async profile sync before t.TempDir() cleanup.
 	stopProfile()
+	rm.Stop()
 	routerSrv.Close()
-	time.Sleep(30 * time.Millisecond)
 }
 
 func TestDefaultProbeLoopbackPortRequiresRealHTTPResponse(t *testing.T) {

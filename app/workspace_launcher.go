@@ -741,6 +741,9 @@ type WorkspaceManager struct {
 	runtimes       map[string]*workspaceRuntimeEntry
 	cachedSlots    []WorkspaceSlotOption
 	supportedSlots bool
+	activeProcs    int
+	procIdleCh     chan struct{}
+	stopped        bool
 }
 
 func NewWorkspaceManager(
@@ -1008,6 +1011,13 @@ func (m *WorkspaceManager) ensureBridgeLocked(wsID string) (*WorkspaceBridgeProx
 // LaunchWorkspace starts an isolated Chromium browser instance with per-process TZ/LANG,
 // dedicated profile directory, WebRTC non-proxied UDP block, and optional slot-locked local bridge proxy.
 func (m *WorkspaceManager) LaunchWorkspace(id string) (WorkspaceItemStatus, error) {
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return WorkspaceItemStatus{}, fmt.Errorf("工作舱管理器已关闭")
+	}
+	m.mu.Unlock()
+
 	ws, ok := m.lookupProfile(id)
 	if !ok {
 		return WorkspaceItemStatus{}, fmt.Errorf("未找到工作舱 %s", id)
@@ -1037,6 +1047,10 @@ func (m *WorkspaceManager) LaunchWorkspace(id string) (WorkspaceItemStatus, erro
 
 	bridgeAddr := ""
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return WorkspaceItemStatus{}, fmt.Errorf("工作舱管理器已关闭")
+	}
 	if needSlotBridge {
 		proxy, pErr := m.ensureBridgeLocked(ws.ID)
 		if pErr != nil {
@@ -1058,13 +1072,24 @@ func (m *WorkspaceManager) LaunchWorkspace(id string) (WorkspaceItemStatus, erro
 	pid := cmd.Process.Pid
 
 	m.mu.Lock()
-	rt := m.runtimes[ws.ID]
-	if rt == nil {
-		rt = &workspaceRuntimeEntry{}
-		m.runtimes[ws.ID] = rt
+	stoppedAfterStart := m.stopped
+	if m.activeProcs == 0 {
+		m.procIdleCh = make(chan struct{})
 	}
-	rt.pid = pid
+	m.activeProcs++
+	if !stoppedAfterStart {
+		rt := m.runtimes[ws.ID]
+		if rt == nil {
+			rt = &workspaceRuntimeEntry{}
+			m.runtimes[ws.ID] = rt
+		}
+		rt.pid = pid
+	}
 	m.mu.Unlock()
+
+	if stoppedAfterStart && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
 
 	go func(wsID string, startedPID int, proc *exec.Cmd) {
 		_ = proc.Wait()
@@ -1072,8 +1097,20 @@ func (m *WorkspaceManager) LaunchWorkspace(id string) (WorkspaceItemStatus, erro
 		if cur, ok := m.runtimes[wsID]; ok && cur != nil && cur.pid == startedPID {
 			cur.pid = 0
 		}
+		m.activeProcs--
+		if m.activeProcs <= 0 {
+			m.activeProcs = 0
+			if m.procIdleCh != nil {
+				close(m.procIdleCh)
+				m.procIdleCh = nil
+			}
+		}
 		m.mu.Unlock()
 	}(ws.ID, pid, cmd)
+
+	if stoppedAfterStart {
+		return WorkspaceItemStatus{}, fmt.Errorf("工作舱管理器已关闭")
+	}
 
 	return WorkspaceItemStatus{
 		Profile:      ws,
@@ -1085,9 +1122,35 @@ func (m *WorkspaceManager) LaunchWorkspace(id string) (WorkspaceItemStatus, erro
 	}, nil
 }
 
+// WaitProcesses blocks until all launched workspace child processes exit or timeout elapses,
+// using a mutex-protected idle channel with zero background helper goroutines.
+func (m *WorkspaceManager) WaitProcesses(timeout time.Duration) bool {
+	m.mu.Lock()
+	if m.activeProcs == 0 || m.procIdleCh == nil {
+		m.mu.Unlock()
+		return true
+	}
+	ch := m.procIdleCh
+	m.mu.Unlock()
+
+	if timeout <= 0 {
+		<-ch
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (m *WorkspaceManager) Shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.stopped = true
 	for _, rt := range m.runtimes {
 		if rt != nil && rt.proxy != nil {
 			rt.proxy.Close()

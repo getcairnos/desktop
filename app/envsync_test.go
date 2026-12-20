@@ -333,6 +333,7 @@ func TestToolBusEnvToolsWebPanelRegionAndSignOutGuard(t *testing.T) {
 
 	app := NewAppController("127.0.0.1", 1)
 	app.settingsPath = filepath.Join(t.TempDir(), "helper_settings.json")
+	defer app.Shutdown()
 	wp, err := StartWebPanelServer(app)
 	if err != nil {
 		t.Fatal(err)

@@ -88,6 +88,14 @@ type AppController struct {
 	roamingInviteDirectClientOvr *RouterClient
 	roamingInviteWaitTimeout     time.Duration
 	syncMcpClientsFn             func(mcpURL, token, serverName string) []McpClientSyncResult
+
+	// Lifecycle coordination for background async tasks so Shutdown() drains cleanly before TempDir cleanup
+	bgCtx             context.Context
+	bgCancel          context.CancelFunc
+	bgWG              sync.WaitGroup
+	shuttingDown      bool
+	tunnelExitTimerMu sync.Mutex
+	tunnelExitTimer   *time.Timer
 }
 
 func NewAppController(routerIP string, routerPort int) *AppController {
@@ -144,6 +152,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	if tokenGenerated && strings.TrimSpace(sPath) != "" {
 		_ = SaveHelperSettingsAt(sPath, a.currentSettingsLocked())
 	}
+	a.bgCtx, a.bgCancel = context.WithCancel(context.Background())
 	a.sentinel = NewToolBusSentinel(a.clientID, a.clientName, a.onBusStateChanged, a.onBusInvocation)
 	a.sentinel.SetDispatcher(a.dispatchBusTool)
 	a.feed = NewDesktopFeedManager(a.IsNotificationsMuted, a.onFeedBalloon)
@@ -184,7 +193,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 	a.aiGuard = NewRoamingAIGuardEngine(a.roamingSplitMode, a.roamingFailClosed)
 	a.roamingIngress = NewRoamingIngressClient(RoamingIngressConfig{ClientID: a.clientID}, a.aiGuard)
 	a.roamingIngress.SetCallbacks(func(reason string) {
-		go a.pushWFPPolicyToService()
+		a.triggerPushWFPPolicyAsync()
 		a.requestTrayRefresh()
 		if a.deviceEnv != nil {
 			a.deviceEnv.TriggerReport()
@@ -198,7 +207,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 			a.onFeedBalloon(AppNameCN+" · 漫游隧道断链熔断", "与自家成蹊路由器心跳连续超时，已切入 Fail-Closed 保护防止 IP 漂移。")
 		}
 	}, func() {
-		go a.pushWFPPolicyToService()
+		a.triggerPushWFPPolicyAsync()
 		a.requestTrayRefresh()
 		if a.deviceEnv != nil {
 			a.deviceEnv.TriggerReport()
@@ -238,7 +247,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.roaming.NotifyZeroDriverTunnelConnected(endpoint, latencyMs)
 		if a.aiGuard != nil {
 			a.aiGuard.UpdateGuardState(GuardStateRoamingConnected)
-			go a.pushWFPPolicyToService()
+			a.triggerPushWFPPolicyAsync()
 		}
 		a.startRoamingIngressAndPolicySync()
 		a.requestTrayRefresh()
@@ -256,14 +265,10 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		if a.aiGuard != nil && a.roaming != nil {
 			if a.roaming.Status().State != RoamingStateAtHomeLAN {
 				a.aiGuard.UpdateGuardState(GuardStateRoamingFailClosed)
-				go a.pushWFPPolicyToService()
+				a.triggerPushWFPPolicyAsync()
 			}
 		}
-		time.AfterFunc(2*time.Second, func() {
-			if a.roaming != nil {
-				a.roaming.ProbeNow()
-			}
-		})
+		a.scheduleTunnelExitProbe(2 * time.Second)
 	})
 	a.roamingTunnel.SetOnStateChanged(a.requestTrayRefresh)
 	a.feed.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
@@ -619,12 +624,70 @@ func (a *AppController) SetPanel(p *WebPanelServer) {
 	a.mu.Unlock()
 }
 
-func (a *AppController) LoadCacheAndConnect() bool {
+func (a *AppController) runAsync(fn func(ctx context.Context)) bool {
+	if fn == nil {
+		return false
+	}
+	a.mu.Lock()
+	if a.shuttingDown {
+		a.mu.Unlock()
+		return false
+	}
+	if a.bgCtx == nil {
+		a.bgCtx, a.bgCancel = context.WithCancel(context.Background())
+	}
+	ctx := a.bgCtx
+	a.bgWG.Add(1)
+	a.mu.Unlock()
+
 	go func() {
+		defer a.bgWG.Done()
+		fn(ctx)
+	}()
+	return true
+}
+
+func (a *AppController) scheduleTunnelExitProbe(delay time.Duration) {
+	a.mu.RLock()
+	shuttingDown := a.shuttingDown
+	a.mu.RUnlock()
+	if shuttingDown {
+		return
+	}
+	a.tunnelExitTimerMu.Lock()
+	if a.tunnelExitTimer != nil {
+		a.tunnelExitTimer.Stop()
+	}
+	a.tunnelExitTimer = time.AfterFunc(delay, func() {
+		a.mu.RLock()
+		stopping := a.shuttingDown
+		roaming := a.roaming
+		a.mu.RUnlock()
+		if !stopping && roaming != nil {
+			roaming.ProbeNow()
+		}
+	})
+	a.tunnelExitTimerMu.Unlock()
+}
+
+func (a *AppController) stopTunnelExitProbeTimer() {
+	a.tunnelExitTimerMu.Lock()
+	if a.tunnelExitTimer != nil {
+		a.tunnelExitTimer.Stop()
+		a.tunnelExitTimer = nil
+	}
+	a.tunnelExitTimerMu.Unlock()
+}
+
+func (a *AppController) LoadCacheAndConnect() bool {
+	a.runAsync(func(ctx context.Context) {
+		if ctx.Err() != nil {
+			return
+		}
 		if exePath, err := os.Executable(); err == nil && strings.TrimSpace(exePath) != "" {
 			CleanupStaleUpdateBackups(exePath)
 		}
-	}()
+	})
 	if a.selfUpdate != nil {
 		a.selfUpdate.Start()
 	}
@@ -645,7 +708,7 @@ func (a *AppController) LoadCacheAndConnect() bool {
 	a.mu.RLock()
 	gwCfg := a.buildComputeGatewayConfigLocked(a.computeGwEnabled)
 	a.mu.RUnlock()
-	_ = a.computeGateway.ApplyConfig(gwCfg)
+	_ = a.applyComputeGatewayIfActive(gwCfg)
 	a.syncKeepAwake()
 
 	cached, err := ReadPairingCacheAt(a.cachePath)
@@ -683,10 +746,14 @@ func (a *AppController) LoadCacheAndConnect() bool {
 
 	a.sentinel.Start(*cached, nil)
 	a.feed.Start(*cached, nil)
-	go a.syncProcessCatalogAsync()
-	go a.maybeAutoEnableComputeShareAfterPairing()
+	a.runAsync(func(ctx context.Context) { a.syncProcessCatalogWithContext(ctx) })
+	a.runAsync(func(ctx context.Context) { a.maybeAutoEnableComputeShareWithContext(ctx) })
 	a.compute.Start(*cached, nil)
-	go a.workspaces.FetchRouterSlots(context.Background())
+	a.runAsync(func(ctx context.Context) {
+		if a.workspaces != nil {
+			a.workspaces.FetchRouterSlots(ctx)
+		}
+	})
 	return true
 }
 
@@ -981,10 +1048,7 @@ func (a *AppController) SwitchSavedRouter(id string) (StatusSnapshot, error) {
 	a.sentinel.Start(creds, nil)
 	a.feed.Start(creds, nil)
 	a.compute.Start(creds, nil)
-	go a.syncProcessCatalogAsync()
-	go a.workspaces.FetchRouterSlots(context.Background())
-	go a.procTel.SyncOnce(context.Background(), true)
-	go a.roaming.CheckOnce(context.Background())
+	a.launchPostConnectSyncTasks()
 	if a.deviceEnv != nil {
 		a.deviceEnv.TriggerReport()
 	}
@@ -1082,7 +1146,10 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 	if a.pairCancel != nil {
 		a.pairCancel()
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	if a.bgCtx == nil {
+		a.bgCtx, a.bgCancel = context.WithCancel(context.Background())
+	}
+	ctx, cancel := context.WithCancel(a.bgCtx)
 	a.pairCancel = cancel
 	a.pairing = true
 	a.pairMessage = "正在向成蹊路由器发起一键配对请求..."
@@ -1120,7 +1187,7 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 		tray.RequestUpdate(AppNameCN+" · 等待网页允许", fmt.Sprintf("请在路由器网页 (%s) 顶部点击「允许连接」完成授权。", RouterBaseURL(ip, port)))
 	}
 
-	go func() {
+	if !a.runAsync(func(_ context.Context) {
 		defer cancel()
 		creds, waitErr := rc.WaitWebApproval(ctx, reqID, 2*time.Second, time.Duration(DefaultPairSec)*time.Second, func(id, st string) {
 			a.mu.Lock()
@@ -1140,8 +1207,13 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 			}
 			return
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		a.finishPairing(creds)
-	}()
+	}) {
+		cancel()
+	}
 
 	return nil
 }
@@ -1216,10 +1288,7 @@ func (a *AppController) finishPairing(creds PairingCache) {
 	a.sentinel.Start(creds, nil)
 	a.feed.Start(creds, nil)
 	a.compute.Start(creds, nil)
-	go a.syncProcessCatalogAsync()
-	go a.workspaces.FetchRouterSlots(context.Background())
-	go a.procTel.SyncOnce(context.Background(), true)
-	go a.roaming.CheckOnce(context.Background())
+	a.launchPostConnectSyncTasks()
 
 	if tray != nil {
 		updatedCnt := 0
@@ -1390,7 +1459,7 @@ func (a *AppController) SetComputeConfig(ctx context.Context, authorized *bool, 
 		_ = SaveHelperSettingsAt(sPath, settings)
 	}
 	if masterChanged {
-		_ = a.computeGateway.ApplyConfig(gwCfg)
+		_ = a.applyComputeGatewayIfActive(gwCfg)
 		a.syncKeepAwake()
 	}
 	if creds != nil && strings.TrimSpace(creds.McpToken) != "" {
@@ -1408,9 +1477,22 @@ func (a *AppController) RunComputeSelfTest(ctx context.Context, engineOverride s
 	return a.compute.RunSelfTest(ctx, engineOverride)
 }
 
+func (a *AppController) applyComputeGatewayIfActive(cfg ComputeGatewayConfig) error {
+	if a.computeGateway == nil {
+		return nil
+	}
+	a.mu.RLock()
+	stopping := a.shuttingDown
+	a.mu.RUnlock()
+	if stopping {
+		return nil
+	}
+	return a.computeGateway.ApplyConfig(cfg)
+}
+
 func (a *AppController) syncKeepAwake() {
 	a.mu.RLock()
-	shouldAwake := a.computeGwEnabled && a.computeGwKeepAwake
+	shouldAwake := !a.shuttingDown && a.computeGwEnabled && a.computeGwKeepAwake
 	guard := a.keepAwake
 	a.mu.RUnlock()
 	if guard != nil {
@@ -1444,17 +1526,49 @@ func (a *AppController) GetComputeGatewayStatus(ctx context.Context) ComputeGate
 // notice that sharing was auto-enabled after pairing and can be turned off anytime. Once the
 // user manually toggles the switch off, computeShareUserToggled becomes true and future
 // pairings/restarts will never re-enable it.
+func (a *AppController) launchPostConnectSyncTasks() {
+	a.runAsync(func(ctx context.Context) { a.syncProcessCatalogWithContext(ctx) })
+	a.runAsync(func(ctx context.Context) {
+		if a.workspaces != nil {
+			a.workspaces.FetchRouterSlots(ctx)
+		}
+	})
+	a.runAsync(func(ctx context.Context) {
+		if a.procTel != nil {
+			_ = a.procTel.SyncOnce(ctx, true)
+		}
+	})
+	a.runAsync(func(ctx context.Context) {
+		if a.roaming != nil {
+			a.roaming.CheckOnce(ctx)
+		}
+	})
+}
+
 func (a *AppController) maybeAutoEnableComputeShareAfterPairing() bool {
+	return a.maybeAutoEnableComputeShareWithContext(context.Background())
+}
+
+func (a *AppController) maybeAutoEnableComputeShareWithContext(parentCtx context.Context) bool {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	a.mu.RLock()
-	if a.computeShareUserToggled || a.computeAuth || a.computeGwEnabled {
+	if a.shuttingDown || a.computeShareUserToggled || a.computeAuth || a.computeGwEnabled {
 		a.mu.RUnlock()
 		return false
 	}
 	a.mu.RUnlock()
 
-	scanCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	if parentCtx.Err() != nil {
+		return false
+	}
+	scanCtx, cancel := context.WithTimeout(parentCtx, 6*time.Second)
 	engines := a.compute.RefreshEngines(scanCtx)
 	cancel()
+	if parentCtx.Err() != nil {
+		return false
+	}
 
 	hasReady := false
 	for _, eng := range engines {
@@ -1468,7 +1582,7 @@ func (a *AppController) maybeAutoEnableComputeShareAfterPairing() bool {
 	}
 
 	a.mu.Lock()
-	if a.computeShareUserToggled || a.computeAuth || a.computeGwEnabled {
+	if a.shuttingDown || a.computeShareUserToggled || a.computeAuth || a.computeGwEnabled {
 		a.mu.Unlock()
 		return false
 	}
@@ -1497,14 +1611,15 @@ func (a *AppController) maybeAutoEnableComputeShareAfterPairing() bool {
 	if strings.TrimSpace(sPath) != "" {
 		_ = SaveHelperSettingsAt(sPath, settings)
 	}
-	_ = a.computeGateway.ApplyConfig(gwCfg)
+	_ = a.applyComputeGatewayIfActive(gwCfg)
 	a.syncKeepAwake()
 	if creds != nil && strings.TrimSpace(creds.McpToken) != "" {
-		go func(c PairingCache) {
-			hbCtx, hbCancel := context.WithTimeout(context.Background(), 6*time.Second)
+		c := *creds
+		a.runAsync(func(bgCtx context.Context) {
+			hbCtx, hbCancel := context.WithTimeout(bgCtx, 6*time.Second)
 			defer hbCancel()
 			_ = a.compute.SendHeartbeatOnce(hbCtx, c, nil)
-		}(*creds)
+		})
 	}
 	a.compute.NotifyConfigChanged()
 	return true
@@ -1565,14 +1680,15 @@ func (a *AppController) SetComputeGatewayConfig(ctx context.Context, enabled *bo
 	if strings.TrimSpace(sPath) != "" {
 		_ = SaveHelperSettingsAt(sPath, settings)
 	}
-	applyErr := a.computeGateway.ApplyConfig(gwCfg)
+	applyErr := a.applyComputeGatewayIfActive(gwCfg)
 	a.syncKeepAwake()
 	if creds != nil && strings.TrimSpace(creds.McpToken) != "" {
-		go func(c PairingCache) {
-			hbCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		c := *creds
+		a.runAsync(func(bgCtx context.Context) {
+			hbCtx, cancel := context.WithTimeout(bgCtx, 6*time.Second)
 			defer cancel()
 			_ = a.compute.SendHeartbeatOnce(hbCtx, c, nil)
-		}(*creds)
+		})
 	}
 	a.compute.NotifyConfigChanged()
 	return a.GetComputeGatewayStatus(ctx), applyErr
@@ -1594,13 +1710,14 @@ func (a *AppController) ResetComputeGatewayToken(ctx context.Context) (ComputeGa
 	if strings.TrimSpace(sPath) != "" {
 		_ = SaveHelperSettingsAt(sPath, settings)
 	}
-	applyErr := a.computeGateway.ApplyConfig(gwCfg)
+	applyErr := a.applyComputeGatewayIfActive(gwCfg)
 	if creds != nil && strings.TrimSpace(creds.McpToken) != "" {
-		go func(c PairingCache) {
-			hbCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		c := *creds
+		a.runAsync(func(bgCtx context.Context) {
+			hbCtx, cancel := context.WithTimeout(bgCtx, 6*time.Second)
 			defer cancel()
 			_ = a.compute.SendHeartbeatOnce(hbCtx, c, nil)
-		}(*creds)
+		})
 	}
 	return a.GetComputeGatewayStatus(ctx), applyErr
 }
@@ -1797,7 +1914,7 @@ func (a *AppController) SetRoamingGuardConfig(splitMode *string, failClosedEnabl
 	if a.aiGuard != nil {
 		a.aiGuard.SetConfig(splitMode, failClosedEnabled)
 	}
-	go a.pushWFPPolicyToService()
+	a.triggerPushWFPPolicyAsync()
 	a.requestTrayRefresh()
 	return a.GetRoamingGuardStatus(), nil
 }
@@ -1808,7 +1925,7 @@ func (a *AppController) SetRoamingGuardConfig(splitMode *string, failClosedEnabl
 func (a *AppController) OnPowerResume() {
 	if a.aiGuard != nil {
 		a.aiGuard.OnPowerResume()
-		go a.pushWFPPolicyToService()
+		a.triggerPushWFPPolicyAsync()
 	}
 	if a.roamingIngress != nil {
 		a.roamingIngress.ResetActiveProtectedConns()
@@ -1840,7 +1957,7 @@ func (a *AppController) syncAIGuardFromRoamingState(st RoamingStatus) {
 			a.roamingIngress.ResetActiveProtectedConns()
 		}
 	}
-	go a.pushWFPPolicyToService()
+	a.triggerPushWFPPolicyAsync()
 }
 
 func (a *AppController) startRoamingIngressAndPolicySync() {
@@ -1865,26 +1982,46 @@ func (a *AppController) startRoamingIngressAndPolicySync() {
 		})
 		a.roamingIngress.StartHeartbeat()
 		if a.roamingPolicy != nil && token != "" {
-			go func(base, tok string) {
-				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			base, tok := entryURL, token
+			a.runAsync(func(bgCtx context.Context) {
+				ctx, cancel := context.WithTimeout(bgCtx, 6*time.Second)
 				defer cancel()
 				_, _ = a.roamingPolicy.SyncOnce(ctx, base, tok)
-			}(entryURL, token)
+			})
 		}
 	}
 }
 
+func (a *AppController) triggerPushWFPPolicyAsync() {
+	a.runAsync(func(ctx context.Context) {
+		a.pushWFPPolicyToServiceWithContext(ctx)
+	})
+}
+
 func (a *AppController) pushWFPPolicyToService() {
+	a.pushWFPPolicyToServiceWithContext(context.Background())
+}
+
+func (a *AppController) pushWFPPolicyToServiceWithContext(parentCtx context.Context) {
 	if a.aiGuard == nil {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
 		return
 	}
 	// Serialize IPC pushes so stale goroutines can never overwrite a newer ROAMING_FAIL_CLOSED state.
 	a.wfpPushMu.Lock()
 	defer a.wfpPushMu.Unlock()
 
+	if parentCtx.Err() != nil {
+		return
+	}
 	st := a.aiGuard.Status()
 	client := NewRoamingServiceClient("", "")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
 	defer cancel()
 
 	homeIP, _, _ := a.getRouterConnSnapshot()
@@ -2293,7 +2430,17 @@ func (a *AppController) IsPanelForeground() bool {
 }
 
 func (a *AppController) syncProcessCatalogAsync() {
+	a.syncProcessCatalogWithContext(context.Background())
+}
+
+func (a *AppController) syncProcessCatalogWithContext(parentCtx context.Context) {
 	if a.procCatalog == nil {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
 		return
 	}
 	ip, port, creds := a.getRouterConnSnapshot()
@@ -2308,9 +2455,9 @@ func (a *AppController) syncProcessCatalogAsync() {
 		cp.RouterPort = port
 	}
 	rc := NewRouterClientForCreds(cp)
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 6*time.Second)
 	defer cancel()
-	if updated, _ := a.procCatalog.SyncFromRouter(ctx, rc, cp.McpToken); updated && a.preflight != nil {
+	if updated, _ := a.procCatalog.SyncFromRouter(ctx, rc, cp.McpToken); updated && ctx.Err() == nil && a.preflight != nil {
 		a.preflight.SetCatalogManager(a.procCatalog)
 	}
 }
@@ -2546,33 +2693,61 @@ func (a *AppController) ApplyUniversalCode(ctx context.Context, rawCode string) 
 
 func (a *AppController) Shutdown() {
 	a.mu.Lock()
-	if a.pairCancel != nil {
-		a.pairCancel()
-	}
+	a.shuttingDown = true
+	pairCancel := a.pairCancel
+	a.pairCancel = nil
+	bgCancel := a.bgCancel
+	a.bgCancel = nil
 	panel := a.panel
 	a.panel = nil
 	a.mu.Unlock()
+
+	a.stopTunnelExitProbeTimer()
+	if pairCancel != nil {
+		pairCancel()
+	}
+	if bgCancel != nil {
+		bgCancel()
+	}
 
 	if panel != nil {
 		panel.Close()
 	}
 
-	a.sentinel.Stop()
-	a.feed.Stop()
-	a.compute.Stop()
+	// Wait for all controller-spawned async tasks (catalog sync, roaming check, policy sync, heartbeats)
+	// before stopping child managers so no late task writes to disk or restarts a stopped manager.
+	a.bgWG.Wait()
+
+	if a.sentinel != nil {
+		a.sentinel.Stop()
+	}
+	if a.feed != nil {
+		a.feed.Stop()
+	}
+	if a.compute != nil {
+		a.compute.Stop()
+	}
 	if a.computeGateway != nil {
 		a.computeGateway.Stop()
 	}
 	if a.keepAwake != nil {
 		_ = a.keepAwake.SetActive(false)
 	}
-	a.preflight.Stop()
+	if a.preflight != nil {
+		a.preflight.Stop()
+	}
 	if a.deviceEnv != nil {
 		a.deviceEnv.Stop()
 	}
-	a.procTel.Stop()
-	a.purity.Stop()
-	a.roaming.Stop()
+	if a.procTel != nil {
+		a.procTel.Stop()
+	}
+	if a.purity != nil {
+		a.purity.Stop()
+	}
+	if a.roaming != nil {
+		a.roaming.Stop()
+	}
 	if a.selfUpdate != nil {
 		a.selfUpdate.Stop()
 	}
@@ -2592,7 +2767,9 @@ func (a *AppController) Shutdown() {
 	if a.remoteLan != nil {
 		a.remoteLan.Stop()
 	}
-	a.workspaces.Shutdown()
+	if a.workspaces != nil {
+		a.workspaces.Shutdown()
+	}
 }
 
 func (a *AppController) GetRemoteLanStatus() RemoteLanStatusSnapshot {

@@ -210,6 +210,7 @@ func TestWebPanelDiagnoseRDPEndpoint(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	app := NewAppController("192.168.101.1", 80)
+	defer app.Shutdown()
 	wp := &WebPanelServer{app: app}
 
 	// 1. Invalid IP returns 400

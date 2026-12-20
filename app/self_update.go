@@ -118,8 +118,13 @@ type SelfUpdateManager struct {
 	lastError        string
 	notifiedSHA      string
 
-	started bool
-	cancel  context.CancelFunc
+	started     bool
+	stopped     bool
+	cancel      context.CancelFunc
+	bgCtx       context.Context
+	bgCancel    context.CancelFunc
+	bgWG        sync.WaitGroup
+	lifecycleMu sync.Mutex
 }
 
 func NewSelfUpdateManager(
@@ -127,6 +132,7 @@ func NewSelfUpdateManager(
 	getRoamingPort func() int,
 	onBalloon func(title, body string),
 ) *SelfUpdateManager {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &SelfUpdateManager{
 		getRouterConn:      getRouterConn,
 		getRoamingPort:     getRoamingPort,
@@ -139,6 +145,8 @@ func NewSelfUpdateManager(
 		reloadRoamingSvcFn: defaultReloadRoamingService,
 		initialDelay:       defaultSelfUpdateInitialDelay,
 		checkInterval:      defaultSelfUpdateCheckInterval,
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
 	}
 }
 
@@ -200,16 +208,24 @@ func (m *SelfUpdateManager) Start() {
 		CleanupOldBinary(exePath)
 	}
 
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
 	if m.started {
 		m.mu.Unlock()
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	if m.stopped || m.bgCtx == nil || m.bgCtx.Err() != nil {
+		m.bgCtx, m.bgCancel = context.WithCancel(context.Background())
+		m.stopped = false
+	}
+	ctx, cancel := context.WithCancel(m.bgCtx)
 	m.started = true
 	m.cancel = cancel
 	initDelay := m.initialDelay
 	interval := m.checkInterval
+	m.bgWG.Add(1)
 	m.mu.Unlock()
 
 	if initDelay <= 0 {
@@ -220,6 +236,7 @@ func (m *SelfUpdateManager) Start() {
 	}
 
 	go func() {
+		defer m.bgWG.Done()
 		timer := time.NewTimer(initDelay)
 		defer timer.Stop()
 
@@ -244,14 +261,26 @@ func (m *SelfUpdateManager) Start() {
 }
 
 func (m *SelfUpdateManager) Stop() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
 	cancel := m.cancel
+	bgCancel := m.bgCancel
 	m.cancel = nil
+	m.bgCancel = nil
+	m.bgCtx = nil
 	m.started = false
+	m.stopped = true
 	m.mu.Unlock()
+
 	if cancel != nil {
 		cancel()
 	}
+	if bgCancel != nil {
+		bgCancel()
+	}
+	m.bgWG.Wait()
 }
 
 func (m *SelfUpdateManager) currentExePath() (string, error) {
@@ -501,7 +530,7 @@ func (m *SelfUpdateManager) MaybeTriggerBackgroundCheck(minInterval time.Duratio
 	}
 	now := time.Now()
 	m.mu.Lock()
-	if m.checking || m.updating || m.restartScheduled {
+	if m.stopped || m.checking || m.updating || m.restartScheduled {
 		m.mu.Unlock()
 		return false
 	}
@@ -513,11 +542,21 @@ func (m *SelfUpdateManager) MaybeTriggerBackgroundCheck(minInterval time.Duratio
 		m.mu.Unlock()
 		return false
 	}
+	if m.bgCtx == nil {
+		m.bgCtx, m.bgCancel = context.WithCancel(context.Background())
+	}
+	if m.bgCtx.Err() != nil {
+		m.mu.Unlock()
+		return false
+	}
+	parentCtx := m.bgCtx
 	m.lastTriggerAt = now
+	m.bgWG.Add(1)
 	m.mu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer m.bgWG.Done()
+		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 		defer cancel()
 		_, _ = m.CheckForUpdate(ctx, false)
 	}()

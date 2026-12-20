@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -68,6 +69,7 @@ func TestProbeSavedRouters_SortingFallbackAndRedirectBlock(t *testing.T) {
 	redIP, redPort := hostPortFromServer(t, redirectSrv)
 
 	app := NewAppController(slowIP, slowPort)
+	defer app.Shutdown()
 	app.mu.Lock()
 	app.routerIP = slowIP
 	app.routerPort = slowPort
@@ -146,9 +148,12 @@ func TestWebPanel_RoutersProbeAndSelectBest(t *testing.T) {
 	fastIP, fastPort := hostPortFromServer(t, fastSrv)
 	slowIP, slowPort := hostPortFromServer(t, slowSrv)
 
+	tmpDir := t.TempDir()
 	app := NewAppController(slowIP, slowPort)
 	app.cachePath = ""
 	app.settingsPath = ""
+	app.roaming.cachePath = filepath.Join(tmpDir, "roaming_profile.json")
+	app.procCatalog.cachePath = filepath.Join(tmpDir, "ai_process_catalog.json")
 	app.mu.Lock()
 	app.routerIP = slowIP
 	app.routerPort = slowPort
@@ -164,9 +169,7 @@ func TestWebPanel_RoutersProbeAndSelectBest(t *testing.T) {
 		t.Fatalf("StartWebPanelServer: %v", err)
 	}
 	defer wp.Close()
-	defer app.sentinel.Stop()
-	defer app.feed.Stop()
-	defer app.compute.Stop()
+	defer app.Shutdown()
 
 	// 1. Cross-origin POST /api/routers/select-best must be blocked with 403
 	evilReq, _ := http.NewRequest(http.MethodPost, wp.URL()+"/api/routers/select-best", nil)

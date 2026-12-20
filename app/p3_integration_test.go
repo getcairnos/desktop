@@ -47,6 +47,7 @@ func TestRemoteLanBootstrapRoamingForwardAddrPortAndFallback(t *testing.T) {
 
 	statePath := filepath.Join(t.TempDir(), "remote_lan_state.json")
 	mgr := NewRemoteLanManager(statePath, "test-pc", nil)
+	defer mgr.Stop()
 	mgr.mu.Lock()
 	mgr.state.Routers = []RemoteLanRouterProfile{
 		{
@@ -213,6 +214,7 @@ func TestSanitizeRoamingForwardAddrAndBootstrapValidation(t *testing.T) {
 	defer srv.Close()
 
 	mgr := NewRemoteLanManager(filepath.Join(t.TempDir(), "remote_lan_state.json"), "test-pc", nil)
+	defer mgr.Stop()
 	mgr.mu.Lock()
 	mgr.state.Routers = []RemoteLanRouterProfile{{RouterID: "r1", RouterURL: srv.URL, DeviceID: "d1", DeviceToken: "t1", Status: RemoteLanStatusIdle}}
 	mgr.state.ActiveRouterID = "r1"

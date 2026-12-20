@@ -291,6 +291,10 @@ func TestWorkspaceManagerSlotsCRUDAndProcessEnvInjection(t *testing.T) {
 	if !strings.Contains(dumped, "TZ=Asia/Tokyo") || !strings.Contains(dumped, "LANG=ja_JP.UTF-8") || !strings.Contains(dumped, "--proxy-server=http://"+launched.BridgeAddr) {
 		t.Fatalf("unexpected child process env/args dump: %q", dumped)
 	}
+	// Ensure short-lived fake_chrome.cmd has exited and released its Windows cmd.Dir handle before TempDir cleanup.
+	if !mgr.WaitProcesses(3 * time.Second) {
+		t.Fatalf("timed out waiting for fake_chrome.cmd child process to exit")
+	}
 
 	if err := mgr.DeleteWorkspace(saved.ID); err != nil {
 		t.Fatalf("DeleteWorkspace failed: %v", err)

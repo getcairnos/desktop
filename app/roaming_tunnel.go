@@ -320,7 +320,8 @@ func pickFreeLoopbackPort() (int, error) {
 //  2. An automatic EasyTier --no-tun zero-driver child process that connects back to the office router
 //     when RoamingGuardManager detects the laptop has left the office LAN.
 type RoamingTunnelManager struct {
-	mu sync.RWMutex
+	lifecycleMu sync.Mutex
+	mu          sync.RWMutex
 
 	autoEnabled    bool
 	tunModeEnabled bool
@@ -383,9 +384,11 @@ type RoamingTunnelManager struct {
 	autoPredownloadCooldown    time.Duration
 	autoPredownloadCancel      context.CancelFunc
 
-	// Lifecycle cancel context for aborting in-flight service readiness waits on Stop()
+	// Lifecycle cancel context for aborting in-flight service readiness waits & async downloads on Stop()
 	mgrCtx    context.Context
 	mgrCancel context.CancelFunc
+	bgWG      sync.WaitGroup
+	stopped   bool
 
 	// Service readiness wait (eliminates self-update / SCM 1s restart race) & degraded->TUN auto-upgrade
 	svcReadyWaitTimeout     time.Duration
@@ -853,7 +856,14 @@ func extractSanitizedEasyTierDiagLines(raw string, networkSecret string, maxLine
 
 // Start launches the loopback-only unified HTTP reverse proxy on 127.0.0.1:<localProxyPort>.
 func (m *RoamingTunnelManager) Start() error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
+	m.stopped = false
+	if m.mgrCtx == nil || m.mgrCtx.Err() != nil {
+		m.mgrCtx, m.mgrCancel = context.WithCancel(context.Background())
+	}
 	if m.started && m.proxyLn != nil {
 		m.mu.Unlock()
 		return nil
@@ -941,13 +951,17 @@ func (m *RoamingTunnelManager) stopProxyListener() {
 	}
 }
 
-// Stop gracefully shuts down any running EasyTier child process and the local proxy listener.
+// Stop gracefully shuts down any running EasyTier child process, background downloads/upgrades, and the local proxy listener.
 func (m *RoamingTunnelManager) Stop() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.mu.Lock()
+	m.stopped = true
 	preCancel := m.autoPredownloadCancel
 	m.autoPredownloadCancel = nil
 	oldMgrCancel := m.mgrCancel
-	m.mgrCtx, m.mgrCancel = context.WithCancel(context.Background())
+	m.mgrCancel = nil
 	m.mu.Unlock()
 	if preCancel != nil {
 		preCancel()
@@ -958,8 +972,13 @@ func (m *RoamingTunnelManager) Stop() {
 
 	m.stopEasyTierTunnel()
 	m.stopProxyListener()
+	m.bgWG.Wait()
+	// Final sweep so no in-flight upgrade goroutine could leave an EasyTier tunnel running.
+	m.stopEasyTierTunnel()
+
 	m.mu.Lock()
 	m.started = false
+	m.mgrCtx = nil
 	m.mu.Unlock()
 }
 
@@ -1093,6 +1112,10 @@ func (m *RoamingTunnelManager) StopTunnelForHomeLAN() bool {
 // proxy seamlessly between direct office LAN and the EasyTier --no-tun roaming tunnel.
 func (m *RoamingTunnelManager) OnRoamingStateChanged(st RoamingStatus, profWithSecret *RoamingHomeProfile) {
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
 	m.lastRoamingState = st.State
 	if profWithSecret != nil {
 		m.lastHomeProfile = cloneRoamingHomeProfile(profWithSecret, false)
@@ -1389,7 +1412,7 @@ func (m *RoamingTunnelManager) maybeAutoPredownloadEngine(autoEnabled bool, prof
 
 	now := time.Now()
 	m.mu.Lock()
-	if m.autoPredownloadInFlight {
+	if m.stopped || m.autoPredownloadInFlight {
 		m.mu.Unlock()
 		return
 	}
@@ -1405,9 +1428,11 @@ func (m *RoamingTunnelManager) maybeAutoPredownloadEngine(autoEnabled bool, prof
 	m.autoPredownloadInFlight = true
 	m.autoPredownloadLastAttempt = now
 	m.autoPredownloadCancel = cancel
+	m.bgWG.Add(1)
 	m.mu.Unlock()
 
 	go func() {
+		defer m.bgWG.Done()
 		defer func() {
 			cancel()
 			m.mu.Lock()
@@ -1503,6 +1528,13 @@ func (m *RoamingTunnelManager) waitForServiceOnline(parent context.Context) (Roa
 	if parent == nil {
 		parent = context.Background()
 	}
+	m.mu.RLock()
+	stopped := m.stopped
+	curMgrCtx := m.mgrCtx
+	m.mu.RUnlock()
+	if stopped || (curMgrCtx != nil && curMgrCtx.Err() != nil) {
+		return RoamingSvcStatusResp{}, false, ""
+	}
 	if st, ok := m.queryServiceStatusWithContext(parent); ok {
 		return st, true, ""
 	}
@@ -1517,11 +1549,21 @@ func (m *RoamingTunnelManager) waitForServiceOnline(parent context.Context) (Roa
 		return RoamingSvcStatusResp{}, false, "已降级为零驱动模式：后台漫游服务未运行（已停止），请点击「一键启动/修复服务」"
 	}
 
-	m.mu.RLock()
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return RoamingSvcStatusResp{}, false, ""
+	}
+	if m.mgrCtx == nil {
+		m.mgrCtx, m.mgrCancel = context.WithCancel(context.Background())
+	} else if m.mgrCtx.Err() != nil {
+		m.mu.Unlock()
+		return RoamingSvcStatusResp{}, false, ""
+	}
 	waitTimeout := m.svcReadyWaitTimeout
 	pollInterval := m.svcReadyPollInterval
 	mgrCtx := m.mgrCtx
-	m.mu.RUnlock()
+	m.mu.Unlock()
 	if waitTimeout <= 0 {
 		waitTimeout = 4 * time.Second
 	}
@@ -1558,7 +1600,17 @@ func (m *RoamingTunnelManager) waitForServiceOnline(parent context.Context) (Roa
 
 // triggerDegradedTunUpgradeAsync schedules a non-blocking upgrade check when running in degraded --no-tun mode.
 func (m *RoamingTunnelManager) triggerDegradedTunUpgradeAsync() {
-	go m.maybeUpgradeDegradedTunnelToTun()
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.bgWG.Done()
+		m.maybeUpgradeDegradedTunnelToTun()
+	}()
 }
 
 // maybeUpgradeDegradedTunnelToTun checks whether CairnRoamingSvc has recovered while we are running
@@ -1568,7 +1620,7 @@ func (m *RoamingTunnelManager) triggerDegradedTunUpgradeAsync() {
 func (m *RoamingTunnelManager) maybeUpgradeDegradedTunnelToTun() {
 	now := time.Now()
 	m.mu.Lock()
-	if m.tunUpgradeInFlight || !m.autoEnabled || !m.tunModeEnabled || !m.tunnelRunning || m.tunActive {
+	if m.stopped || m.tunUpgradeInFlight || !m.autoEnabled || !m.tunModeEnabled || !m.tunnelRunning || m.tunActive {
 		m.mu.Unlock()
 		return
 	}
@@ -1623,7 +1675,7 @@ func (m *RoamingTunnelManager) maybeUpgradeDegradedTunnelToTun() {
 
 	// Re-verify state before tearing down the working --no-tun tunnel.
 	m.mu.RLock()
-	stillEligible := m.autoEnabled && m.tunModeEnabled && m.tunnelRunning && !m.tunActive &&
+	stillEligible := !m.stopped && m.autoEnabled && m.tunModeEnabled && m.tunnelRunning && !m.tunActive &&
 		(m.lastRoamingState == RoamingStateRoamingExposed || m.lastRoamingState == RoamingStateRoamingTunnelHome)
 	m.mu.RUnlock()
 	if !stillEligible {
@@ -1679,7 +1731,7 @@ func (m *RoamingTunnelManager) SetRoamingForwardResolver(fn func() (string, int)
 
 func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg EasyTierRoamingConfig, homeLANIP string, routerPort int, gwFP string) {
 	m.mu.Lock()
-	if m.tunnelRunning {
+	if m.stopped || m.tunnelRunning {
 		m.mu.Unlock()
 		return
 	}
@@ -1726,6 +1778,12 @@ func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg E
 			} else if startTunFn == nil {
 				tunFallbackErr = "已降级为零驱动模式：TUN 服务客户端未初始化"
 			} else {
+				m.mu.RLock()
+				stoppedBeforeTun := m.stopped
+				m.mu.RUnlock()
+				if stoppedBeforeTun {
+					return
+				}
 				startCtx, startCancel := context.WithTimeout(context.Background(), 4*time.Second)
 				svcResp, svcErr := startTunFn(startCtx, RoamingSvcStartTunReq{
 					BinPath:          binPath,
@@ -1743,10 +1801,14 @@ func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg E
 					ctx, cancel := context.WithCancel(context.Background())
 					done := make(chan struct{})
 					m.mu.Lock()
-					if m.tunnelRunning {
+					if m.stopped || m.tunnelRunning {
+						wasStopped := m.stopped
 						m.mu.Unlock()
 						cancel()
 						close(done)
+						if wasStopped {
+							m.ensureServiceTunStoppedIfActive()
+						}
 						return
 					}
 					m.tunnelRunning = true
@@ -1785,7 +1847,7 @@ func (m *RoamingTunnelManager) ensureEasyTierTunnelStarted(binPath string, cfg E
 	}
 
 	m.mu.Lock()
-	if m.tunnelRunning {
+	if m.stopped || m.tunnelRunning {
 		m.mu.Unlock()
 		return
 	}

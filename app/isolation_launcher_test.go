@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,8 +29,12 @@ func newMockIsolationPanel(t *testing.T, routerStatusBody string, routerStatusCo
 		t.Fatal(err)
 	}
 	port, _ := strconv.Atoi(u.Port())
+	tmpDir := t.TempDir()
 	app := NewAppController(u.Hostname(), port)
 	app.mu.Lock()
+	app.settingsPath = filepath.Join(tmpDir, "settings.json")
+	app.cachePath = filepath.Join(tmpDir, "pairing.json")
+	app.roaming.cachePath = filepath.Join(tmpDir, "roaming_profile.json")
 	app.routerIP = u.Hostname()
 	app.routerPort = port
 	app.creds = &PairingCache{
@@ -38,6 +43,7 @@ func newMockIsolationPanel(t *testing.T, routerStatusBody string, routerStatusCo
 		McpToken:   "test-host-token",
 	}
 	app.mu.Unlock()
+	t.Cleanup(app.Shutdown)
 
 	wp := &WebPanelServer{app: app}
 	return wp, routerSrv
@@ -81,6 +87,7 @@ func TestIsolationPortsAndFailClosedLaunch(t *testing.T) {
 	}`
 
 	wp, _ := newMockIsolationPanel(t, statusJSON, http.StatusOK)
+	defer wp.app.Shutdown()
 
 	tmpProfiles := t.TempDir()
 	origBaseFn := isolationProfilesBaseDirFn

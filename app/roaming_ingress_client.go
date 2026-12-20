@@ -754,12 +754,18 @@ func (s *RoamingPolicySyncer) SyncOnce(ctx context.Context, baseURL, token strin
 		pol.ETag = respETag
 	}
 
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+
 	s.mu.Lock()
 	s.etag = pol.ETag
 	s.lastPolicy = &pol
 	s.mu.Unlock()
 
-	_ = s.saveCacheToDisk(&pol)
+	if ctx.Err() == nil {
+		_ = s.saveCacheToDisk(&pol)
+	}
 	s.applyPolicyToEngine(&pol, true)
 	return true, nil
 }

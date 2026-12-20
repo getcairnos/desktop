@@ -683,6 +683,7 @@ func TestCandidatePriorityTraeAndCherryStudio(t *testing.T) {
 
 func TestUniversalMcpSnippetEndpoint(t *testing.T) {
 	app := NewAppController("192.168.101.1", 80)
+	defer app.Shutdown()
 	wp, err := StartWebPanelServer(app)
 	if err != nil {
 		t.Fatal(err)

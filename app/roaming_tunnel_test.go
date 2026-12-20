@@ -119,6 +119,7 @@ func TestRoamingProfileEasyTierPersistenceAndSecretRedaction(t *testing.T) {
 		func() bool { return false },
 		nil,
 	)
+	defer rm.Stop()
 	rc := NewRouterClient("192.168.101.1", 80)
 	rc.BaseURL = routerSrv.URL
 	rm.clientOverride = rc

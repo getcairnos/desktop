@@ -417,11 +417,15 @@ func (m *ProcessCatalogManager) SyncFromRouter(ctx context.Context, rc *RouterCl
 	cat.Source = "router"
 	cat.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+
 	m.mu.Lock()
 	m.catalog = cat
 	m.mu.Unlock()
 
-	if strings.TrimSpace(cachePath) != "" {
+	if strings.TrimSpace(cachePath) != "" && ctx.Err() == nil {
 		_ = SaveProcessCatalogAtomic(cachePath, cat)
 	}
 	return true, nil

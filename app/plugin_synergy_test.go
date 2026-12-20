@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,8 +24,12 @@ func newMockSynergyPanel(t *testing.T, handler http.HandlerFunc) *WebPanelServer
 		t.Fatal(err)
 	}
 	port, _ := strconv.Atoi(u.Port())
+	tmpDir := t.TempDir()
 	app := NewAppController(u.Hostname(), port)
 	app.mu.Lock()
+	app.settingsPath = filepath.Join(tmpDir, "settings.json")
+	app.cachePath = filepath.Join(tmpDir, "pairing.json")
+	app.roaming.cachePath = filepath.Join(tmpDir, "roaming_profile.json")
 	app.routerIP = u.Hostname()
 	app.routerPort = port
 	app.creds = &PairingCache{
@@ -33,6 +38,7 @@ func newMockSynergyPanel(t *testing.T, handler http.HandlerFunc) *WebPanelServer
 		McpToken:   "test-synergy-token",
 	}
 	app.mu.Unlock()
+	t.Cleanup(app.Shutdown)
 	return &WebPanelServer{app: app}
 }
 

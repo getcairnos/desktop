@@ -266,6 +266,7 @@ func TestRoamingGuardThreeStatesAndPreflightElevation(t *testing.T) {
 		func() bool { return false },
 		func(title, body string) { balloons = append(balloons, title+": "+body) },
 	)
+	defer rm.Stop()
 	rc := NewRouterClient("192.168.101.1", 80)
 	rc.BaseURL = routerSrv.URL
 	rm.clientOverride = rc
@@ -307,6 +308,7 @@ func TestRoamingGuardThreeStatesAndPreflightElevation(t *testing.T) {
 		},
 		nil,
 	)
+	defer pf.Stop()
 	pf.clientOverride = rcDead
 	pf.roamingExposedFn = rm.IsRoamingExposed
 

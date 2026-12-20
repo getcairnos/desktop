@@ -1000,6 +1000,7 @@ func TestUnifiedComputeMasterSwitchAtomicity(t *testing.T) {
 	settingsPath := filepath.Join(tmp, "helper_settings.json")
 
 	ctrl := NewAppController("127.0.0.1", 80)
+	defer ctrl.Shutdown()
 	ctrl.mu.Lock()
 	ctrl.settingsPath = settingsPath
 	ctrl.computeAuth = false
@@ -1010,7 +1011,7 @@ func TestUnifiedComputeMasterSwitchAtomicity(t *testing.T) {
 	ctrl.computeGateway.mu.Lock()
 	ctrl.computeGateway.listenHost = "127.0.0.1"
 	ctrl.computeGateway.mu.Unlock()
-	defer ctrl.computeGateway.Stop()
+	defer ctrl.Shutdown()
 
 	ctx := context.Background()
 
@@ -1580,7 +1581,7 @@ func TestAutoEnableComputeShareAfterPairing(t *testing.T) {
 		ctrl.computeGateway.mu.Lock()
 		ctrl.computeGateway.listenHost = "127.0.0.1"
 		ctrl.computeGateway.mu.Unlock()
-		defer ctrl.computeGateway.Stop()
+		defer ctrl.Shutdown()
 
 		if ok := ctrl.maybeAutoEnableComputeShareAfterPairing(); !ok {
 			t.Fatalf("expected maybeAutoEnableComputeShareAfterPairing() to return true when ready engine exists")
@@ -1643,7 +1644,7 @@ func TestAutoEnableComputeShareAfterPairing(t *testing.T) {
 		ctrl.computeGateway.mu.Lock()
 		ctrl.computeGateway.listenHost = "127.0.0.1"
 		ctrl.computeGateway.mu.Unlock()
-		defer ctrl.computeGateway.Stop()
+		defer ctrl.Shutdown()
 
 		if ok := ctrl.maybeAutoEnableComputeShareAfterPairing(); ok {
 			t.Fatalf("expected maybeAutoEnableComputeShareAfterPairing() to return false when no ready engine exists")
@@ -1679,7 +1680,7 @@ func TestAutoEnableComputeShareAfterPairing(t *testing.T) {
 		ctrl.computeGateway.mu.Lock()
 		ctrl.computeGateway.listenHost = "127.0.0.1"
 		ctrl.computeGateway.mu.Unlock()
-		defer ctrl.computeGateway.Stop()
+		defer ctrl.Shutdown()
 
 		ctx := context.Background()
 
@@ -1786,6 +1787,7 @@ func TestKeepAwakeGuardLifecycleAndControllerIntegration(t *testing.T) {
 	_ = ln.Close()
 
 	ctrl := NewAppController("127.0.0.1", 80)
+	defer ctrl.Shutdown()
 	ctrl.mu.Lock()
 	ctrl.settingsPath = settingsPath
 	ctrl.computeGwPort = freePort

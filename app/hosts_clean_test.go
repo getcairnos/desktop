@@ -254,6 +254,7 @@ func TestAntiRiskDnsHostsCardActions(t *testing.T) {
 
 func TestWebPanelCleanHostsEndpointSecurityAndUACStates(t *testing.T) {
 	app := NewAppController("192.168.101.1", 80)
+	defer app.Shutdown()
 	wp := &WebPanelServer{app: app}
 
 	origClean := cleanHostsConflictsElevatedFn

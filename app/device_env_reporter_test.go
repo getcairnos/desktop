@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -569,14 +571,17 @@ func TestRouterIdentityHMACChallenge_VerifyAndRejectSpoofedGateway(t *testing.T)
 	defer srv.Close()
 
 	newGuard := func() *RoamingGuardManager {
+		cachePath := filepath.Join(t.TempDir(), "roaming_profile.json")
 		mgr := NewRoamingGuardManager(
-			t.TempDir()+"/roaming_profile.json",
+			cachePath,
 			func() (string, int, *PairingCache) {
 				return "192.168.101.1", 80, &PairingCache{RouterIP: "192.168.101.1", RouterPort: 80, McpToken: token}
 			},
 			func() bool { return true },
 			nil,
 		)
+		// Registered AFTER t.TempDir() so LIFO cleanup stops & drains async profile sync BEFORE RemoveAll.
+		t.Cleanup(mgr.Stop)
 		mgr.homeProfile = cloneRoamingHomeProfile(home, false)
 		mgr.clientOverride = &RouterClient{BaseURL: srv.URL, HTTP: srv.Client()}
 		mgr.networkSnapFn = func() ([]string, []string) { return []string{"192.168.101.1"}, nil }
@@ -604,6 +609,88 @@ func TestRouterIdentityHMACChallenge_VerifyAndRejectSpoofedGateway(t *testing.T)
 	stLegacy := newGuard().CheckOnce(context.Background())
 	if stLegacy.State != RoamingStateAtHomeLAN || !stLegacy.LANVerified || stLegacy.LANChallengeOK {
 		t.Fatalf("expected legacy 404 fallback to enter at_home_lan with LANChallengeOK=false, got %+v", stLegacy)
+	}
+}
+
+func TestRoamingGuardStopDrainsInFlightAsyncProfileSyncBeforeTempDirCleanup(t *testing.T) {
+	profileEntered := make(chan struct{}, 1)
+	handlerExited := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/session":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "gateway_id": "gw-drain-01"})
+		case "/api/pairing/router-identity":
+			http.NotFound(w, r)
+		case "/api/ai-butler/roaming-profile":
+			select {
+			case profileEntered <- struct{}{}:
+			default:
+			}
+			defer close(handlerExited)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(3 * time.Second):
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "router_name": "LateWrite"})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	cachePath := filepath.Join(tmpDir, "roaming_profile.json")
+	mgr := NewRoamingGuardManager(
+		cachePath,
+		func() (string, int, *PairingCache) {
+			return "192.168.101.1", 80, &PairingCache{RouterIP: "192.168.101.1", RouterPort: 80, McpToken: "tok-drain"}
+		},
+		func() bool { return true },
+		nil,
+	)
+	t.Cleanup(mgr.Stop)
+	mgr.homeProfile = &RoamingHomeProfile{
+		HomeLANIP:  "192.168.101.1",
+		GatewayMAC: "aa:bb:cc:dd:ee:ff",
+		GatewayID:  "gw-drain-01",
+	}
+	mgr.clientOverride = &RouterClient{BaseURL: srv.URL, HTTP: srv.Client()}
+	mgr.networkSnapFn = func() ([]string, []string) { return []string{"192.168.101.1"}, nil }
+	mgr.localIPsFn = func() []string { return []string{"192.168.101.88"} }
+	mgr.arpLookupFn = func(ip string) string { return "aa:bb:cc:dd:ee:ff" }
+
+	st := mgr.CheckOnce(context.Background())
+	if st.State != RoamingStateAtHomeLAN {
+		t.Fatalf("expected at_home_lan, got %+v", st)
+	}
+
+	select {
+	case <-profileEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for async profile sync to enter HTTP handler")
+	}
+
+	stopStart := time.Now()
+	mgr.Stop()
+	if elapsed := time.Since(stopStart); elapsed > 1500*time.Millisecond {
+		t.Fatalf("expected mgr.Stop() to cancel async profile sync promptly, took %v", elapsed)
+	}
+
+	select {
+	case <-handlerExited:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected server handler to observe canceled request context before/upon Stop()")
+	}
+
+	// Verify canceled async refresh did NOT write any file or .tmp file into tmpDir after Stop().
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s) failed: %v", tmpDir, err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected zero files written by canceled async profile sync, found %d entries", len(entries))
 	}
 }
 

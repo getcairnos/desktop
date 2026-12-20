@@ -298,6 +298,7 @@ func TestSetRoamingTunModeTriggersLiveProbe(t *testing.T) {
 		func() bool { return true },
 		nil,
 	)
+	defer rm.Stop()
 	rc := NewRouterClient("192.168.101.1", 80)
 	rc.BaseURL = deadURL
 	rm.clientOverride = rc
@@ -549,6 +550,7 @@ func TestGatewayFastSkipHomeLANProbeOnHotspot(t *testing.T) {
 			func() bool { return true },
 			nil,
 		)
+		defer rm.Stop()
 		rc := NewRouterClient("192.168.101.1", 80)
 		rc.BaseURL = slowSrv.URL
 		rm.clientOverride = rc
@@ -597,14 +599,16 @@ func TestGatewayFastSkipHomeLANProbeOnHotspot(t *testing.T) {
 		}))
 		defer homeSrv.Close()
 
+		cachePath := filepath.Join(t.TempDir(), "roaming_profile.json")
 		rm := NewRoamingGuardManager(
-			filepath.Join(t.TempDir(), "roaming_profile.json"),
+			cachePath,
 			func() (string, int, *PairingCache) {
 				return "192.168.101.1", 80, &PairingCache{RouterIP: "192.168.101.1", RouterPort: 80, McpToken: "tok"}
 			},
 			func() bool { return true },
 			nil,
 		)
+		defer rm.Stop()
 		rc := NewRouterClient("192.168.101.1", 80)
 		rc.BaseURL = homeSrv.URL
 		rm.clientOverride = rc

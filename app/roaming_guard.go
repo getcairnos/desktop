@@ -591,6 +591,7 @@ func ClassifyRoamingLocation(
 // RoamingGuardManager monitors whether the laptop is on the home Cairn LAN, connected via remote home tunnel,
 // or exposed on an untrusted hotel/cafe network without home residential IP protection.
 type RoamingGuardManager struct {
+	lifecycleMu        sync.Mutex
 	mu                 sync.Mutex
 	cachePath          string
 	checkInterval      time.Duration
@@ -616,6 +617,10 @@ type RoamingGuardManager struct {
 	clientOverride       *RouterClient
 	cancel             context.CancelFunc
 	done               chan struct{}
+	asyncCtx           context.Context
+	asyncCancel        context.CancelFunc
+	asyncWG            sync.WaitGroup
+	stopped            bool
 	probeCh            chan struct{}
 	homeProfile        *RoamingHomeProfile
 	lastStatus         RoamingStatus
@@ -633,6 +638,7 @@ func NewRoamingGuardManager(
 		cachePath = GetRoamingProfileCachePath()
 	}
 	saved := ReadRoamingProfileAt(cachePath)
+	asyncCtx, asyncCancel := context.WithCancel(context.Background())
 	return &RoamingGuardManager{
 		cachePath:            cachePath,
 		checkInterval:        DefaultRoamingCheckInterval,
@@ -647,6 +653,8 @@ func NewRoamingGuardManager(
 		networkSnapFn:     defaultRoamingNetSnapshot,
 		localIPsFn:        defaultLocalPhysicalIPv4s,
 		netWatcherFn:      startNetworkChangeWatcher,
+		asyncCtx:          asyncCtx,
+		asyncCancel:       asyncCancel,
 		probeCh:           make(chan struct{}, 1),
 		homeProfile:       saved,
 		supportedProfile: true,
@@ -687,8 +695,12 @@ func (m *RoamingGuardManager) ProbeNow() {
 }
 
 func (m *RoamingGuardManager) Start() {
-	m.Stop()
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
+	m.stopLocked()
 	ctx, cancel := context.WithCancel(context.Background())
+	asyncCtx, asyncCancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 
 	m.mu.Lock()
@@ -700,8 +712,11 @@ func (m *RoamingGuardManager) Start() {
 	debounce := m.netDebounce
 	fallbackEvery := m.checkInterval
 	keepaliveEvery := m.keepaliveInterval
+	m.stopped = false
 	m.cancel = cancel
 	m.done = done
+	m.asyncCtx = asyncCtx
+	m.asyncCancel = asyncCancel
 	m.transitionRetryCount = 0
 	if m.transitionRetryTimer != nil {
 		m.transitionRetryTimer.Stop()
@@ -771,11 +786,21 @@ func (m *RoamingGuardManager) Start() {
 }
 
 func (m *RoamingGuardManager) Stop() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	m.stopLocked()
+}
+
+func (m *RoamingGuardManager) stopLocked() {
 	m.mu.Lock()
 	cancel := m.cancel
 	done := m.done
+	asyncCancel := m.asyncCancel
 	m.cancel = nil
 	m.done = nil
+	m.asyncCancel = nil
+	m.asyncCtx = nil
+	m.stopped = true
 	m.transitionRetryCount = 0
 	if m.transitionRetryTimer != nil {
 		m.transitionRetryTimer.Stop()
@@ -786,9 +811,13 @@ func (m *RoamingGuardManager) Stop() {
 	if cancel != nil {
 		cancel()
 	}
+	if asyncCancel != nil {
+		asyncCancel()
+	}
 	if done != nil {
 		<-done
 	}
+	m.asyncWG.Wait()
 }
 
 func (m *RoamingGuardManager) Status() RoamingStatus {
@@ -1016,13 +1045,13 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 					updatedProf.GatewayID = observedGatewayID
 				}
 				prevProf = &updatedProf
-				if cachePath != "" {
+				if cachePath != "" && ctx.Err() == nil {
 					_ = SaveRoamingProfileAt(cachePath, updatedProf)
 				}
 			} else {
 				if prevProf.GatewayMAC == "" && observedARPMAC != "" {
 					prevProf.GatewayMAC = observedARPMAC
-					if cachePath != "" {
+					if cachePath != "" && ctx.Err() == nil {
 						_ = SaveRoamingProfileAt(cachePath, *prevProf)
 					}
 				}
@@ -1168,8 +1197,23 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 	if state == RoamingStateAtHomeLAN && prevState != RoamingStateAtHomeLAN && onHomeLANEntered != nil {
 		onHomeLANEntered(st)
 	}
-	if needAsyncProfileSync && asyncProfileRC != nil {
-		go m.refreshProfileAsync(asyncProfileRC, token, homeIP, homePort, cachePath, cloneRoamingHomeProfile(prevProf, false))
+	if needAsyncProfileSync && asyncProfileRC != nil && ctx.Err() == nil {
+		m.mu.Lock()
+		if !m.stopped {
+			if m.asyncCtx == nil {
+				m.asyncCtx, m.asyncCancel = context.WithCancel(context.Background())
+			}
+			if m.asyncCtx.Err() == nil {
+				parentCtx := m.asyncCtx
+				profCopy := cloneRoamingHomeProfile(prevProf, false)
+				m.asyncWG.Add(1)
+				go func() {
+					defer m.asyncWG.Done()
+					m.refreshProfileAsync(parentCtx, asyncProfileRC, token, homeIP, homePort, cachePath, profCopy)
+				}()
+			}
+		}
+		m.mu.Unlock()
 	}
 
 	// Schedule a short, capped one-shot retry when CheckOnce finishes in a transitional
@@ -1212,6 +1256,7 @@ func (m *RoamingGuardManager) CheckOnce(ctx context.Context) RoamingStatus {
 }
 
 func (m *RoamingGuardManager) refreshProfileAsync(
+	parentCtx context.Context,
 	rc *RouterClient,
 	token string,
 	homeIP string,
@@ -1219,17 +1264,34 @@ func (m *RoamingGuardManager) refreshProfileAsync(
 	cachePath string,
 	prev *RoamingHomeProfile,
 ) {
-	syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
 	updatedProf, sup := m.syncProfileFromClient(syncCtx, rc, token, homeIP, homePort, prev)
-	if cachePath != "" {
+	if syncCtx.Err() != nil {
+		return
+	}
+	m.mu.Lock()
+	stopped := m.stopped
+	m.mu.Unlock()
+	if stopped {
+		return
+	}
+	if cachePath != "" && syncCtx.Err() == nil {
 		_ = SaveRoamingProfileAt(cachePath, updatedProf)
 	}
 	m.mu.Lock()
-	m.homeProfile = cloneRoamingHomeProfile(&updatedProf, false)
-	m.supportedProfile = sup
-	m.lastStatus.HomeProfile = cloneRoamingHomeProfile(&updatedProf, true)
-	m.lastStatus.SupportedProfile = sup
+	if !m.stopped && syncCtx.Err() == nil {
+		m.homeProfile = cloneRoamingHomeProfile(&updatedProf, false)
+		m.supportedProfile = sup
+		m.lastStatus.HomeProfile = cloneRoamingHomeProfile(&updatedProf, true)
+		m.lastStatus.SupportedProfile = sup
+	}
 	m.mu.Unlock()
 }
 

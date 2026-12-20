@@ -85,7 +85,11 @@ func TestPluginPushLocal_RBACValidationAndForwarding(t *testing.T) {
 
 	routerIP, routerPort := hostPortFromServer(t, routerSrv)
 
+	tmpDir := t.TempDir()
 	app := NewAppController(DefaultRouterIP, DefaultRouterPort)
+	app.settingsPath = filepath.Join(tmpDir, "settings.json")
+	app.cachePath = filepath.Join(tmpDir, "pairing.json")
+	defer app.Shutdown()
 	wp, err := StartWebPanelServer(app)
 	if err != nil {
 		t.Fatalf("StartWebPanelServer: %v", err)

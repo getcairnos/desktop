@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -67,7 +68,14 @@ func TestIsLoopbackRemoteAddr(t *testing.T) {
 }
 
 func TestRoamingServiceInstallUninstallConcurrencyGuard(t *testing.T) {
-	app := NewAppController("192.168.101.1", 80)
+	tmpDir := t.TempDir()
+	app := NewAppController("127.0.0.1", 1)
+	app.settingsPath = filepath.Join(tmpDir, "helper_settings.json")
+	app.cachePath = filepath.Join(tmpDir, "pairing.json")
+	app.roaming.cachePath = filepath.Join(tmpDir, "roaming_profile.json")
+	app.roaming.networkSnapFn = func() ([]string, []string) { return []string{"172.20.10.1"}, nil }
+	app.roaming.localIPsFn = func() []string { return []string{"172.20.10.5"} }
+	defer app.Shutdown()
 
 	origInstall := installRoamingServiceElevatedFn
 	origUninstall := uninstallRoamingServiceElevatedFn
@@ -116,7 +124,14 @@ func TestRoamingServiceInstallUninstallConcurrencyGuard(t *testing.T) {
 }
 
 func TestWebPanelRoamingServiceInstallUninstallEndpoints(t *testing.T) {
-	app := NewAppController("192.168.101.1", 80)
+	tmpDir := t.TempDir()
+	app := NewAppController("127.0.0.1", 1)
+	app.settingsPath = filepath.Join(tmpDir, "helper_settings.json")
+	app.cachePath = filepath.Join(tmpDir, "pairing.json")
+	app.roaming.cachePath = filepath.Join(tmpDir, "roaming_profile.json")
+	app.roaming.networkSnapFn = func() ([]string, []string) { return []string{"172.20.10.1"}, nil }
+	app.roaming.localIPsFn = func() []string { return []string{"172.20.10.5"} }
+	defer app.Shutdown()
 	wp := &WebPanelServer{app: app}
 
 	origInstall := installRoamingServiceElevatedFn

@@ -383,6 +383,7 @@ func computeClaudeSessionFingerprint(cliModelArg string, disableTools bool, hist
 // ComputeGatewayServer exposes local AI CLIs (Claude Code / Codex / Gemini / CodeBuddy) and local HTTP models
 // (Ollama / LM Studio) as a standard OpenAI-compatible HTTP/SSE server for LAN / mesh clients.
 type ComputeGatewayServer struct {
+	lifecycleMu    sync.Mutex // serializes ApplyConfig and Stop (strict lock order: lifecycleMu -> mu)
 	mu             sync.Mutex
 	cfg            ComputeGatewayConfig
 	listenHost     string // default "0.0.0.0", overridable in unit tests (e.g. "127.0.0.1")
@@ -424,6 +425,8 @@ type ComputeGatewayServer struct {
 	onStatsUpdated             func()
 	lastStatsNotifyAt          time.Time
 	auditLogs                  []ComputeGatewayAuditEntry
+	bgWG                       sync.WaitGroup
+	stopped                    bool
 }
 
 func NewComputeGatewayServer(
@@ -615,10 +618,20 @@ func (s *ComputeGatewayServer) normalizeConfig(cfg ComputeGatewayConfig, allowZe
 }
 
 // ApplyConfig starts, stops, or hot-restarts the OpenAI gateway HTTP listener according to cfg.
+// Once Stop() has been called, ApplyConfig permanently refuses to open a new listener.
 func (s *ComputeGatewayServer) ApplyConfig(cfg ComputeGatewayConfig) error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
 	s.mu.Lock()
 	allowZero := s.listenHost == "127.0.0.1"
 	cfg = s.normalizeConfig(cfg, allowZero)
+	if s.stopped {
+		cfg.Enabled = false
+		s.cfg = cfg
+		s.mu.Unlock()
+		return nil
+	}
 
 	oldSrv := s.server
 	oldRunning := s.running
@@ -688,9 +701,11 @@ func (s *ComputeGatewayServer) ApplyConfig(cfg ComputeGatewayConfig) error {
 	if s.cfg.Port == 0 {
 		s.cfg.Port = actualPort
 	}
+	s.bgWG.Add(1)
 	s.mu.Unlock()
 
 	go func(server *http.Server, listener net.Listener) {
+		defer s.bgWG.Done()
 		serveErr := server.Serve(listener)
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			s.mu.Lock()
@@ -705,22 +720,30 @@ func (s *ComputeGatewayServer) ApplyConfig(cfg ComputeGatewayConfig) error {
 	return nil
 }
 
-// Stop gracefully shuts down the gateway HTTP server.
+// Stop permanently shuts down the gateway HTTP server and waits for background goroutines/callbacks.
 func (s *ComputeGatewayServer) Stop() {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
 	s.mu.Lock()
 	oldSrv := s.server
+	oldLn := s.listener
 	s.server = nil
 	s.listener = nil
 	s.running = false
 	s.runningPort = 0
 	s.listenAddr = ""
+	s.stopped = true
 	s.mu.Unlock()
 
 	if oldSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = oldSrv.Shutdown(ctx)
+	} else if oldLn != nil {
+		_ = oldLn.Close()
 	}
+	s.bgWG.Wait()
 }
 
 func (s *ComputeGatewayServer) Status(ctx context.Context) ComputeGatewayStatus {
@@ -844,6 +867,10 @@ func (s *ComputeGatewayServer) SetOnStatsUpdated(fn func()) {
 
 func (s *ComputeGatewayServer) notifyStatsUpdatedAsync() {
 	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
 	cb := s.onStatsUpdated
 	if cb == nil {
 		s.mu.Unlock()
@@ -855,9 +882,13 @@ func (s *ComputeGatewayServer) notifyStatsUpdatedAsync() {
 		return
 	}
 	s.lastStatsNotifyAt = now
+	s.bgWG.Add(1)
 	s.mu.Unlock()
 
-	go cb()
+	go func() {
+		defer s.bgWG.Done()
+		cb()
+	}()
 }
 
 // HeartbeatInfo returns optional OpenAI shared gateway metadata to piggyback onto

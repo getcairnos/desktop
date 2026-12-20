@@ -474,6 +474,7 @@ func TestHelperSettingsSplitModeAndWebPanelGuardAPI(t *testing.T) {
 	// WebPanel guard endpoints round-trip
 	app := NewAppController("192.168.101.1", 80)
 	app.settingsPath = filepath.Join(tmpDir, "panel_settings.json")
+	defer app.Shutdown()
 	wp := &WebPanelServer{app: app}
 
 	recGet := httptest.NewRecorder()

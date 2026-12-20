@@ -211,9 +211,14 @@ type RemoteLanManager struct {
 	notice      string
 	noticeLevel string
 
-	hbMu     sync.Mutex
-	hbCancel context.CancelFunc
-	hbDone   chan struct{}
+	hbMu        sync.Mutex
+	hbCancel    context.CancelFunc
+	hbDone      chan struct{}
+	lifecycleMu sync.Mutex
+	bgCtx       context.Context
+	bgCancel    context.CancelFunc
+	bgWG        sync.WaitGroup
+	stopped     bool
 }
 
 func GetRemoteLanStatePath() string {
@@ -349,22 +354,64 @@ func NormalizeRemoteLanRouterURL(raw string) (string, error) {
 
 // Start optionally auto-connects the last used router if AutoConnectLast is enabled.
 func (m *RemoteLanManager) Start() {
-	m.mu.RLock()
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
+	m.mu.Lock()
+	if m.stopped || m.bgCtx == nil || m.bgCtx.Err() != nil {
+		m.bgCtx, m.bgCancel = context.WithCancel(context.Background())
+		m.stopped = false
+	}
+	parentCtx := m.bgCtx
 	autoConn := m.state.AutoConnectLast
 	lastID := m.state.LastRouterID
-	m.mu.RUnlock()
 	if autoConn && strings.TrimSpace(lastID) != "" {
+		m.bgWG.Add(1)
+		m.mu.Unlock()
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer m.bgWG.Done()
+			ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 			defer cancel()
 			_, _ = m.Connect(ctx, lastID)
 		}()
+		return
 	}
+	m.mu.Unlock()
 }
 
-// Stop terminates any running heartbeat goroutine cleanly.
+// Stop terminates any running heartbeat or auto-connect goroutine cleanly.
 func (m *RemoteLanManager) Stop() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
+	m.mu.Lock()
+	bgCancel := m.bgCancel
+	m.bgCancel = nil
+	m.bgCtx = nil
+	m.stopped = true
+	m.mu.Unlock()
+
+	if bgCancel != nil {
+		bgCancel()
+	}
 	m.stopHeartbeatLoop()
+	m.bgWG.Wait()
+	// Final sweep so no finishing Connect() goroutine could leave a newly started heartbeat loop behind.
+	m.stopHeartbeatLoop()
+}
+
+func (m *RemoteLanManager) scheduleStopHeartbeatLoopAsync() {
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.bgWG.Done()
+		m.stopHeartbeatLoop()
+	}()
 }
 
 func (m *RemoteLanManager) stopHeartbeatLoop() {
@@ -387,6 +434,14 @@ func (m *RemoteLanManager) stopHeartbeatLoop() {
 
 func (m *RemoteLanManager) startHeartbeatLoop(routerID string) {
 	m.stopHeartbeatLoop()
+
+	m.mu.RLock()
+	stopped := m.stopped
+	m.mu.RUnlock()
+	if stopped {
+		return
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 
@@ -408,6 +463,12 @@ func (m *RemoteLanManager) startHeartbeatLoop(routerID string) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				m.mu.RLock()
+				isStopped := m.stopped
+				m.mu.RUnlock()
+				if isStopped {
+					return
+				}
 				hbCtx, hbCancel := context.WithTimeout(ctx, 8*time.Second)
 				err := m.SendHeartbeat(hbCtx, routerID)
 				hbCancel()
@@ -420,6 +481,14 @@ func (m *RemoteLanManager) startHeartbeatLoop(routerID string) {
 			}
 		}
 	}()
+
+	// Re-check stopped after publishing hbCancel/hbDone to close any TOCTOU window with Stop().
+	m.mu.RLock()
+	stoppedAfter := m.stopped
+	m.mu.RUnlock()
+	if stoppedAfter {
+		m.stopHeartbeatLoop()
+	}
 }
 
 // StatusSnapshot returns a UI-safe snapshot of all paired routers and active state.
@@ -643,6 +712,13 @@ func (m *RemoteLanManager) Pair(ctx context.Context, rawRouterURL, rawPairCode s
 	}
 
 	m.mu.Lock()
+	if m.stopped || (ctx != nil && ctx.Err() != nil) {
+		m.mu.Unlock()
+		if ctx != nil && ctx.Err() != nil {
+			return m.StatusSnapshot(), ctx.Err()
+		}
+		return m.StatusSnapshot(), errors.New("异地组网管理器已停止")
+	}
 	idx := m.findRouterIndexLocked(routerID)
 	if idx >= 0 {
 		m.state.Routers[idx] = prof
@@ -666,6 +742,13 @@ func (m *RemoteLanManager) Connect(ctx context.Context, routerID string) (Remote
 	}
 
 	m.mu.Lock()
+	if m.stopped || (ctx != nil && ctx.Err() != nil) {
+		m.mu.Unlock()
+		if ctx != nil && ctx.Err() != nil {
+			return m.StatusSnapshot(), ctx.Err()
+		}
+		return m.StatusSnapshot(), errors.New("异地组网管理器已停止")
+	}
 	idx := m.findRouterIndexLocked(routerID)
 	if idx < 0 {
 		m.mu.Unlock()
@@ -690,6 +773,13 @@ func (m *RemoteLanManager) Connect(ctx context.Context, routerID string) (Remote
 	}
 
 	m.mu.Lock()
+	if m.stopped || (ctx != nil && ctx.Err() != nil) {
+		m.mu.Unlock()
+		if ctx != nil && ctx.Err() != nil {
+			return m.StatusSnapshot(), ctx.Err()
+		}
+		return m.StatusSnapshot(), errors.New("异地组网管理器已停止")
+	}
 	idx = m.findRouterIndexLocked(routerID)
 	if idx < 0 {
 		m.mu.Unlock()
@@ -717,6 +807,15 @@ func (m *RemoteLanManager) Connect(ctx context.Context, routerID string) (Remote
 		if errors.As(err, &apiErr) && (apiErr.Code == "DEVICE_REVOKED" || apiErr.Code == "DEVICE_DISABLED") {
 			return m.StatusSnapshot(), err
 		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return m.StatusSnapshot(), ctx.Err()
+	}
+	m.mu.RLock()
+	stoppedNow := m.stopped
+	m.mu.RUnlock()
+	if stoppedNow {
+		return m.StatusSnapshot(), errors.New("异地组网管理器已停止")
 	}
 
 	m.startHeartbeatLoop(routerID)
@@ -759,6 +858,10 @@ func (m *RemoteLanManager) Unbind(routerID string) (RemoteLanStatusSnapshot, err
 	}
 
 	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return m.StatusSnapshot(), errors.New("异地组网管理器已停止")
+	}
 	idx := m.findRouterIndexLocked(routerID)
 	if idx < 0 {
 		m.mu.Unlock()
@@ -824,6 +927,12 @@ func (m *RemoteLanManager) Bootstrap(ctx context.Context, routerID string) error
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.stopped || (ctx != nil && ctx.Err() != nil) {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("异地组网管理器已停止")
+	}
 	idx = m.findRouterIndexLocked(routerID)
 	if idx < 0 {
 		return nil
@@ -1030,6 +1139,13 @@ func (m *RemoteLanManager) SendHeartbeat(ctx context.Context, routerID string) e
 
 	needBootstrap := false
 	m.mu.Lock()
+	if m.stopped || (ctx != nil && ctx.Err() != nil) {
+		m.mu.Unlock()
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("异地组网管理器已停止")
+	}
 	if idx = m.findRouterIndexLocked(routerID); idx >= 0 {
 		cur := &m.state.Routers[idx]
 		cur.LatencyMs = rttMs
@@ -1131,7 +1247,7 @@ func (m *RemoteLanManager) handleControlPlaneError(routerID string, apiErr *Remo
 		m.noticeLevel = "err"
 		_ = m.persistLocked()
 		m.mu.Unlock()
-		go m.stopHeartbeatLoop()
+		m.scheduleStopHeartbeatLoopAsync()
 		if m.onNotify != nil {
 			m.onNotify(AppNameCN+" · 异地组网已断开", fmt.Sprintf("设备已被「%s」移除，请重新配对。", routerName))
 		}
@@ -1150,7 +1266,7 @@ func (m *RemoteLanManager) handleControlPlaneError(routerID string, apiErr *Remo
 		m.noticeLevel = "warn"
 		_ = m.persistLocked()
 		m.mu.Unlock()
-		go m.stopHeartbeatLoop()
+		m.scheduleStopHeartbeatLoopAsync()
 		if m.onNotify != nil {
 			m.onNotify(AppNameCN+" · 接入已暂停", fmt.Sprintf("「%s」管理员已暂停本机接入。", routerName))
 		}
