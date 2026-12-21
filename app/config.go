@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	AppVersion        = "1.9.4"
+	AppVersion        = "1.9.5"
 	AppNameCN         = "AI 电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"
@@ -508,7 +508,50 @@ type HelperSettings struct {
 	HotkeyEnabled               *bool                `json:"hotkey_enabled,omitempty"`
 	HotkeyCombo                 string               `json:"hotkey_combo,omitempty"`
 	TrustedVirtualAdapters      []string             `json:"trusted_virtual_adapters,omitempty"`
+	PinnedLanDevices            []string             `json:"pinned_lan_devices,omitempty"`
 	UpdatedAt                   string               `json:"updated_at,omitempty"`
+}
+
+// NormalizePinnedLanDeviceKey normalizes a stable LAN device identifier (MAC preferred, IP fallback).
+func NormalizePinnedLanDeviceKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 64 {
+		return ""
+	}
+	if strictMACRegex.MatchString(s) {
+		return strings.ToLower(strings.ReplaceAll(s, "-", ":"))
+	}
+	if ip := net.ParseIP(s); ip != nil {
+		return strings.ToLower(ip.String())
+	}
+	return ""
+}
+
+// NormalizePinnedLanDevices deduplicates, normalizes, and caps pinned LAN device identifiers (preserve order).
+func NormalizePinnedLanDevices(list []string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(list))
+	out := make([]string, 0, len(list))
+	for _, raw := range list {
+		k := NormalizePinnedLanDeviceKey(raw)
+		if k == "" {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+		if len(out) >= 64 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func boolPtrVal(v bool) *bool {
@@ -603,6 +646,7 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		HotkeyEnabled               *bool                 `json:"hotkey_enabled"`
 		HotkeyCombo                 string                `json:"hotkey_combo"`
 		TrustedVirtualAdapters      *[]string             `json:"trusted_virtual_adapters"`
+		PinnedLanDevices            *[]string             `json:"pinned_lan_devices"`
 		UpdatedAt                   string                `json:"updated_at"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
@@ -719,6 +763,9 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 	if parsed.TrustedVirtualAdapters != nil {
 		out.TrustedVirtualAdapters = NormalizeTrustedVirtualAdapters(*parsed.TrustedVirtualAdapters)
 	}
+	if parsed.PinnedLanDevices != nil {
+		out.PinnedLanDevices = NormalizePinnedLanDevices(*parsed.PinnedLanDevices)
+	}
 	out.UpdatedAt = strings.TrimSpace(parsed.UpdatedAt)
 	return out
 }
@@ -772,6 +819,7 @@ func SaveHelperSettingsAt(path string, s HelperSettings) error {
 		s.HotkeyCombo = DefaultGlobalHotkey
 	}
 	s.TrustedVirtualAdapters = NormalizeTrustedVirtualAdapters(s.TrustedVirtualAdapters)
+	s.PinnedLanDevices = NormalizePinnedLanDevices(s.PinnedLanDevices)
 	s.UpdatedAt = time.Now().Format(time.RFC3339)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err

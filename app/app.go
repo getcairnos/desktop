@@ -49,6 +49,7 @@ type AppController struct {
 	workspacesCfg          []WorkspaceProfile
 	savedRouters           []SavedRouterProfile
 	trustedVirtualAdapters []string
+	pinnedLanDevices       []string
 	creds            *PairingCache
 	busState         BusState
 	busDetail        string
@@ -195,6 +196,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		workspacesCfg:          savedSettings.Workspaces,
 		savedRouters:           savedSettings.SavedRouters,
 		trustedVirtualAdapters: NormalizeTrustedVirtualAdapters(savedSettings.TrustedVirtualAdapters),
+		pinnedLanDevices:       NormalizePinnedLanDevices(savedSettings.PinnedLanDevices),
 		hotkeyEnabled:         boolOrDefault(savedSettings.HotkeyEnabled, true),
 		hotkeyCombo:           firstNonEmptyStr(strings.TrimSpace(savedSettings.HotkeyCombo), DefaultGlobalHotkey),
 		busState:              BusStateDisconnected,
@@ -660,6 +662,7 @@ func (a *AppController) currentSettingsLocked() HelperSettings {
 		dlpCfg = a.dlpShield.Config()
 	}
 	tvaCopy := NormalizeTrustedVirtualAdapters(a.trustedVirtualAdapters)
+	pinnedCopy := NormalizePinnedLanDevices(a.pinnedLanDevices)
 	return HelperSettings{
 		TargetRegion:               a.targetRegion,
 		MuteNotifications:          a.muteNotif,
@@ -702,6 +705,7 @@ func (a *AppController) currentSettingsLocked() HelperSettings {
 		HotkeyEnabled:               boolPtrVal(a.hotkeyEnabled),
 		HotkeyCombo:                 firstNonEmptyStr(strings.TrimSpace(a.hotkeyCombo), DefaultGlobalHotkey),
 		TrustedVirtualAdapters:      tvaCopy,
+		PinnedLanDevices:            pinnedCopy,
 	}
 }
 
@@ -1146,6 +1150,7 @@ type StatusSnapshot struct {
 	AutoStart              bool                  `json:"auto_start"`
 	MuteNotifications      bool                  `json:"mute_notifications"`
 	TrustedVirtualAdapters []string              `json:"trusted_virtual_adapters"`
+	PinnedLanDevices       []string              `json:"pinned_lan_devices"`
 	AlertCount        int                   `json:"alert_count"`
 	ApprovalCount     int                   `json:"approval_count"`
 	LANVerified       bool                  `json:"lan_verified"`
@@ -1179,6 +1184,10 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 	if trustedAdapters == nil {
 		trustedAdapters = []string{}
 	}
+	pinnedDevices := append([]string(nil), a.pinnedLanDevices...)
+	if pinnedDevices == nil {
+		pinnedDevices = []string{}
+	}
 	ltc := a.lastToolCall
 	lsync := a.lastSync
 	var creds *PairingCache
@@ -1205,6 +1214,7 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 		AutoStart:              autoOn,
 		MuteNotifications:      mute,
 		TrustedVirtualAdapters: trustedAdapters,
+		PinnedLanDevices:       pinnedDevices,
 		AlertCount:        len(feedSnap.Alerts),
 		ApprovalCount:     len(feedSnap.PendingApprovals),
 		LastToolCall:      ltc,
@@ -3793,6 +3803,80 @@ func (a *AppController) UpdateTrustedVirtualAdapters(action string, adapters []s
 		a.deviceEnv.TriggerReport()
 	}
 	a.requestTrayRefresh()
+
+	if next == nil {
+		return []string{}, nil
+	}
+	out := make([]string, len(next))
+	copy(out, next)
+	return out, nil
+}
+
+func (a *AppController) GetPinnedLanDevices() []string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if len(a.pinnedLanDevices) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(a.pinnedLanDevices))
+	copy(out, a.pinnedLanDevices)
+	return out
+}
+
+func (a *AppController) UpdatePinnedLanDevices(action string, key string, keys []string) ([]string, error) {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act != "pin" && act != "unpin" && act != "toggle" && act != "replace" {
+		return nil, fmt.Errorf("不支持的操作类型：%s（仅支持 pin / unpin / toggle / replace）", action)
+	}
+	normKey := NormalizePinnedLanDeviceKey(key)
+	if act != "replace" && normKey == "" {
+		return nil, fmt.Errorf("无效的设备标识（需为合法 MAC 或 IP 地址）")
+	}
+
+	a.mu.Lock()
+	next := append([]string(nil), a.pinnedLanDevices...)
+	switch act {
+	case "pin":
+		next = NormalizePinnedLanDevices(append([]string{normKey}, next...))
+	case "unpin":
+		kept := make([]string, 0, len(next))
+		for _, item := range next {
+			if item != normKey {
+				kept = append(kept, item)
+			}
+		}
+		next = NormalizePinnedLanDevices(kept)
+	case "toggle":
+		found := false
+		kept := make([]string, 0, len(next))
+		for _, item := range next {
+			if item == normKey {
+				found = true
+				continue
+			}
+			kept = append(kept, item)
+		}
+		if found {
+			next = NormalizePinnedLanDevices(kept)
+		} else {
+			next = NormalizePinnedLanDevices(append([]string{normKey}, kept...))
+		}
+	case "replace":
+		next = NormalizePinnedLanDevices(keys)
+	}
+
+	sPath := a.settingsPath
+	candidateSettings := a.currentSettingsLocked()
+	candidateSettings.PinnedLanDevices = NormalizePinnedLanDevices(next)
+	if strings.TrimSpace(sPath) != "" {
+		if err := SaveHelperSettingsAt(sPath, candidateSettings); err != nil {
+			a.mu.Unlock()
+			return nil, fmt.Errorf("保存收藏置顶设备失败: %w", err)
+		}
+	}
+	a.pinnedLanDevices = candidateSettings.PinnedLanDevices
+	next = a.pinnedLanDevices
+	a.mu.Unlock()
 
 	if next == nil {
 		return []string{}, nil

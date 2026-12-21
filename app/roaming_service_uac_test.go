@@ -263,7 +263,7 @@ func TestWebPanelRoamingServiceInstallUninstallEndpoints(t *testing.T) {
 func TestWebPanelZeroCLIRoamingServiceUIElements(t *testing.T) {
 	html := panelHeadCSS + panelBodyHTML + panelScriptHTML
 	mustContain := []string{
-		`id="brandLogoImg"`,
+		`id="popoverTopbar"`,
 		`/favicon.png?v=cairn2`,
 		`id="roamingServiceActionRow"`,
 		`roaming-svc-block`,

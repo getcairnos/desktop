@@ -237,6 +237,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/anti-risk/dismiss", wp.handleAntiRiskDismiss)
 	mux.HandleFunc("/api/anti-risk/clean-hosts", wp.handleAntiRiskCleanHosts)
 	mux.HandleFunc("/api/settings/trusted-adapters", wp.handleTrustedVirtualAdapters)
+	mux.HandleFunc("/api/settings/pinned-lan-devices", wp.handlePinnedLanDevices)
 	mux.HandleFunc("/api/antiban/snooze", wp.handleAntiBanSnooze)
 	mux.HandleFunc("/api/ai/chat", wp.handleAIChat)
 	mux.HandleFunc("/api/ai/capture-screen", wp.handleAICaptureScreen)
@@ -1258,6 +1259,43 @@ func (wp *WebPanelServer) handleTrustedVirtualAdapters(w http.ResponseWriter, r 
 			"trusted_virtual_adapters": updated,
 			"alerts":                   wp.app.GetAntiRiskAlerts(),
 			"status":                   wp.app.StatusSnapshot(),
+		})
+		return
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+}
+
+func (wp *WebPanelServer) handlePinnedLanDevices(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                 true,
+			"pinned_lan_devices": wp.app.GetPinnedLanDevices(),
+		})
+		return
+	case http.MethodPost:
+		if !wp.requireLocalControlOrigin(w, r) {
+			return
+		}
+		var req struct {
+			Action string   `json:"action"`
+			Key    string   `json:"key"`
+			Keys   []string `json:"keys"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+			return
+		}
+		updated, err := wp.app.UpdatePinnedLanDevices(req.Action, req.Key, req.Keys)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                 true,
+			"pinned_lan_devices": updated,
 		})
 		return
 	default:

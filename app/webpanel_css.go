@@ -245,66 +245,49 @@ html, body {
     flex-direction: column;
   }
 }
-/* Compact 1-row Topbar */
-.popover-header {
+/* Merged 1-Row 44px Topbar (status dot + 5 equal tabs + theme toggle) */
+.popover-header.popover-topbar {
   flex-shrink: 0;
+  height: 44px;
+  min-height: 44px;
+  max-height: 44px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 10px 14px;
+  gap: 6px;
+  padding: 0 8px;
   border-bottom: 1px solid var(--border);
   background: var(--topbar-bg);
   backdrop-filter: blur(8px);
 }
-.brand-row {
-  display: flex;
+.topbar-status-btn {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.brand-logo {
-  width: 22px;
-  height: 22px;
-  border-radius: var(--radius-md);
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--btn-sec-bg);
   flex-shrink: 0;
-  display: block;
+  cursor: default;
+  transition: border-color 0.15s, background 0.15s;
 }
-.brand-title {
-  font-size: var(--text-title);
-  font-weight: 600;
-  color: var(--text);
-  white-space: nowrap;
-  letter-spacing: -0.01em;
+.topbar-status-btn.ok {
+  border-color: rgba(48, 164, 108, 0.36);
+  background: var(--green-soft);
 }
-.header-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
+.topbar-status-btn.warn {
+  border-color: rgba(255, 178, 36, 0.42);
+  background: var(--amber-soft);
 }
-.header-status-pills {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-@media (max-width: 540px) {
-  .popover-header {
-    height: 40px;
-    padding: 6px 14px;
-  }
-  .popover-header .brand-row {
-    display: none;
-  }
-  .popover-header .header-right {
-    width: 100%;
-    justify-content: space-between;
-  }
+.topbar-status-btn.err {
+  border-color: rgba(229, 72, 77, 0.42);
+  background: var(--red-soft);
 }
 .brand-dot {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
   border-radius: 999px;
   background: var(--muted);
   flex-shrink: 0;
@@ -313,7 +296,8 @@ html, body {
 .brand-dot.warn { background: var(--amber); }
 .brand-dot.err { background: var(--red); }
 .role-pill {
-  min-width: 48px;
+  min-width: 0;
+  padding: 0 6px;
   justify-content: center;
 }
 .icon-btn {
@@ -341,30 +325,32 @@ html, body {
   height: 14px;
   display: block;
 }
-/* 5-Tab Navigation (Segmented Desktop Track, 436px single-row zero-wrap) */
+/* 5-Tab Navigation inside Merged 44px Topbar (436px single-row zero-wrap) */
 .popover-tabs {
-  flex-shrink: 0;
+  flex: 1;
+  min-width: 0;
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 3px;
-  padding: 6px 10px;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
   background: var(--seg-bg);
-  border-bottom: 1px solid var(--border);
+  border: 1px solid var(--border);
 }
 .tab-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
-  height: 30px;
-  padding: 0 4px;
+  height: 26px;
+  padding: 0 3px;
   border: 1px solid transparent;
-  border-radius: var(--radius-md);
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
   font-family: var(--font-sans);
-  font-size: var(--text-body);
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
@@ -391,16 +377,17 @@ html[data-active-tab="settings"] .tab-btn[data-tab="settings"] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 17px;
-  height: 17px;
-  padding: 0 5px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
   border-radius: 999px;
   background: var(--primary-soft);
   color: var(--primary);
   font-variant-numeric: tabular-nums;
-  font-size: var(--text-badge);
-  font-weight: 500;
+  font-size: 10.5px;
+  font-weight: 600;
   line-height: 1;
+  flex-shrink: 0;
 }
 /* Scrollable Body (symmetric 4px custom scrollbar via both-edges gutter, zero scrollbar-width override) */
 .popover-body {
@@ -2848,6 +2835,81 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
   flex: 1 1 0;
   min-width: 0;
   padding: 0 6px;
+}
+/* v1.9.5: Pin star button (LAN computers) + Compact collapsible cards */
+.btn-pin-star {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s, background 0.15s;
+}
+.btn-pin-star:hover {
+  background: var(--btn-hover);
+  color: var(--amber-text);
+}
+.btn-pin-star.is-pinned {
+  color: var(--amber);
+}
+.lan-tools-opt-section.hidden {
+  display: none;
+}
+.custom-api-toggle {
+  margin-top: 4px;
+}
+.collapsible-card {
+  padding: 0;
+  overflow: hidden;
+}
+.collapsible-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.collapsible-head:hover {
+  background: rgba(113, 113, 122, 0.08);
+}
+.collapsible-chevron {
+  font-size: 12px;
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: transform 0.16s ease;
+}
+.collapsible-card:not(.is-collapsed) .collapsible-chevron {
+  transform: rotate(90deg);
+}
+.collapsible-body {
+  padding: 0 14px 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.collapsible-card.is-collapsed .collapsible-body {
+  display: none;
+}
+.collapsible-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 6px;
 }
 </style>
 </head>

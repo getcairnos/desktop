@@ -3,39 +3,27 @@ package main
 const panelBodyHTML = `<body>
 <div class="popover-stage">
   <main class="popover-shell" id="trayPopoverShell">
-    <header class="popover-header">
-      <div class="brand-row">
-        <img class="brand-logo" id="brandLogoImg" src="/favicon.png?v=cairn2" alt="成蹊" width="22" height="22">
-        <span class="brand-title">AI 电脑助手</span>
-      </div>
-      <div class="header-right">
-        <div class="header-status-pills">
-          <span class="pill conn-pill" id="headerConnPill" title="正在检测路由器连接状态">
-            <span class="brand-dot" id="headerOnlineDot"></span>
-            <span id="headerConnText">检测中</span>
-          </span>
-          <span class="pill role-pill" id="headerRolePill" title="当前设备配对权限">待配对</span>
-          <span class="pill expires-pill hidden" id="headerExpiresPill" title="临时授权剩余有效期"></span>
-        </div>
-        <button type="button" class="icon-btn" id="btnQuickTheme" title="切换外观主题（当前：跟随系统）" aria-label="切换外观主题">
-          <svg id="quickThemeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4"></circle>
-            <path d="M12 2v2"></path><path d="M12 20v2"></path>
-            <path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path>
-            <path d="M2 12h2"></path><path d="M20 12h2"></path>
-            <path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path>
-          </svg>
-        </button>
-      </div>
+    <header class="popover-header popover-topbar" id="popoverTopbar">
+      <span class="topbar-status-btn" id="headerConnPill" title="正在检测路由器连接状态" aria-label="路由器连接状态">
+        <span class="brand-dot" id="headerOnlineDot"></span>
+      </span>
+      <nav class="popover-tabs" id="popoverTabNav" role="tablist" aria-label="控制面板导航">
+        <button type="button" class="tab-btn" id="btnTabOverview" data-tab="overview" role="tab" aria-controls="paneOverview" aria-selected="true">概览</button>
+        <button type="button" class="tab-btn" id="btnTabRoaming" data-tab="roaming" role="tab" aria-controls="paneRoaming" aria-selected="false">护航</button>
+        <button type="button" class="tab-btn" id="btnTabAI" data-tab="ai" role="tab" aria-controls="paneAI" aria-selected="false">AI</button>
+        <button type="button" class="tab-btn" id="btnTabDevices" data-tab="devices" role="tab" aria-controls="paneDevices" aria-selected="false"><span>设备</span><span class="tab-badge hidden" id="tabDevicesBadge">0</span></button>
+        <button type="button" class="tab-btn" id="btnTabSettings" data-tab="settings" role="tab" aria-controls="paneSettings" aria-selected="false">设置</button>
+      </nav>
+      <button type="button" class="icon-btn" id="btnQuickTheme" title="切换外观主题（当前：跟随系统）" aria-label="切换外观主题">
+        <svg id="quickThemeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2"></path><path d="M12 20v2"></path>
+          <path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path>
+          <path d="M2 12h2"></path><path d="M20 12h2"></path>
+          <path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path>
+        </svg>
+      </button>
     </header>
-
-    <nav class="popover-tabs" id="popoverTabNav" role="tablist" aria-label="控制面板导航">
-      <button type="button" class="tab-btn" id="btnTabOverview" data-tab="overview" role="tab" aria-controls="paneOverview" aria-selected="true">概览</button>
-      <button type="button" class="tab-btn" id="btnTabRoaming" data-tab="roaming" role="tab" aria-controls="paneRoaming" aria-selected="false">护航</button>
-      <button type="button" class="tab-btn" id="btnTabAI" data-tab="ai" role="tab" aria-controls="paneAI" aria-selected="false">AI</button>
-      <button type="button" class="tab-btn" id="btnTabDevices" data-tab="devices" role="tab" aria-controls="paneDevices" aria-selected="false"><span>设备</span><span class="tab-badge hidden" id="tabDevicesBadge">0</span></button>
-      <button type="button" class="tab-btn" id="btnTabSettings" data-tab="settings" role="tab" aria-controls="paneSettings" aria-selected="false">设置</button>
-    </nav>
 
     <div class="popover-body">
       <!-- Tab 1: 概览（统一问题入口 + 按需提醒 + 智能环境守护(有异常才显) + 当前连接(安稳态单行折叠) + 本机运行状态 + 本周护航价值） -->
@@ -170,6 +158,8 @@ const panelBodyHTML = `<body>
           <div class="router-calm-left" id="routerCalmLeft" title="已就绪，正常上网即可（关闭窗口会在右下角安静运行）">
             <span class="router-calm-name" id="routerCalmName">成蹊 CairnOS</span>
             <span class="pill ok router-calm-pill" id="routerCalmPill" title="已就绪，正常上网即可（关闭窗口会在右下角安静运行）">守护中</span>
+            <span class="pill role-pill" id="headerRolePill" title="当前设备配对权限">待配对</span>
+            <span class="pill expires-pill hidden" id="headerExpiresPill" title="临时授权剩余有效期"></span>
           </div>
           <button type="button" class="btn btn-xs" id="btnCalmTogglePairBox">切换/接入</button>
         </div>
@@ -177,6 +167,8 @@ const panelBodyHTML = `<body>
           <div class="section-head-title">
             <span class="section-title">当前连接</span>
             <span class="pill" id="routerOnlinePill">检测中</span>
+            <span class="pill role-pill hidden" id="routerCardRolePill" title="当前设备配对权限"></span>
+            <span class="pill expires-pill hidden" id="routerCardExpiresPill" title="临时授权剩余有效期"></span>
           </div>
           <button type="button" class="btn btn-xs" id="btnTogglePairBox">切换/接入</button>
         </div>
@@ -409,12 +401,17 @@ const panelBodyHTML = `<body>
         <div class="compact-list" id="lanToolsDevicesList">
           <div class="router-sub">连接路由器后可用（远程开机 / 桌面 / NAS / 快传）</div>
         </div>
-        <div class="lan-tools-subhead">内网服务 / NAS 一键直达</div>
-        <div class="lan-svc-grid" id="lanToolsServicesList">
-          <div class="router-sub">暂无快捷服务</div>
+        <button type="button" class="collapse-toggle hidden" id="lanToolsDevicesExpandToggle" aria-expanded="false">
+          <span id="lanToolsDevicesExpandText">展开其余 0 台设备 ▾</span>
+        </button>
+        <div class="lan-tools-opt-section hidden" id="lanToolsServicesSection">
+          <div class="lan-tools-subhead">内网服务 / NAS 一键直达</div>
+          <div class="lan-svc-grid" id="lanToolsServicesList"></div>
         </div>
-        <div class="lan-tools-subhead">跨设备快传 &amp; 剪贴板</div>
-        <div class="compact-list" id="lanToolsSynergyList"></div>
+        <div class="lan-tools-opt-section hidden" id="lanToolsSynergySection">
+          <div class="lan-tools-subhead">跨设备快传 &amp; 剪贴板</div>
+          <div class="compact-list" id="lanToolsSynergyList"></div>
+        </div>
         <div class="msg-hint" id="lanToolsHint"></div>
       </section>
       </div>
@@ -457,8 +454,11 @@ const panelBodyHTML = `<body>
         </div>
         <div class="ai-engine-cooldown-note hidden" id="aiHubCooldownNote"></div>
         <div class="ai-hub-subhead">自定义本地 OpenAI 兼容 API</div>
-        <div class="compact-list" id="aiHubCustomList"></div>
-        <div class="ai-hub-custom-form" id="aiHubCustomForm">
+        <div class="compact-list hidden" id="aiHubCustomList"></div>
+        <button type="button" class="collapse-toggle custom-api-toggle" id="btnToggleCustomApiForm" aria-expanded="false" aria-controls="aiHubCustomForm">
+          <span id="customApiToggleText">添加自定义本地 API ▸</span>
+        </button>
+        <div class="ai-hub-custom-form hidden" id="aiHubCustomForm">
           <div class="ai-hub-form-row">
             <input type="text" id="customApiNameInput" placeholder="名称（如 本地 vLLM）" autocomplete="off">
             <select id="customApiTierSelect" title="模型轻重档位">
@@ -563,7 +563,7 @@ const panelBodyHTML = `<body>
           <div class="router-sub">连接路由器后将展示可交互的在线设备</div>
         </div>
         <button type="button" class="collapse-toggle hidden" id="lanDevicesExpandToggle" aria-expanded="false">
-          <span id="lanDevicesExpandText">展开全部 (0) ▾</span>
+          <span id="lanDevicesExpandText">展开其余 0 台设备 ▾</span>
         </button>
         <button type="button" class="collapse-toggle hidden" id="otherDevicesToggle">
           <span id="otherDevicesToggleText">其他局域网终端 (0) ▾</span>
@@ -572,31 +572,45 @@ const panelBodyHTML = `<body>
         <div class="msg-hint" id="lanDevicesHint"></div>
       </section>
 
-      <!-- 4.2 多账号 / 指纹浏览器隔离启动器（无端口池时默认 hidden 零占位） -->
-      <section class="section-card hidden" id="popoverIsolationCard">
-        <div class="section-head">
-          <span class="section-title">多账号隔离启动器</span>
-          <div class="section-head-actions">
-            <span class="pill" id="isolationPortsCountPill">0 个端口</span>
+      <!-- 4.2 多账号 / 指纹浏览器隔离启动器（无端口池时默认紧凑单行折叠头，有数据时自动展开） -->
+      <section class="section-card collapsible-card is-collapsed" id="popoverIsolationCard">
+        <button type="button" class="collapsible-head" data-collapse-card="popoverIsolationCard" aria-expanded="false" aria-controls="isolationCardBody">
+          <span class="section-head-title">
+            <span class="section-title">多账号隔离启动器</span>
+            <span class="pill" id="isolationPortsCountPill">暂无</span>
+          </span>
+          <span class="collapsible-chevron" aria-hidden="true">▸</span>
+        </button>
+        <div class="collapsible-body" id="isolationCardBody">
+          <div class="collapsible-toolbar">
             <button type="button" class="btn btn-xs" id="btnRefreshIsolationPorts">刷新</button>
           </div>
+          <div class="compact-list" id="isolationPortsList">
+            <div class="router-sub">路由器暂未开启隔离端口池</div>
+          </div>
+          <div class="msg-hint" id="isolationPortsHint"></div>
         </div>
-        <div class="compact-list" id="isolationPortsList"></div>
-        <div class="msg-hint" id="isolationPortsHint"></div>
       </section>
 
-      <!-- 4.3 路由器实用插件按需协同（未安装对应运行中插件时默认 hidden 零占位） -->
-      <section class="section-card hidden" id="popoverPluginSynergyCard">
-        <div class="section-head">
-          <span class="section-title">路由器插件协同</span>
-          <div class="section-head-actions">
-            <span class="pill" id="synergyPluginsCountPill">0 项</span>
+      <!-- 4.3 路由器实用插件按需协同（无协同插件时默认紧凑单行折叠头，有数据时自动展开） -->
+      <section class="section-card collapsible-card is-collapsed" id="popoverPluginSynergyCard">
+        <button type="button" class="collapsible-head" data-collapse-card="popoverPluginSynergyCard" aria-expanded="false" aria-controls="synergyCardBody">
+          <span class="section-head-title">
+            <span class="section-title">路由器插件协同</span>
+            <span class="pill" id="synergyPluginsCountPill">暂无</span>
+          </span>
+          <span class="collapsible-chevron" aria-hidden="true">▸</span>
+        </button>
+        <div class="collapsible-body" id="synergyCardBody">
+          <div class="collapsible-toolbar">
             <button type="button" class="btn btn-xs" id="btnRefreshSynergyPlugins">刷新</button>
           </div>
+          <div class="compact-list" id="synergyPluginsList">
+            <div class="router-sub">路由器暂未安装可协同实用插件</div>
+          </div>
+          <input type="file" id="synergyQuickDropInput" class="hidden">
+          <div class="msg-hint" id="synergyPluginsHint"></div>
         </div>
-        <div class="compact-list" id="synergyPluginsList"></div>
-        <input type="file" id="synergyQuickDropInput" class="hidden">
-        <div class="msg-hint" id="synergyPluginsHint"></div>
       </section>
       </div>
 
@@ -653,109 +667,120 @@ const panelBodyHTML = `<body>
         <div class="msg-hint" id="settingsHint"></div>
       </section>
 
-      <!-- 已信任的虚拟网卡（唯一真源管理区：仅放行未接管公网默认路由的虚拟网卡，含安全护栏） -->
-      <section class="section-card" id="trustedAdaptersCard">
-        <div class="section-head">
-          <div class="section-head-title">
+      <!-- 已信任的虚拟网卡（唯一真源管理区：空态默认紧凑 1 行折叠，有记录时自动展开） -->
+      <section class="section-card collapsible-card is-collapsed" id="trustedAdaptersCard">
+        <button type="button" class="collapsible-head" data-collapse-card="trustedAdaptersCard" aria-expanded="false" aria-controls="trustedAdaptersBody">
+          <span class="section-head-title">
             <span class="section-title">已信任的虚拟网卡</span>
-            <span class="pill" id="trustedAdaptersCountPill">0 项</span>
+            <span class="pill" id="trustedAdaptersCountPill">暂无</span>
+          </span>
+          <span class="collapsible-chevron" aria-hidden="true">▸</span>
+        </button>
+        <div class="collapsible-body" id="trustedAdaptersBody">
+          <div class="toggle-desc" title="仅放行未接管公网默认路由的内网/NAS 虚拟网卡；若其开启公网出口接管，安全护栏仍会自动重新提醒。">仅放行未接管公网的虚拟网卡，开启公网接管自动重警</div>
+          <div class="compact-list" id="trustedAdaptersList">
+            <div class="router-sub">暂无已信任的虚拟网卡</div>
           </div>
+          <div class="msg-hint" id="trustedAdaptersHint"></div>
         </div>
-        <div class="toggle-desc" title="仅放行未接管公网默认路由的内网/NAS 虚拟网卡；若其开启公网出口接管，安全护栏仍会自动重新提醒。">仅放行未接管公网的虚拟网卡，开启公网接管自动重警</div>
-        <div class="compact-list" id="trustedAdaptersList">
-          <div class="router-sub">暂无已信任的虚拟网卡</div>
-        </div>
-        <div class="msg-hint" id="trustedAdaptersHint"></div>
       </section>
 
-      <!-- 安全工作区（默认零目录权限 + 红档人工审批 + 黄档快照一键撤回；共享护栏唯一真源位于 AI Tab） -->
-      <section class="section-card" id="desktopSafetyGuardCard">
-        <div class="section-head">
-          <div class="section-head-title">
+      <!-- 安全工作区（默认紧凑折叠，保留状态胶囊；存在待确认红档操作时自动展开） -->
+      <section class="section-card collapsible-card is-collapsed" id="desktopSafetyGuardCard">
+        <button type="button" class="collapsible-head" data-collapse-card="desktopSafetyGuardCard" aria-expanded="false" aria-controls="desktopSafetyGuardBody">
+          <span class="section-head-title">
             <span class="section-title">安全工作区</span>
             <span class="pill" id="desktopGuardSummaryPill">零目录授权</span>
+          </span>
+          <span class="collapsible-chevron" aria-hidden="true">▸</span>
+        </button>
+        <div class="collapsible-body" id="desktopSafetyGuardBody">
+          <div class="collapsible-toolbar">
+            <button type="button" class="btn btn-xs" id="btnRefreshDesktopGuard">刷新</button>
           </div>
-          <button type="button" class="btn btn-xs" id="btnRefreshDesktopGuard">刷新</button>
-        </div>
-
-        <!-- 子区 1：授权工作区目录 -->
-        <div class="guard-subhead">
-          <span>授权工作区目录</span>
-          <div class="guard-quick-btns" id="desktopQuickWsBtns">
-            <button type="button" class="btn btn-xs" id="btnQuickAddDesktop" data-quick-ws="desktop">快捷添加桌面</button>
-            <button type="button" class="btn btn-xs" id="btnQuickAddDocuments" data-quick-ws="documents">快捷添加文档</button>
+          <!-- 子区 1：授权工作区目录 -->
+          <div class="guard-subhead">
+            <span>授权工作区目录</span>
+            <div class="guard-quick-btns" id="desktopQuickWsBtns">
+              <button type="button" class="btn btn-xs" id="btnQuickAddDesktop" data-quick-ws="desktop">快捷添加桌面</button>
+              <button type="button" class="btn btn-xs" id="btnQuickAddDocuments" data-quick-ws="documents">快捷添加文档</button>
+            </div>
           </div>
-        </div>
-        <div class="input-row guard-ws-input-row">
-          <input type="text" id="desktopWsPathInput" placeholder="输入本机文件夹绝对路径" autocomplete="off" spellcheck="false">
-          <button type="button" class="btn btn-xs btn-primary" id="btnAddDesktopWs">添加</button>
-        </div>
-        <div class="compact-list" id="desktopWsList">
-          <div class="router-sub">未授权任何目录（默认零权限）</div>
-        </div>
+          <div class="input-row guard-ws-input-row">
+            <input type="text" id="desktopWsPathInput" placeholder="输入本机文件夹绝对路径" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn btn-xs btn-primary" id="btnAddDesktopWs">添加</button>
+          </div>
+          <div class="compact-list" id="desktopWsList">
+            <div class="router-sub">未授权任何目录（默认零权限）</div>
+          </div>
 
-        <!-- 子区 2：待确认任务清单（红档） -->
-        <div class="guard-subhead">
-          <span>待确认高危任务（红档）</span>
-          <span class="pill" id="desktopApprovalsCountPill">0 项</span>
-        </div>
-        <div class="compact-list" id="desktopApprovalsList">
-          <div class="router-sub">当前无待确认的高危操作</div>
-        </div>
+          <!-- 子区 2：待确认任务清单（红档） -->
+          <div class="guard-subhead">
+            <span>待确认高危任务（红档）</span>
+            <span class="pill" id="desktopApprovalsCountPill">0 项</span>
+          </div>
+          <div class="compact-list" id="desktopApprovalsList">
+            <div class="router-sub">当前无待确认的高危操作</div>
+          </div>
 
-        <!-- 子区 3：最近操作快照与一键撤回（黄档） -->
-        <div class="guard-subhead">
-          <span>最近操作快照与一键撤回</span>
-          <span class="pill" id="desktopReceiptsCountPill">0 条</span>
+          <!-- 子区 3：最近操作快照与一键撤回（黄档） -->
+          <div class="guard-subhead">
+            <span>最近操作快照与一键撤回</span>
+            <span class="pill" id="desktopReceiptsCountPill">0 条</span>
+          </div>
+          <div class="compact-list" id="desktopReceiptsList">
+            <div class="router-sub">暂无桌面操作记录</div>
+          </div>
+          <div class="msg-hint" id="desktopGuardHint"></div>
         </div>
-        <div class="compact-list" id="desktopReceiptsList">
-          <div class="router-sub">暂无桌面操作记录</div>
-        </div>
-        <div class="msg-hint" id="desktopGuardHint"></div>
       </section>
 
-      <!-- 智能协同与漫游（全局热键排障 + 团队能力库同步 + 换机 30 秒满血漫游） -->
-      <section class="section-card" id="stage3SettingsCard">
-        <div class="section-head">
-          <span class="section-title">智能协同与漫游</span>
-          <span class="pill" id="hotkeyStatusPill">热键检测中</span>
-        </div>
-
-        <div class="guard-subhead">
-          <span>全局热键排障</span>
-        </div>
-        <div class="toggle-row guard-toggle-row">
-          <div style="min-width:0;flex:1">
-            <div class="toggle-label">启用全局呼出热键</div>
-            <div class="toggle-desc">按下热键仅在当下采集脱敏剪贴板并唤起独立小窗</div>
+      <!-- 智能协同与漫游（默认紧凑折叠，保留热键状态胶囊，点击标题行展开） -->
+      <section class="section-card collapsible-card is-collapsed" id="stage3SettingsCard">
+        <button type="button" class="collapsible-head" data-collapse-card="stage3SettingsCard" aria-expanded="false" aria-controls="stage3SettingsBody">
+          <span class="section-head-title">
+            <span class="section-title">智能协同与漫游</span>
+            <span class="pill" id="hotkeyStatusPill">热键检测中</span>
+          </span>
+          <span class="collapsible-chevron" aria-hidden="true">▸</span>
+        </button>
+        <div class="collapsible-body" id="stage3SettingsBody">
+          <div class="guard-subhead">
+            <span>全局热键排障</span>
           </div>
-          <label class="switch">
-            <input type="checkbox" id="chkHotkeyEnabled" checked>
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="input-row hotkey-input-row">
-          <input type="text" id="inputHotkeyCombo" value="Alt+Shift+A" placeholder="如 Alt+Shift+A" autocomplete="off" spellcheck="false" aria-label="全局热键组合">
-          <button type="button" class="btn btn-xs btn-primary" id="btnSaveHotkey">保存</button>
-        </div>
-        <div class="msg-hint" id="hotkeyHint"></div>
+          <div class="toggle-row guard-toggle-row">
+            <div style="min-width:0;flex:1">
+              <div class="toggle-label">启用全局呼出热键</div>
+              <div class="toggle-desc">按下热键仅在当下采集脱敏剪贴板并唤起独立小窗</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkHotkeyEnabled" checked>
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="input-row hotkey-input-row">
+            <input type="text" id="inputHotkeyCombo" value="Alt+Shift+A" placeholder="如 Alt+Shift+A" autocomplete="off" spellcheck="false" aria-label="全局热键组合">
+            <button type="button" class="btn btn-xs btn-primary" id="btnSaveHotkey">保存</button>
+          </div>
+          <div class="msg-hint" id="hotkeyHint"></div>
 
-        <div class="guard-subhead">
-          <span>团队能力库同步</span>
-          <button type="button" class="btn btn-xs" id="btnCapSyncRefresh">刷新同步</button>
-        </div>
-        <div class="router-sub" id="capSyncSummary">正在加载纯白能力样板与团队配方...</div>
-        <div class="compact-list" id="capSyncList"></div>
+          <div class="guard-subhead">
+            <span>团队能力库同步</span>
+            <button type="button" class="btn btn-xs" id="btnCapSyncRefresh">刷新同步</button>
+          </div>
+          <div class="router-sub" id="capSyncSummary">正在加载纯白能力样板与团队配方...</div>
+          <div class="compact-list" id="capSyncList"></div>
 
-        <div class="guard-subhead">
-          <span>换机 30 秒满血漫游</span>
+          <div class="guard-subhead">
+            <span>换机 30 秒满血漫游</span>
+          </div>
+          <div class="roam-actions-row">
+            <button type="button" class="btn btn-xs btn-primary" id="btnRoamBackup">备份到路由器</button>
+            <button type="button" class="btn btn-xs" id="btnRoamRestore">从路由器恢复</button>
+            <button type="button" class="btn btn-xs" id="btnRoamExport">导出纯白配置</button>
+          </div>
+          <div class="msg-hint" id="roamProfileHint"></div>
         </div>
-        <div class="roam-actions-row">
-          <button type="button" class="btn btn-xs btn-primary" id="btnRoamBackup">备份到路由器</button>
-          <button type="button" class="btn btn-xs" id="btnRoamRestore">从路由器恢复</button>
-          <button type="button" class="btn btn-xs" id="btnRoamExport">导出纯白配置</button>
-        </div>
-        <div class="msg-hint" id="roamProfileHint"></div>
       </section>
 
       <button type="button" class="roaming-collapse-link" id="settingsAdvancedToggle" aria-expanded="false" aria-controls="popoverAdvancedSettingsCard">
@@ -832,7 +857,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.8.0 · CairnOS</span>
+        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.9.5 · CairnOS</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

@@ -133,7 +133,7 @@ func TestStage3WebPanelHTMLAndScriptSmoke(t *testing.T) {
 		`id="btnRoamRestore"`,
 		`id="btnRoamExport"`,
 		`id="roamProfileHint"`,
-		`v1.8.0 · CairnOS`,
+		`v1.9.5 · CairnOS`,
 	}
 	for _, tok := range htmlTokens {
 		if !strings.Contains(panelBodyHTML, tok) {

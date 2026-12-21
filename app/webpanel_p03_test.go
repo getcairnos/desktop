@@ -31,9 +31,9 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 	// 1. Brand copy & forbidden legacy/pinyin strings (ADR-001 / ADR-016)
 	for _, must := range []string{
 		`<title>AI 电脑助手</title>`,
-		`<span class="brand-title">AI 电脑助手</span>`,
-		`class="brand-logo"`,
-		`width="22" height="22"`,
+		`id="popoverTopbar"`,
+		`id="brandFaviconLink"`,
+		`/favicon.png?v=cairn2`,
 	} {
 		if !strings.Contains(html, must) {
 			t.Fatalf("P0-3 HTML missing brand element %q", must)
@@ -128,10 +128,10 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 		t.Fatalf("theme & tab first-paint init must run synchronously inside <head>")
 	}
 
-	// 4. Compact Topbar, Anti-Risk Card, 5-Pill Local Status, Doctor, and Settings Theme Switcher
+	// 4. Compact Merged Topbar, Anti-Risk Card, 5-Pill Local Status, Doctor, and Settings Theme Switcher
 	for _, elem := range []string{
 		`id="headerConnPill"`,
-		`id="headerConnText"`,
+		`id="headerOnlineDot"`,
 		`id="headerRolePill"`,
 		`id="btnQuickTheme"`,
 		`id="popoverAntiRiskCard"`,

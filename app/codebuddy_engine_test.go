@@ -873,7 +873,6 @@ func TestWebPanelCLIOnboardingCardAndLaunchLoginAPI(t *testing.T) {
 		`id="computeEnginesList"`,
 		`id="btnRefreshComputeEngines"`,
 		`irm https://www.codebuddy.cn/cli/install.ps1 | iex`,
-		`复制安装命令`,
 		`打开登录终端`,
 	} {
 		if !strings.Contains(html, must) {

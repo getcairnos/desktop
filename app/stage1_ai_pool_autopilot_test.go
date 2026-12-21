@@ -319,7 +319,7 @@ func TestStage1WebPanelEndpointsAndUI(t *testing.T) {
 	html := string(body)
 	for _, must := range []string{
 		`<title>AI 电脑助手</title>`,
-		`<span class="brand-title">AI 电脑助手</span>`,
+		`id="popoverTopbar"`,
 		`id="popoverAutopilotCard"`,
 		`id="btnAutopilotDiagnose"`,
 		`id="popoverAIShareHubCard"`,
