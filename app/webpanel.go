@@ -235,6 +235,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/anti-risk/snooze", wp.handleAntiRiskSnooze)
 	mux.HandleFunc("/api/anti-risk/dismiss", wp.handleAntiRiskDismiss)
 	mux.HandleFunc("/api/anti-risk/clean-hosts", wp.handleAntiRiskCleanHosts)
+	mux.HandleFunc("/api/settings/trusted-adapters", wp.handleTrustedVirtualAdapters)
 	mux.HandleFunc("/api/antiban/snooze", wp.handleAntiBanSnooze)
 	mux.HandleFunc("/api/ai/chat", wp.handleAIChat)
 	mux.HandleFunc("/api/ai/capture-screen", wp.handleAICaptureScreen)
@@ -1182,6 +1183,50 @@ func (wp *WebPanelServer) handleAntiRiskDismiss(w http.ResponseWriter, r *http.R
 		"id":     strings.TrimSpace(req.ID),
 		"alerts": wp.app.GetAntiRiskAlerts(),
 	})
+}
+
+func (wp *WebPanelServer) handleTrustedVirtualAdapters(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                       true,
+			"trusted_virtual_adapters": wp.app.GetTrustedVirtualAdapters(),
+		})
+		return
+	case http.MethodPost:
+		if !wp.requireLocalControlOrigin(w, r) {
+			return
+		}
+		var req struct {
+			Action   string   `json:"action"`
+			Adapter  string   `json:"adapter"`
+			Adapters []string `json:"adapters"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+			return
+		}
+		targets := make([]string, 0, len(req.Adapters)+1)
+		if s := strings.TrimSpace(req.Adapter); s != "" {
+			targets = append(targets, s)
+		}
+		targets = append(targets, req.Adapters...)
+		updated, err := wp.app.UpdateTrustedVirtualAdapters(req.Action, targets)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                       true,
+			"trusted_virtual_adapters": updated,
+			"alerts":                   wp.app.GetAntiRiskAlerts(),
+			"status":                   wp.app.StatusSnapshot(),
+		})
+		return
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
 }
 
 func (wp *WebPanelServer) handleAntiRiskCleanHosts(w http.ResponseWriter, r *http.Request) {

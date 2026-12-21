@@ -13,12 +13,13 @@ const DefaultAntiRiskSnoozeDuration = 30 * time.Minute
 // AntiRiskCardAction describes a safe, user-confirmed action button on an interactive anti-risk card.
 // ADR-011: Actions NEVER propose switching or rotating a high-risk website's fixed landing exit IP.
 type AntiRiskCardAction struct {
-	ID       string `json:"id"`
-	Label    string `json:"label"`
-	Kind     string `json:"kind"` // "repair" | "jump" | "recheck" | "enable_roaming" | "rebind_home"
-	Style    string `json:"style,omitempty"` // "primary" | "soft"
-	Endpoint string `json:"endpoint,omitempty"`
-	JumpURL  string `json:"jump_url,omitempty"`
+	ID       string   `json:"id"`
+	Label    string   `json:"label"`
+	Kind     string   `json:"kind"` // "repair" | "jump" | "recheck" | "enable_roaming" | "rebind_home" | "trust_adapter"
+	Style    string   `json:"style,omitempty"` // "primary" | "soft"
+	Endpoint string   `json:"endpoint,omitempty"`
+	JumpURL  string   `json:"jump_url,omitempty"`
+	Adapters []string `json:"adapters,omitempty"`
 }
 
 // AntiRiskAlertCard is a structured interactive risk card exposed by GET /api/anti-risk/alerts.
@@ -165,39 +166,83 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 		routerBase = "http://" + DefaultRouterIP
 	}
 
-	// 1. Third-party VPN/TUN adapter conflict
+	// 1. Third-party VPN/TUN adapter conflict (with Layer-2 trusted-adapter guardrail)
 	if len(in.LocalConflicts.ConflictingAdapters) > 0 {
-		names := make([]string, 0, len(in.LocalConflicts.ConflictingAdapters))
+		var untrustedNames []string
+		var trustedHijackNames []string
+		var untrustedHasPublicHijack bool
 		for _, ad := range in.LocalConflicts.ConflictingAdapters {
-			if lbl := firstNonEmptyStr(ad.Name, ad.Description); lbl != "" {
-				names = append(names, lbl)
+			lbl := firstNonEmptyStr(strings.TrimSpace(ad.Name), strings.TrimSpace(ad.Description))
+			if lbl == "" {
+				continue
+			}
+			if ad.Trusted && ad.HijacksPublicRoute {
+				trustedHijackNames = append(trustedHijackNames, lbl)
+			} else if !ad.Trusted {
+				untrustedNames = append(untrustedNames, lbl)
+				if ad.HijacksPublicRoute {
+					untrustedHasPublicHijack = true
+				}
 			}
 		}
+
+		title := "检测到冲突 VPN / TUN 虚拟网卡"
+		var riskExp string
+		var guidance string
+		actions := []AntiRiskCardAction{
+			{
+				ID:       "open_net_panel",
+				Label:    "打开网络连接面板",
+				Kind:     "repair",
+				Style:    "primary",
+				Endpoint: "/api/repair/open-net-panel",
+			},
+		}
+
+		if len(untrustedNames) == 0 && len(trustedHijackNames) > 0 {
+			// Guardrail alert: user trusted this adapter before, but it is NOW hijacking public default routes!
+			title = "已信任的虚拟网卡正在接管公网默认路由"
+			riskExp = fmt.Sprintf("已信任的虚拟网卡（%s）当前正在接管公网默认路由，可能绕过路由器固定出口 IP，触发账号异地风控。", strings.Join(trustedHijackNames, "、"))
+			guidance = "安全护栏已自动重新提醒：请关闭该客户端的公网出口接管（如 Exit Node / 全局代理），或打开 Windows 网络连接面板检查（助手绝不强杀第三方进程）。"
+		} else {
+			if len(trustedHijackNames) > 0 {
+				riskExp = fmt.Sprintf("已信任的虚拟网卡（%s）当前正在接管公网默认路由，且检测到未信任虚拟网卡（%s），可能绕过路由器固定出口 IP 触发账号异地风控。", strings.Join(trustedHijackNames, "、"), strings.Join(untrustedNames, "、"))
+			} else if untrustedHasPublicHijack {
+				riskExp = fmt.Sprintf("本机虚拟网卡（%s）当前正在接管公网默认路由，可能绕过路由器固定住宅出口，触发账号异地风控。", firstNonEmptyStr(strings.Join(untrustedNames, "、"), "VPN/TUN"))
+			} else {
+				riskExp = fmt.Sprintf("本机存在活跃虚拟网卡（%s），可能劫持路由并绕过路由器固定住宅出口，触发账号异地风控。", firstNonEmptyStr(strings.Join(untrustedNames, "、"), "VPN/TUN"))
+			}
+			guidance = "请打开 Windows 网络连接面板手动停用冲突的第三方 VPN 网卡或退出对应客户端；如确认仅用于内网/NAS 同步且不接管公网出口，可点击「信任此网卡」（助手绝不强杀第三方进程）。"
+			if len(untrustedNames) > 0 {
+				actions = append(actions, AntiRiskCardAction{
+					ID:       "trust_adapter",
+					Label:    "信任此网卡",
+					Kind:     "trust_adapter",
+					Style:    "soft",
+					Endpoint: "/api/settings/trusted-adapters",
+					Adapters: untrustedNames,
+				})
+			}
+		}
+
+		actions = append(actions, AntiRiskCardAction{
+			ID:    "recheck_alerts",
+			Label: "重新检测",
+			Kind:  "recheck",
+			Style: "soft",
+		})
+
 		rawCards = append(rawCards, AntiRiskAlertCard{
 			ID:              "local:vpn_tun",
 			Category:        "vpn_tun",
 			Severity:        "critical",
-			Title:           "检测到冲突 VPN / TUN 虚拟网卡",
-			RiskExplanation: fmt.Sprintf("本机存在活跃虚拟网卡（%s），可能劫持路由并绕过路由器固定住宅出口，触发账号异地风控。", firstNonEmptyStr(strings.Join(names, "、"), "VPN/TUN")),
-			Guidance:        "请打开 Windows 网络连接面板手动停用冲突的第三方 VPN 网卡或退出对应客户端（助手绝不强杀第三方进程）。",
+			Title:           title,
+			RiskExplanation: riskExp,
+			Guidance:        guidance,
 			ActiveRiskApps:  riskApps,
 			Ecosystems:      ecosystems,
-			Actions: []AntiRiskCardAction{
-				{
-					ID:       "open_net_panel",
-					Label:    "打开网络连接面板",
-					Kind:     "repair",
-					Style:    "primary",
-					Endpoint: "/api/repair/open-net-panel",
-				},
-				{
-					ID:    "recheck_alerts",
-					Label: "重新检测",
-					Kind:  "recheck",
-					Style: "soft",
-				},
-			},
-			CreatedAt: nowStr,
+			Actions:         actions,
+			CreatedAt:       nowStr,
 		})
 	}
 

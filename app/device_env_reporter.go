@@ -31,9 +31,12 @@ const (
 
 // DeviceEnvVPNAdapter mirrors the router state hub's DeviceEnvVPNAdapter JSON contract.
 type DeviceEnvVPNAdapter struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	Status      string `json:"status,omitempty"`
+	Name               string `json:"name"`
+	Description        string `json:"description,omitempty"`
+	Status             string `json:"status,omitempty"`
+	HijacksPublicRoute bool   `json:"hijacks_public_route,omitempty"`
+	RouteScope         string `json:"route_scope,omitempty"` // "public_default" | "private_only" | "unknown"
+	Trusted            bool   `json:"trusted,omitempty"`
 }
 
 // DeviceEnvOSInfo is the structured Phase 1 OS-layer environment block (ADR-012).
@@ -147,26 +150,53 @@ type DeviceEnvAlertNotice struct {
 }
 
 // FilterConflictingVPNAdapters returns VPN/TUN adapters that conflict with Cairn router routing,
-// excluding CairnHelper's own roaming tunnel adapter when ownRoamingActive is true.
+// excluding CairnHelper's own roaming tunnel adapter when ownRoamingActive is true, and excluding
+// pure private-network adapters (RouteScope == "private_only" && !HijacksPublicRoute).
 func FilterConflictingVPNAdapters(adapters []AdapterItem, ownRoamingActive bool) []DeviceEnvVPNAdapter {
+	conflicting, _ := FilterConflictingVPNAdaptersWithTrusted(adapters, ownRoamingActive, nil)
+	return conflicting
+}
+
+// FilterConflictingVPNAdaptersWithTrusted applies Layer-1 route-scope intent classification and
+// Layer-2 user-trusted virtual adapter filtering with the public-route hijack safety guardrail:
+//   - Own Cairn roaming adapter is skipped when ownRoamingActive is true.
+//   - Pure private-only adapters (RouteScope == "private_only" && !HijacksPublicRoute) are placed
+//     in privateOnly (never flagged as conflicting).
+//   - Public-default hijacking adapters (HijacksPublicRoute == true) are ALWAYS flagged in conflicting
+//     even if trusted (Trusted=true), ensuring safety guardrail re-alerts when e.g. Exit Node is enabled.
+//   - Unknown-scope adapters (!HijacksPublicRoute && RouteScope == "unknown") are silently ignored when
+//     trusted, and conservatively flagged when untrusted.
+func FilterConflictingVPNAdaptersWithTrusted(adapters []AdapterItem, ownRoamingActive bool, trustedAdapters []string) (conflicting []DeviceEnvVPNAdapter, privateOnly []DeviceEnvVPNAdapter) {
 	vpn := DetectVpnAdapters(adapters)
-	if !vpn.HasConflict {
-		return nil
+	if len(vpn.VpnTunAdapters) == 0 {
+		return nil, nil
 	}
-	out := make([]DeviceEnvVPNAdapter, 0, len(vpn.VpnTunAdapters))
 	for _, ad := range vpn.VpnTunAdapters {
 		lowName := strings.ToLower(strings.TrimSpace(ad.Name))
 		lowDesc := strings.ToLower(strings.TrimSpace(ad.Description))
 		if ownRoamingActive && (strings.Contains(lowName, "cairn") || strings.Contains(lowDesc, "cairn")) {
 			continue
 		}
-		out = append(out, DeviceEnvVPNAdapter{
-			Name:        strings.TrimSpace(ad.Name),
-			Description: strings.TrimSpace(ad.Description),
-			Status:      strings.TrimSpace(ad.Status),
-		})
+		hijacks, scope := NormalizeRouteScope(ad.HijacksPublicRoute, ad.RouteScope)
+		trusted := IsTrustedVirtualAdapter(ad.Name, ad.Description, trustedAdapters)
+		item := DeviceEnvVPNAdapter{
+			Name:               strings.TrimSpace(ad.Name),
+			Description:        strings.TrimSpace(ad.Description),
+			Status:             strings.TrimSpace(ad.Status),
+			HijacksPublicRoute: hijacks,
+			RouteScope:         scope,
+			Trusted:            trusted,
+		}
+		if !hijacks && scope == RouteScopePrivateOnly {
+			privateOnly = append(privateOnly, item)
+			continue
+		}
+		if !hijacks && trusted {
+			continue
+		}
+		conflicting = append(conflicting, item)
 	}
-	return out
+	return conflicting, privateOnly
 }
 
 // windowsTZToCanonicalIANA provides deterministic canonical IANA mappings for common Windows timezone IDs.
@@ -243,10 +273,11 @@ type DeviceEnvReporter struct {
 	collectFn           func() DeviceEnvSnapshot
 	nowFn               func() time.Time
 	activeEntryResolver func() string
-	guardStateProvider  func() (guardState string, roaming *DeviceEnvRoamingInfo)
-	matchedAppsProvider func() []MatchedAIProcess
-	clientIDProvider    func() string
-	client              *RouterClient
+	guardStateProvider      func() (guardState string, roaming *DeviceEnvRoamingInfo)
+	matchedAppsProvider     func() []MatchedAIProcess
+	clientIDProvider        func() string
+	trustedAdaptersProvider func() []string
+	client                  *RouterClient
 }
 
 func NewDeviceEnvReporter(
@@ -274,9 +305,14 @@ func NewDeviceEnvReporter(
 		gsProv := r.guardStateProvider
 		mpProv := r.matchedAppsProvider
 		cidProv := r.clientIDProvider
+		taProv := r.trustedAdaptersProvider
 		r.mu.Unlock()
 
-		snap := collectLocalDeviceEnvSnapshot(routerIP, connected, getRunningApps, isOwnRoamingActive)
+		var trusted []string
+		if taProv != nil {
+			trusted = taProv()
+		}
+		snap := collectLocalDeviceEnvSnapshotWithTrusted(routerIP, connected, getRunningApps, isOwnRoamingActive, trusted)
 		if cidProv != nil {
 			snap.ClientID = strings.TrimSpace(cidProv())
 		}
@@ -297,6 +333,13 @@ func NewDeviceEnvReporter(
 		return snap
 	}
 	return r
+}
+
+// SetTrustedAdaptersProvider configures an optional provider returning user-trusted virtual adapter names.
+func (r *DeviceEnvReporter) SetTrustedAdaptersProvider(fn func() []string) {
+	r.mu.Lock()
+	r.trustedAdaptersProvider = fn
+	r.mu.Unlock()
 }
 
 // SetActiveEntryResolver configures an optional resolver (e.g. roamingTunnel.ActiveUnifiedEntryURL)
@@ -434,9 +477,13 @@ func buildStructuredConflicts(local LocalOSConflictSnapshot) []DeviceEnvConflict
 }
 
 func collectLocalDeviceEnvSnapshot(routerIP string, connected bool, getRunningApps func() []string, isOwnRoamingActive func() bool) DeviceEnvSnapshot {
+	return collectLocalDeviceEnvSnapshotWithTrusted(routerIP, connected, getRunningApps, isOwnRoamingActive, nil)
+}
+
+func collectLocalDeviceEnvSnapshotWithTrusted(routerIP string, connected bool, getRunningApps func() []string, isOwnRoamingActive func() bool, trustedAdapters []string) DeviceEnvSnapshot {
 	hostname, _ := os.Hostname()
 	ownRoam := isOwnRoamingActive != nil && isOwnRoamingActive()
-	local := CollectLocalOSConflicts(routerIP, connected, ownRoam)
+	local := CollectLocalOSConflictsWithTrusted(routerIP, connected, ownRoam, trustedAdapters)
 
 	var winTZ, locale string
 	if tz, ok, err := regReadString(hkeyLocalMachine, `SYSTEM\CurrentControlSet\Control\TimeZoneInformation`, "TimeZoneKeyName"); err == nil && ok {

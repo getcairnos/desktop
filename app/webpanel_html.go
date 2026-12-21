@@ -602,6 +602,21 @@ const panelBodyHTML = `<body>
         <div class="msg-hint" id="settingsHint"></div>
       </section>
 
+      <!-- 已信任的虚拟网卡（唯一真源管理区：仅放行未接管公网默认路由的虚拟网卡，含安全护栏） -->
+      <section class="section-card" id="trustedAdaptersCard">
+        <div class="section-head">
+          <div class="section-head-title">
+            <span class="section-title">已信任的虚拟网卡</span>
+            <span class="pill" id="trustedAdaptersCountPill">0 项</span>
+          </div>
+        </div>
+        <div class="toggle-desc" title="仅放行未接管公网默认路由的内网/NAS 虚拟网卡；若其开启公网出口接管，安全护栏仍会自动重新提醒。">仅放行未接管公网的虚拟网卡，开启公网接管自动重警</div>
+        <div class="compact-list" id="trustedAdaptersList">
+          <div class="router-sub">暂无已信任的虚拟网卡</div>
+        </div>
+        <div class="msg-hint" id="trustedAdaptersHint"></div>
+      </section>
+
       <!-- 安全工作区与护栏（默认零目录权限 + 红档人工审批 + 黄档快照一键撤回 + 额度护航与端侧脱敏盾） -->
       <section class="section-card" id="desktopSafetyGuardCard">
         <div class="section-head">

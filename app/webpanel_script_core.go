@@ -654,6 +654,7 @@ const panelScriptHTML = `<script>
     if (chkAuto) chkAuto.checked = !!snap.auto_start;
     var chkMute = $('chkMuteNotif');
     if (chkMute) chkMute.checked = !!snap.mute_notifications;
+    renderTrustedAdapters(Array.isArray(snap.trusted_virtual_adapters) ? snap.trusted_virtual_adapters : []);
 
     var adminBtn = $('btnOpenRouterAdmin');
     var curRole = String(snap.role || snap.user_role || '').toLowerCase();
@@ -680,6 +681,29 @@ const panelScriptHTML = `<script>
     if (!drawer) return;
     state.riskDrawerOpen = false;
     drawer.className = 'ai-drawer risk-drawer hidden';
+  }
+
+  function renderTrustedAdapters(list) {
+    var listEl = $('trustedAdaptersList');
+    var countPill = $('trustedAdaptersCountPill');
+    var items = Array.isArray(list) ? list : [];
+    state.trustedVirtualAdapters = items;
+    if (countPill) {
+      setPill(countPill, items.length + ' 项', items.length > 0 ? 'ok' : '');
+    }
+    if (!listEl) return;
+    if (items.length === 0) {
+      listEl.innerHTML = '<div class="router-sub">暂无已信任的虚拟网卡</div>';
+      return;
+    }
+    listEl.innerHTML = items.map(function (name) {
+      var safeName = escHTML(String(name || ''));
+      return '<div class="compact-row">'
+        + '<span class="row-dot on"></span>'
+        + '<span class="row-name" title="' + safeName + '">' + safeName + '</span>'
+        + '<button type="button" class="btn btn-xs" data-untrust-adapter="' + safeName + '">恢复检测</button>'
+        + '</div>';
+    }).join('');
   }
 
   function renderAntiRiskAlerts(resp) {
@@ -743,6 +767,10 @@ const panelScriptHTML = `<script>
         } else if (act.kind === 'enable_roaming') {
           var erCls = isSoft ? 'btn btn-xs' : 'btn btn-xs btn-primary';
           btns.push('<button type="button" class="' + erCls + '" data-ar-enable-roaming="1" data-ar-action-id="' + actId + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '立即开启随身 AI 护航') + '</button>');
+        } else if (act.kind === 'trust_adapter') {
+          var taCls = isSoft ? 'btn btn-xs' : 'btn btn-xs btn-primary';
+          var taList = Array.isArray(act.adapters) ? act.adapters : [];
+          btns.push('<button type="button" class="' + taCls + '" data-ar-trust-adapter="1" data-ar-adapters="' + escHTML(JSON.stringify(taList)) + '" data-ar-action-id="' + (actId || 'trust_adapter') + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '信任此网卡') + '</button>');
         } else if (act.kind === 'repair' && act.endpoint) {
           var repCls = isSoft ? 'btn btn-xs' : 'btn btn-xs btn-primary';
           btns.push('<button type="button" class="' + repCls + '" data-ar-repair="' + escHTML(act.endpoint) + '" data-ar-action-id="' + actId + '" data-ar-alert-id="' + id + '">' + escHTML(act.label || '一键修复') + '</button>');
@@ -998,13 +1026,28 @@ const panelScriptHTML = `<script>
       }
     } else if (key === 'vpn') {
       var ads = Array.isArray(conflicts.conflicting_adapters) ? conflicts.conflicting_adapters : [];
+      var privAds = Array.isArray(conflicts.private_vpn_adapters) ? conflicts.private_vpn_adapters : [];
+      var untrustedAds = ads.filter(function (ad) { return ad && !ad.trusted; });
       if (ads.length > 0) {
         var names = ads.map(function (ad) { return ad.name || ad.description || 'VPN'; }).join('、');
-        msg = '检测到第三方代理软件冲突（' + names + '），请先在电脑右下角退出对应代理软件后再试（不会强杀第三方软件）。';
+        if (untrustedAds.length === 0) {
+          msg = '已信任的虚拟网卡（' + names + '）当前正在接管公网默认路由，可能绕过路由器固定出口 IP，请关闭其公网出口接管。';
+        } else {
+          msg = '检测到第三方代理软件冲突（' + names + '），请先在电脑右下角退出对应代理软件后再试（不会强杀第三方软件）。';
+        }
+      } else if (privAds.length > 0) {
+        var pNames = privAds.map(function (ad) { return ad.name || ad.description || '私网虚拟网卡'; }).join('、');
+        msg = '未检测到路由劫持冲突；已识别私网虚拟网卡（' + pNames + '，未劫持公网出口）。';
       } else {
         msg = '未检测到与路由器冲突的第三方代理软件。';
       }
       btns.push('<button type="button" class="btn btn-xs btn-primary" data-local-repair="/api/repair/open-net-panel" data-local-action="open_net_panel" data-local-alert-id="local:vpn_tun">打开网络连接面板</button>');
+      if (untrustedAds.length > 0) {
+        var uNames = untrustedAds.map(function (ad) { return ad.name || ad.description || ''; }).filter(Boolean);
+        if (uNames.length > 0) {
+          btns.push('<button type="button" class="btn btn-xs" data-local-trust-adapters="' + escHTML(JSON.stringify(uNames)) + '" data-local-alert-id="local:vpn_tun">信任此网卡</button>');
+        }
+      }
       btns.push('<button type="button" class="btn btn-xs" data-local-recheck="1" data-local-action="recheck_alerts" data-local-alert-id="local:vpn_tun">重新检测</button>');
     } else if (key === 'exit') {
       var geo = feed.caller_env_geo || {};
@@ -3675,6 +3718,45 @@ const panelScriptHTML = `<script>
         }
         return;
       }
+      var trustBtn = ev.target.closest('[data-ar-trust-adapter]');
+      if (trustBtn) {
+        var rawAdapters = trustBtn.getAttribute('data-ar-adapters') || '[]';
+        var taList = [];
+        try { taList = JSON.parse(rawAdapters); } catch (_) { taList = []; }
+        if (!Array.isArray(taList) || taList.length === 0) return;
+        var origTaLabel = trustBtn.textContent;
+        trustBtn.disabled = true;
+        trustBtn.textContent = '保存中...';
+        try {
+          var taRes = await apiJSON('/api/settings/trusted-adapters', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'add', adapters: taList })
+          });
+          if (taRes.ok) {
+            if (taRes.data && taRes.data.status) renderStatus(taRes.data.status);
+            if (taRes.data && taRes.data.alerts) renderAntiRiskAlerts(taRes.data.alerts);
+            await refreshSecurityAndRepair();
+            var taAlerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
+            var stillHasVpn = taAlerts.some(function (a) { return a && a.id === 'local:vpn_tun'; });
+            if (stillHasVpn) {
+              setHint($('antiRiskHint'), '已加入信任名单，但该网卡当前正在接管公网默认路由，安全护栏已保持提醒', 'warn');
+            } else if (taAlerts.length === 0) {
+              setHint($('localStatusHint'), '已信任该虚拟网卡，后续可在「设置 → 已信任的虚拟网卡」恢复检测', 'ok');
+            } else {
+              setHint($('antiRiskHint'), '已信任该虚拟网卡，可在「设置」页随时恢复检测', 'ok');
+            }
+          } else {
+            setHint($('antiRiskHint'), (taRes.data && taRes.data.error) || '加入信任名单失败', 'err');
+          }
+        } catch (e) {
+          setHint($('antiRiskHint'), '加入信任名单失败：' + e.message, 'err');
+        } finally {
+          trustBtn.textContent = origTaLabel;
+          trustBtn.disabled = false;
+        }
+        return;
+      }
       var recheckBtn = ev.target.closest('[data-ar-recheck]');
       if (recheckBtn) {
         var rcAlertId = recheckBtn.getAttribute('data-ar-alert-id') || '';
@@ -3838,12 +3920,79 @@ const panelScriptHTML = `<script>
     });
   }
 
+  var trustedAdaptersList = $('trustedAdaptersList');
+  if (trustedAdaptersList) {
+    trustedAdaptersList.addEventListener('click', async function (ev) {
+      var btn = ev.target.closest('[data-untrust-adapter]');
+      if (!btn) return;
+      var adapterName = btn.getAttribute('data-untrust-adapter') || '';
+      if (!adapterName) return;
+      btn.disabled = true;
+      btn.textContent = '恢复中...';
+      try {
+        var res = await apiJSON('/api/settings/trusted-adapters', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'remove', adapter: adapterName })
+        });
+        if (res.ok) {
+          if (res.data && res.data.status) renderStatus(res.data.status);
+          if (res.data && res.data.alerts) renderAntiRiskAlerts(res.data.alerts);
+          await refreshSecurityAndRepair();
+          setHint($('trustedAdaptersHint'), '已恢复对「' + adapterName + '」的冲突检测', 'ok');
+          setTimeout(function () { setHint($('trustedAdaptersHint'), '', ''); }, 3000);
+        } else {
+          setHint($('trustedAdaptersHint'), (res.data && res.data.error) || '恢复检测失败', 'err');
+        }
+      } catch (e) {
+        setHint($('trustedAdaptersHint'), '恢复检测失败：' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '恢复检测';
+      }
+    });
+  }
+
   var localActionBar = $('localPillActionBar');
   if (localActionBar) {
     localActionBar.addEventListener('click', async function (ev) {
       var jumpBtn = ev.target.closest('[data-local-jump]');
       if (jumpBtn) {
         handleSafeJump(jumpBtn.getAttribute('data-local-jump'));
+        return;
+      }
+      var localTrustBtn = ev.target.closest('[data-local-trust-adapters]');
+      if (localTrustBtn) {
+        var rawLocalAdapters = localTrustBtn.getAttribute('data-local-trust-adapters') || '[]';
+        var ltaList = [];
+        try { ltaList = JSON.parse(rawLocalAdapters); } catch (_) { ltaList = []; }
+        if (!Array.isArray(ltaList) || ltaList.length === 0) return;
+        localTrustBtn.disabled = true;
+        try {
+          var ltaRes = await apiJSON('/api/settings/trusted-adapters', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'add', adapters: ltaList })
+          });
+          if (ltaRes.ok) {
+            if (ltaRes.data && ltaRes.data.status) renderStatus(ltaRes.data.status);
+            if (ltaRes.data && ltaRes.data.alerts) renderAntiRiskAlerts(ltaRes.data.alerts);
+            await refreshSecurityAndRepair();
+            var ltaAlerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
+            var ltaStillHasVpn = ltaAlerts.some(function (a) { return a && a.id === 'local:vpn_tun'; });
+            if (ltaStillHasVpn) {
+              setHint($('localStatusHint'), '已加入信任名单，但该网卡当前正在接管公网默认路由，安全护栏已保持提醒', 'warn');
+            } else {
+              setHint($('localStatusHint'), '已信任该虚拟网卡，可在「设置 → 已信任的虚拟网卡」随时恢复检测', 'ok');
+            }
+          } else {
+            setHint($('localStatusHint'), (ltaRes.data && ltaRes.data.error) || '操作失败', 'err');
+          }
+        } catch (e) {
+          setHint($('localStatusHint'), '操作失败：' + e.message, 'err');
+        } finally {
+          localTrustBtn.disabled = false;
+        }
         return;
       }
       var localRecheckBtn = ev.target.closest('[data-local-recheck]');

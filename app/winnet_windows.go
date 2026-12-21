@@ -164,13 +164,21 @@ func collectWindowsNetworkSnapshot() adapterSnapshot {
 		}
 	}
 
-	// 4. Populate active non-loopback adapters with friendly names + descriptions
+	// 4. Query Windows IPv4/IPv6 routing table (zero subprocess) to classify each adapter's route scope
+	hijackByIfIndex, routeTableOK := queryPublicDefaultRouteInterfacesFn()
+
+	// 5. Populate active non-loopback adapters with friendly names, descriptions, and route scope
 	for _, iface := range upIfaces {
-		desc := descByIndex[uint32(iface.Index)]
+		ifIdx := uint32(iface.Index)
+		desc := descByIndex[ifIdx]
+		hijacks, scope := classifyAdapterRouteScope(ifIdx, hijackByIfIndex, routeTableOK)
 		snap.Adapters = append(snap.Adapters, AdapterItem{
-			Name:        iface.Name,
-			Description: desc,
-			Status:      "Up",
+			Name:               iface.Name,
+			Description:        desc,
+			Status:             "Up",
+			InterfaceIndex:     ifIdx,
+			HijacksPublicRoute: hijacks,
+			RouteScope:         scope,
 		})
 	}
 

@@ -419,11 +419,12 @@ func formatRepairBackupSummary(b *RepairBackup) string {
 // RepairManager coordinates user-confirmed, reversible one-click local conflict repairs.
 // It NEVER kills third-party processes and NEVER touches IME/input method settings.
 type RepairManager struct {
-	mu          sync.Mutex
-	backupPath  string
-	ops         RepairOps
-	onChanged   func()
-	collectFn   func(routerIP string, connected bool, ownRoamingActive bool) LocalOSConflictSnapshot
+	mu                      sync.Mutex
+	backupPath              string
+	ops                     RepairOps
+	onChanged               func()
+	collectFn               func(routerIP string, connected bool, ownRoamingActive bool) LocalOSConflictSnapshot
+	trustedAdaptersProvider func() []string
 }
 
 func NewRepairManager(backupPath string, onChanged func()) *RepairManager {
@@ -434,19 +435,31 @@ func NewRepairManager(backupPath string, onChanged func()) *RepairManager {
 		backupPath: backupPath,
 		ops:        windowsRepairOps{},
 		onChanged:  onChanged,
-		collectFn:  CollectLocalOSConflicts,
 	}
+}
+
+func (m *RepairManager) SetTrustedAdaptersProvider(fn func() []string) {
+	m.mu.Lock()
+	m.trustedAdaptersProvider = fn
+	m.mu.Unlock()
 }
 
 func (m *RepairManager) Status(routerIP string, connected bool, ownRoamingActive bool) RepairStatusResponse {
 	m.mu.Lock()
 	bPath := m.backupPath
 	collectFn := m.collectFn
+	trustedFn := m.trustedAdaptersProvider
 	m.mu.Unlock()
 
 	var conflicts LocalOSConflictSnapshot
 	if collectFn != nil {
 		conflicts = collectFn(routerIP, connected, ownRoamingActive)
+	} else {
+		var trusted []string
+		if trustedFn != nil {
+			trusted = trustedFn()
+		}
+		conflicts = CollectLocalOSConflictsWithTrusted(routerIP, connected, ownRoamingActive, trusted)
 	}
 
 	resp := RepairStatusResponse{

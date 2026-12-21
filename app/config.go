@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	AppVersion        = "1.9.2"
+	AppVersion        = "1.9.3"
 	AppNameCN         = "AI 电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"
@@ -507,6 +507,7 @@ type HelperSettings struct {
 	LocalDLPMaskUserPaths       *bool                `json:"local_dlp_mask_user_paths,omitempty"`
 	HotkeyEnabled               *bool                `json:"hotkey_enabled,omitempty"`
 	HotkeyCombo                 string               `json:"hotkey_combo,omitempty"`
+	TrustedVirtualAdapters      []string             `json:"trusted_virtual_adapters,omitempty"`
 	UpdatedAt                   string               `json:"updated_at,omitempty"`
 }
 
@@ -601,6 +602,7 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		LocalDLPMaskUserPaths       *bool                 `json:"local_dlp_mask_user_paths"`
 		HotkeyEnabled               *bool                 `json:"hotkey_enabled"`
 		HotkeyCombo                 string                `json:"hotkey_combo"`
+		TrustedVirtualAdapters      *[]string             `json:"trusted_virtual_adapters"`
 		UpdatedAt                   string                `json:"updated_at"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
@@ -714,6 +716,9 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 	if strings.TrimSpace(parsed.HotkeyCombo) != "" {
 		out.HotkeyCombo = strings.TrimSpace(parsed.HotkeyCombo)
 	}
+	if parsed.TrustedVirtualAdapters != nil {
+		out.TrustedVirtualAdapters = NormalizeTrustedVirtualAdapters(*parsed.TrustedVirtualAdapters)
+	}
 	out.UpdatedAt = strings.TrimSpace(parsed.UpdatedAt)
 	return out
 }
@@ -766,6 +771,7 @@ func SaveHelperSettingsAt(path string, s HelperSettings) error {
 	if strings.TrimSpace(s.HotkeyCombo) == "" {
 		s.HotkeyCombo = DefaultGlobalHotkey
 	}
+	s.TrustedVirtualAdapters = NormalizeTrustedVirtualAdapters(s.TrustedVirtualAdapters)
 	s.UpdatedAt = time.Now().Format(time.RFC3339)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
@@ -775,7 +781,15 @@ func SaveHelperSettingsAt(path string, s HelperSettings) error {
 		return err
 	}
 	b = append(b, '\n')
-	return os.WriteFile(path, b, 0600)
+	tmpPath := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
+	if err := os.WriteFile(tmpPath, b, 0600); err != nil {
+		return os.WriteFile(path, b, 0600)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return os.WriteFile(path, b, 0600)
+	}
+	return nil
 }
 
 func RouterBaseURL(ip string, port int) string {

@@ -45,8 +45,9 @@ type AppController struct {
 	roamingProxyPort  int
 	roamingSplitMode  string
 	roamingFailClosed bool
-	workspacesCfg     []WorkspaceProfile
-	savedRouters     []SavedRouterProfile
+	workspacesCfg          []WorkspaceProfile
+	savedRouters           []SavedRouterProfile
+	trustedVirtualAdapters []string
 	creds            *PairingCache
 	busState         BusState
 	busDetail        string
@@ -190,8 +191,9 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		roamingProxyPort:      NormalizeRoamingLocalProxyPort(savedSettings.RoamingLocalProxyPort),
 		roamingSplitMode:      NormalizeRoamingSplitMode(savedSettings.RoamingSplitMode),
 		roamingFailClosed:     savedSettings.RoamingFailClosedEnabled,
-		workspacesCfg:         savedSettings.Workspaces,
-		savedRouters:          savedSettings.SavedRouters,
+		workspacesCfg:          savedSettings.Workspaces,
+		savedRouters:           savedSettings.SavedRouters,
+		trustedVirtualAdapters: NormalizeTrustedVirtualAdapters(savedSettings.TrustedVirtualAdapters),
 		hotkeyEnabled:         boolOrDefault(savedSettings.HotkeyEnabled, true),
 		hotkeyCombo:           firstNonEmptyStr(strings.TrimSpace(savedSettings.HotkeyCombo), DefaultGlobalHotkey),
 		busState:              BusStateDisconnected,
@@ -506,6 +508,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 			a.feed.TriggerRefresh()
 		}
 	})
+	a.deviceEnv.SetTrustedAdaptersProvider(a.GetTrustedVirtualAdapters)
 	a.deviceEnv.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
 	a.deviceEnv.SetPhase1Providers(
 		func() string { return a.clientName },
@@ -579,6 +582,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 			a.deviceEnv.TriggerReport()
 		}
 	})
+	a.repair.SetTrustedAdaptersProvider(a.GetTrustedVirtualAdapters)
 	a.selfUpdate = NewSelfUpdateManager(
 		a.getRouterConnSnapshot,
 		a.getRoamingProxyPort,
@@ -654,6 +658,7 @@ func (a *AppController) currentSettingsLocked() HelperSettings {
 	if a.dlpShield != nil {
 		dlpCfg = a.dlpShield.Config()
 	}
+	tvaCopy := NormalizeTrustedVirtualAdapters(a.trustedVirtualAdapters)
 	return HelperSettings{
 		TargetRegion:               a.targetRegion,
 		MuteNotifications:          a.muteNotif,
@@ -695,6 +700,7 @@ func (a *AppController) currentSettingsLocked() HelperSettings {
 		LocalDLPMaskUserPaths:       boolPtrVal(dlpCfg.MaskUserPaths),
 		HotkeyEnabled:               boolPtrVal(a.hotkeyEnabled),
 		HotkeyCombo:                 firstNonEmptyStr(strings.TrimSpace(a.hotkeyCombo), DefaultGlobalHotkey),
+		TrustedVirtualAdapters:      tvaCopy,
 	}
 }
 
@@ -1136,8 +1142,9 @@ type StatusSnapshot struct {
 	SavedRouters      []SavedRouterSummary  `json:"saved_routers,omitempty"`
 	MaskedToken       string                `json:"masked_token"`
 	PairedAt          string                `json:"paired_at"`
-	AutoStart         bool                  `json:"auto_start"`
-	MuteNotifications bool                  `json:"mute_notifications"`
+	AutoStart              bool                  `json:"auto_start"`
+	MuteNotifications      bool                  `json:"mute_notifications"`
+	TrustedVirtualAdapters []string              `json:"trusted_virtual_adapters"`
 	AlertCount        int                   `json:"alert_count"`
 	ApprovalCount     int                   `json:"approval_count"`
 	LANVerified       bool                  `json:"lan_verified"`
@@ -1167,6 +1174,10 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 	pairing := a.pairing
 	pmsg := a.pairMessage
 	mute := a.muteNotif
+	trustedAdapters := append([]string(nil), a.trustedVirtualAdapters...)
+	if trustedAdapters == nil {
+		trustedAdapters = []string{}
+	}
 	ltc := a.lastToolCall
 	lsync := a.lastSync
 	var creds *PairingCache
@@ -1190,8 +1201,9 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 		BusDetail:         bdet,
 		Pairing:           pairing,
 		PairMessage:       pmsg,
-		AutoStart:         autoOn,
-		MuteNotifications: mute,
+		AutoStart:              autoOn,
+		MuteNotifications:      mute,
+		TrustedVirtualAdapters: trustedAdapters,
 		AlertCount:        len(feedSnap.Alerts),
 		ApprovalCount:     len(feedSnap.PendingApprovals),
 		LastToolCall:      ltc,
@@ -3649,6 +3661,71 @@ func (a *AppController) DismissAntiRiskAlert(id string) {
 		return
 	}
 	a.antiRisk.Dismiss(id)
+}
+
+func (a *AppController) GetTrustedVirtualAdapters() []string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if len(a.trustedVirtualAdapters) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(a.trustedVirtualAdapters))
+	copy(out, a.trustedVirtualAdapters)
+	return out
+}
+
+func (a *AppController) UpdateTrustedVirtualAdapters(action string, adapters []string) ([]string, error) {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act != "add" && act != "remove" {
+		return nil, fmt.Errorf("不支持的操作类型：%s（仅支持 add 或 remove）", action)
+	}
+	cleaned := NormalizeTrustedVirtualAdapters(adapters)
+	if len(cleaned) == 0 {
+		return nil, fmt.Errorf("请指定至少一个虚拟网卡名称")
+	}
+
+	a.mu.Lock()
+	next := append([]string(nil), a.trustedVirtualAdapters...)
+	switch act {
+	case "add":
+		next = NormalizeTrustedVirtualAdapters(append(next, cleaned...))
+	case "remove":
+		removeSet := make(map[string]struct{}, len(cleaned))
+		for _, item := range cleaned {
+			removeSet[strings.ToLower(item)] = struct{}{}
+		}
+		kept := make([]string, 0, len(next))
+		for _, item := range next {
+			if _, drop := removeSet[strings.ToLower(strings.TrimSpace(item))]; !drop {
+				kept = append(kept, item)
+			}
+		}
+		next = NormalizeTrustedVirtualAdapters(kept)
+	}
+	sPath := a.settingsPath
+	candidateSettings := a.currentSettingsLocked()
+	candidateSettings.TrustedVirtualAdapters = NormalizeTrustedVirtualAdapters(next)
+	if strings.TrimSpace(sPath) != "" {
+		if err := SaveHelperSettingsAt(sPath, candidateSettings); err != nil {
+			a.mu.Unlock()
+			return nil, fmt.Errorf("保存已信任虚拟网卡配置失败: %w", err)
+		}
+	}
+	a.trustedVirtualAdapters = candidateSettings.TrustedVirtualAdapters
+	next = a.trustedVirtualAdapters
+	a.mu.Unlock()
+
+	if a.deviceEnv != nil {
+		a.deviceEnv.TriggerReport()
+	}
+	a.requestTrayRefresh()
+
+	if next == nil {
+		return []string{}, nil
+	}
+	out := make([]string, len(next))
+	copy(out, next)
+	return out, nil
 }
 
 func (a *AppController) GetAntiBanGuardStatus() AntiBanGuardStatus {

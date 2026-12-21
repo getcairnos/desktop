@@ -383,17 +383,22 @@ func (a *AppController) BuildFullDiagReport(ctx context.Context) FullDiagReport 
 		})
 	}
 	if doc.VpnTun.HasConflict {
-		hasWarn = true
 		adNames := make([]string, 0, len(doc.VpnTun.VpnTunAdapters))
 		for _, ad := range doc.VpnTun.VpnTunAdapters {
+			if !ad.HijacksPublicRoute && ad.RouteScope == RouteScopePrivateOnly {
+				continue
+			}
 			adNames = append(adNames, ad.Name)
 		}
-		issues = append(issues, FullDiagIssue{
-			Severity:  "warn",
-			Title:     "检测到第三方 VPN / TUN 虚拟网卡",
-			Detail:    SanitizeDiagText(fmt.Sprintf("活跃冲突网卡：%s（容易与路由器分流和固定出口冲突）", strings.Join(adNames, ", "))),
-			FixAction: "open_net_panel",
-		})
+		if len(adNames) > 0 {
+			hasWarn = true
+			issues = append(issues, FullDiagIssue{
+				Severity:  "warn",
+				Title:     "检测到第三方 VPN / TUN 虚拟网卡",
+				Detail:    SanitizeDiagText(fmt.Sprintf("活跃冲突网卡：%s（容易与路由器分流和固定出口冲突）", strings.Join(adNames, ", "))),
+				FixAction: "open_net_panel",
+			})
+		}
 	}
 	if doc.HostsFile.HasAIOverride {
 		hasWarn = true

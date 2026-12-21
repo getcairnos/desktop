@@ -35,15 +35,20 @@ type EnvProxyCheck struct {
 }
 
 type AdapterItem struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Status      string `json:"status"`
+	Name               string `json:"name"`
+	Description        string `json:"description"`
+	Status             string `json:"status"`
+	InterfaceIndex     uint32 `json:"interface_index,omitempty"`
+	HijacksPublicRoute bool   `json:"hijacks_public_route,omitempty"`
+	RouteScope         string `json:"route_scope,omitempty"` // "public_default" | "private_only" | "unknown"
 }
 
 type VpnTunCheck struct {
-	ActiveAdapterCount int           `json:"active_adapter_count"`
-	VpnTunAdapters     []AdapterItem `json:"vpn_tun_adapters"`
-	HasConflict        bool          `json:"has_conflict"`
+	ActiveAdapterCount  int           `json:"active_adapter_count"`
+	VpnTunAdapters      []AdapterItem `json:"vpn_tun_adapters"`
+	PrivateOnlyAdapters []AdapterItem `json:"private_only_adapters,omitempty"`
+	PrivateOnlySummary  string        `json:"private_only_summary,omitempty"`
+	HasConflict         bool          `json:"has_conflict"`
 }
 
 type HostsOverride struct {
@@ -182,19 +187,39 @@ func CheckEnvProxy() EnvProxyCheck {
 }
 
 func DetectVpnAdapters(adapters []AdapterItem) VpnTunCheck {
-	conflicts := []AdapterItem{}
+	matched := []AdapterItem{}
+	var privateOnly []AdapterItem
+	var privateNames []string
+	hasConflict := false
 	for _, ad := range adapters {
 		if st := strings.TrimSpace(ad.Status); st != "" && !strings.EqualFold(st, "up") {
 			continue
 		}
 		if vpnAdapterRegex.MatchString(ad.Name) || vpnAdapterRegex.MatchString(ad.Description) {
-			conflicts = append(conflicts, ad)
+			hijacks, scope := NormalizeRouteScope(ad.HijacksPublicRoute, ad.RouteScope)
+			ad.HijacksPublicRoute = hijacks
+			ad.RouteScope = scope
+			matched = append(matched, ad)
+			if !hijacks && scope == RouteScopePrivateOnly {
+				privateOnly = append(privateOnly, ad)
+				if lbl := firstNonEmptyStr(strings.TrimSpace(ad.Name), strings.TrimSpace(ad.Description)); lbl != "" {
+					privateNames = append(privateNames, lbl)
+				}
+			} else {
+				hasConflict = true
+			}
 		}
 	}
+	privateSummary := ""
+	if len(privateNames) > 0 {
+		privateSummary = fmt.Sprintf("私网虚拟网卡（%s，未劫持公网出口）", strings.Join(privateNames, "、"))
+	}
 	return VpnTunCheck{
-		ActiveAdapterCount: len(adapters),
-		VpnTunAdapters:     conflicts,
-		HasConflict:        len(conflicts) > 0,
+		ActiveAdapterCount:  len(adapters),
+		VpnTunAdapters:      matched,
+		PrivateOnlyAdapters: privateOnly,
+		PrivateOnlySummary:  privateSummary,
+		HasConflict:         hasConflict,
 	}
 }
 
@@ -313,6 +338,7 @@ type LocalOSConflictSnapshot struct {
 	EnvProxy             EnvProxyCheck         `json:"env_proxy"`
 	VpnTun               VpnTunCheck           `json:"vpn_tun"`
 	ConflictingAdapters  []DeviceEnvVPNAdapter `json:"conflicting_adapters"`
+	PrivateVPNAdapters   []DeviceEnvVPNAdapter `json:"private_vpn_adapters,omitempty"`
 	HostsFile            HostsFileCheck        `json:"hosts_file"`
 	HostsOverrideDomains []string              `json:"hosts_override_domains"`
 	DefaultGateways      []string              `json:"default_gateways"`
@@ -494,12 +520,18 @@ func extractUniqueHostsDomains(h HostsFileCheck) []string {
 // CollectLocalOSConflicts is the unified single-source-of-truth collector for all 5 local OS conflict classes:
 // 1) System/WinHTTP proxy, 2) Env proxy, 3) Third-party VPN/TUN, 4) DNS bypass / hosts AI override, 5) IPv6 direct leak.
 func CollectLocalOSConflicts(routerIP string, connected bool, ownRoamingActive bool) LocalOSConflictSnapshot {
+	return CollectLocalOSConflictsWithTrusted(routerIP, connected, ownRoamingActive, nil)
+}
+
+// CollectLocalOSConflictsWithTrusted collects local OS conflicts while applying Layer-1 route-scope
+// classification and Layer-2 user-trusted virtual adapter filtering (with public-route hijack guardrail).
+func CollectLocalOSConflictsWithTrusted(routerIP string, connected bool, ownRoamingActive bool, trustedAdapters []string) LocalOSConflictSnapshot {
 	sysProxy := CheckWindowsSystemProxy()
 	winHTTP := CheckWinHTTPProxy()
 	envProxy := CheckEnvProxy()
 	netSnap := collectWindowsNetworkSnapshot()
 	vpnCheck := DetectVpnAdapters(netSnap.Adapters)
-	conflictingVPN := FilterConflictingVPNAdapters(netSnap.Adapters, ownRoamingActive)
+	conflictingVPN, privateVPN := FilterConflictingVPNAdaptersWithTrusted(netSnap.Adapters, ownRoamingActive, trustedAdapters)
 	hostsCheck := CheckHostsFile("")
 	hostsDomains := extractUniqueHostsDomains(hostsCheck)
 	dohCheck := CheckWindowsDoHBypass(connected, routerIP)
@@ -515,6 +547,7 @@ func CollectLocalOSConflicts(routerIP string, connected bool, ownRoamingActive b
 		EnvProxy:             envProxy,
 		VpnTun:               vpnCheck,
 		ConflictingAdapters:  conflictingVPN,
+		PrivateVPNAdapters:   privateVPN,
 		HostsFile:            hostsCheck,
 		HostsOverrideDomains: hostsDomains,
 		DefaultGateways:      netSnap.DefaultGateways,
@@ -544,9 +577,14 @@ func RunProxyConflictCheck() ProxyConflictReport {
 	if vpnCheck.HasConflict {
 		names := make([]string, 0, len(vpnCheck.VpnTunAdapters))
 		for _, a := range vpnCheck.VpnTunAdapters {
+			if !a.HijacksPublicRoute && a.RouteScope == RouteScopePrivateOnly {
+				continue
+			}
 			names = append(names, a.Name)
 		}
-		suggestions = append(suggestions, fmt.Sprintf("检测到活跃的第三方 VPN/TUN 虚拟网卡（%s），可能抢占本机路由表导致延迟或断流，使用路由器时建议关闭冲突客户端。", strings.Join(names, ", ")))
+		if len(names) > 0 {
+			suggestions = append(suggestions, fmt.Sprintf("检测到活跃的第三方 VPN/TUN 虚拟网卡（%s），可能抢占本机路由表导致延迟或断流，使用路由器时建议关闭冲突客户端。", strings.Join(names, ", ")))
+		}
 	}
 
 	return ProxyConflictReport{
@@ -614,10 +652,15 @@ func RunNetworkDoctor(ctx context.Context, routerIP string, routerPort int) Doct
 	if vpnCheck.HasConflict {
 		var names []string
 		for _, a := range vpnCheck.VpnTunAdapters {
+			if !a.HijacksPublicRoute && a.RouteScope == RouteScopePrivateOnly {
+				continue
+			}
 			names = append(names, a.Name)
 		}
-		issues = append(issues, "检测到活跃第三方 VPN/TUN 虚拟网卡："+strings.Join(names, ", "))
-		recs = append(recs, "若正在使用路由器分流，请退出或暂停本机第三方 VPN/TUN 客户端。")
+		if len(names) > 0 {
+			issues = append(issues, "检测到活跃第三方 VPN/TUN 虚拟网卡："+strings.Join(names, ", "))
+			recs = append(recs, "若正在使用路由器分流，请退出或暂停本机第三方 VPN/TUN 客户端。")
+		}
 	}
 	if hostsCheck.HasAIOverride {
 		seen := map[string]bool{}
