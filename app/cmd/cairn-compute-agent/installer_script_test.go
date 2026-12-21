@@ -118,7 +118,7 @@ mesh_out2="$(printf '5: easytier0    inet 100.64.0.9/24 scope global easytier0\n
 
 # EasyTier unit rendering (KCP + Zstd + EnvironmentFile + peers)
 unit="$(render_easytier_service /usr/local/bin/easytier-core /etc/cairn-compute-agent/easytier.env 1 tcp://1.2.3.4:11010 udp://5.6.7.8:11010)"
-printf '%s\n' "$unit" | grep -Fq -- '--enable-kcp-proxy --compression zstd'
+printf '%s\n' "$unit" | grep -Fq -- '--dhcp --no-listener --enable-kcp-proxy --compression zstd'
 printf '%s\n' "$unit" | grep -Fq -- 'EnvironmentFile=/etc/cairn-compute-agent/easytier.env'
 printf '%s\n' "$unit" | grep -Fq -- '--peers "tcp://1.2.3.4:11010" --peers "udp://5.6.7.8:11010"'
 printf '%s\n' "$unit" | grep -Fq -- 'WantedBy=multi-user.target'
@@ -163,7 +163,7 @@ printf '%s\n' "$unit" | grep -Fq -- 'WantedBy=multi-user.target'
 	for _, expected := range []string{
 		"[SWAP]",
 		"[MESH]",
-		"--enable-kcp-proxy --compression zstd",
+		"--dhcp --no-listener --enable-kcp-proxy --compression zstd",
 		"EnvironmentFile=/etc/cairn-compute-agent/easytier.env",
 		`--peers "tcp://peer1.example.com:11010"`,
 		`--peers "udp://peer2.example.com:11010"`,
@@ -210,5 +210,92 @@ cat "` + envOutFile + `"
 	envContent := string(envBytes)
 	if !strings.Contains(envContent, `ET_NETWORK_NAME="net\"a\\b"`) || !strings.Contains(envContent, `ET_NETWORK_SECRET="sec\"x\\y"`) {
 		t.Fatalf("unexpected escaped env file content:\n%s", envContent)
+	}
+
+	// 6. Verify default COS fallback mirror, env override, off/none disable, and actual fallback download path
+	fallbackTest := `
+set -euo pipefail
+CAIRN_INSTALLER_LIB_ONLY=1 source "` + scriptPath + `"
+
+# Default fallback mirror
+[[ "$(resolve_fallback_mirror)" == "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps" ]]
+[[ "$(resolve_explicit_mirror)" == "" ]]
+
+# Env override
+CAIRN_COMPUTE_MIRROR_URL="https://mirror.example.com/apps/"
+[[ "$(resolve_fallback_mirror)" == "https://mirror.example.com/apps" ]]
+CAIRN_COMPUTE_MIRROR_URL="off"
+[[ "$(resolve_fallback_mirror)" == "" ]]
+CAIRN_COMPUTE_MIRROR_URL="NONE"
+[[ "$(resolve_fallback_mirror)" == "" ]]
+unset CAIRN_COMPUTE_MIRROR_URL
+
+# --mirror off/none disables fallback without overriding primary
+MIRROR="off"; MIRROR_EXPLICIT="1"
+[[ "$(resolve_fallback_mirror)" == "" ]]
+[[ "$(resolve_explicit_mirror)" == "" ]]
+
+# Explicit --mirror URL replaces primary
+MIRROR="https://custom.mirror.local/apps/"; MIRROR_EXPLICIT="1"
+[[ "$(resolve_explicit_mirror)" == "https://custom.mirror.local/apps" ]]
+[[ "$(resolve_fallback_mirror)" == "" ]]
+MIRROR=""; MIRROR_EXPLICIT="0"
+
+# Mock curl: fail GitHub primary, succeed on COS fallback for compute-agent + SHA256SUMS.txt
+mock_tmp="$(mktemp -d)"
+trap 'rm -rf "$mock_tmp"' EXIT
+curl() {
+  local out="" url=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -o) out="$2"; shift 2 ;;
+      http://*|https://*) url="$1"; shift ;;
+      --connect-timeout) shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  case "$url" in
+    https://github.com/*) return 28 ;;
+    https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/cairn-compute-agent-linux-amd64)
+      printf 'ELF-FAKE-BINARY' > "$out"
+      return 0
+      ;;
+    https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/SHA256SUMS.txt)
+      printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  cairn-compute-agent-linux-amd64\n' > "$out"
+      return 0
+      ;;
+    https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/easytier-core-linux-x86_64)
+      printf '#!/bin/sh\necho ELF-FAKE-EASYTIER\n' > "$out"
+      return 0
+      ;;
+    *) return 22 ;;
+  esac
+}
+download_compute_agent_and_sums "cairn-compute-agent-linux-amd64" "$mock_tmp" "https://github.com/getcairnos/desktop/releases/latest/download" "$DEFAULT_COS_MIRROR"
+[[ "$(cat "${mock_tmp}/cairn-compute-agent-linux-amd64")" == "ELF-FAKE-BINARY" ]]
+grep -Fq "cairn-compute-agent-linux-amd64" "${mock_tmp}/SHA256SUMS.txt"
+
+# Mock EasyTier fallback from GitHub failure to COS
+et_target="${mock_tmp}/easytier-core"
+install_easytier_binary "x86_64" "$et_target" "$mock_tmp"
+[[ -x "$et_target" ]]
+grep -Fq "ELF-FAKE-EASYTIER" "$et_target"
+`
+	if out, err := exec.Command(bashExe, "-c", fallbackTest).CombinedOutput(); err != nil {
+		t.Fatalf("COS fallback tests failed: %v\n%s", err, string(out))
+	}
+
+	// 7. Verify --dry-run displays default COS fallback and respects --mirror off / CAIRN_COMPUTE_MIRROR_URL=none
+	if !strings.Contains(dryOut, "备源: https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/cairn-compute-agent-linux-amd64") {
+		t.Fatalf("--dry-run output missing default COS fallback mirror:\n%s", dryOut)
+	}
+	offCmd := exec.Command(bashExe, scriptPath, "--dry-run", "--mirror", "off")
+	offCmd.Env = append(os.Environ(), "CAIRN_TEST_OS=linux", "CAIRN_TEST_ARCH=x86_64", "CAIRN_TEST_EUID=1000")
+	offOut, err := offCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("--dry-run --mirror off failed: %v\n%s", err, string(offOut))
+	}
+	if !strings.Contains(string(offOut), "备源: (已禁用)") {
+		t.Fatalf("expected fallback disabled in --mirror off output:\n%s", string(offOut))
 	}
 }

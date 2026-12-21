@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -241,6 +242,7 @@ func (wp *WebPanelServer) handleRoamingInviteApply(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"ok":             false,
 			"error":          err.Error(),
+			"roaming_result": res,
 			"status":         wp.app.StatusSnapshot(),
 			"roaming_status": wp.app.GetRoamingStatus(r.Context(), false),
 			"tunnel_status":  wp.app.GetRoamingTunnelStatus(),
@@ -508,23 +510,45 @@ func (wp *WebPanelServer) handleConnectImport(w http.ResponseWriter, r *http.Req
 	if !wp.requireLocalControlOrigin(w, r) {
 		return
 	}
+	if reqToken := strings.TrimSpace(r.Header.Get(PanelIPCTokenHeader)); reqToken != "" && wp.ipcToken != "" {
+		if subtle.ConstantTimeCompare([]byte(reqToken), []byte(wp.ipcToken)) != 1 {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "本地 IPC 校验令牌无效"})
+			return
+		}
+	}
 	var req struct {
-		Code      string `json:"code"`
-		Source    string `json:"source"`
-		OpenPanel *bool  `json:"open_panel"`
+		Code         string `json:"code"`
+		ErrorMessage string `json:"error_message"`
+		Source       string `json:"source"`
+		OpenPanel    *bool  `json:"open_panel"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, MaxConnectFileBytes+4096)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效"})
 		return
 	}
-	parsed := ParseUnifiedConnectInput(req.Code)
-	if parsed.Kind == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未识别到有效的 cairn-roam:// 接入码或 8 位配对码"})
-		return
-	}
 	openPanel := true
 	if req.OpenPanel != nil {
 		openPanel = *req.OpenPanel
+	}
+	if errMsg := strings.TrimSpace(req.ErrorMessage); errMsg != "" {
+		errMsg = strings.ReplaceAll(errMsg, "\r", " ")
+		errMsg = strings.ReplaceAll(errMsg, "\n", " ")
+		runes := []rune(errMsg)
+		if len(runes) > 400 {
+			errMsg = string(runes[:400]) + "..."
+		}
+		wp.app.ReportConnectImportError(errMsg, openPanel)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":             true,
+			"reported_error": true,
+			"message":        "已记录导入错误并提示用户",
+		})
+		return
+	}
+	parsed := ParseUnifiedConnectInput(req.Code)
+	if parsed.Kind == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": DiagnoseConnectInputError(req.Code)})
+		return
 	}
 	wp.app.ImportConnectCodeAsync(req.Code, strings.TrimSpace(req.Source), openPanel)
 	writeJSON(w, http.StatusAccepted, map[string]any{

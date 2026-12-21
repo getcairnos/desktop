@@ -883,6 +883,22 @@ html[data-active-tab="settings"] .tab-pane[data-pane="settings"] {
   gap: 6px;
 }
 .pair-box.hidden { display: none; }
+.tunnel-pair-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(255, 178, 36, 0.34);
+  background: var(--amber-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tunnel-pair-box.hidden { display: none; }
+.tunnel-pair-tip {
+  font-size: var(--text-badge);
+  line-height: 1.45;
+  color: var(--amber-text);
+}
 .input-row {
   display: flex;
   gap: 6px;
@@ -902,7 +918,8 @@ input[type="text"] {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 #pairRouterIpInput,
-#pairCodeInput {
+#pairCodeInput,
+#tunnelPairCodeInput {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
@@ -2157,13 +2174,77 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
   border-color: rgba(245, 158, 11, 0.35);
 }
 .connect-cta-row {
+  display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.connect-cta-secondary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.connect-cairn-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .connect-fallback-link {
   align-self: center;
   font-size: 11.5px;
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#popoverRouterCard {
+  position: relative;
+}
+#popoverRouterCard.cairn-drop-active {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+.cairn-drop-overlay {
+  position: absolute;
+  inset: 0;
+  border: 1.5px dashed var(--primary);
+  border-radius: var(--radius-lg);
+  background: var(--primary-soft);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--primary);
+  pointer-events: none;
+  z-index: 6;
+}
+.cairn-drop-overlay.hidden {
+  display: none;
+}
+.router-sub.is-err {
+  color: var(--err);
+}
+.pair-hint-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pair-hint-row .msg-hint {
+  flex: 1;
+  min-width: 0;
+  margin-top: 0;
+}
+.pair-hint-cairn-btn {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--primary);
+  white-space: nowrap;
+  padding-top: 1px;
+}
+.pair-hint-cairn-btn.hidden {
+  display: none;
 }
 .member-route-notice {
   display: flex;

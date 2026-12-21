@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	AppVersion        = "1.9.1"
+	AppVersion        = "1.9.2"
 	AppNameCN         = "AI 电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"
@@ -852,6 +852,144 @@ func GetPairingCachePath() string {
 		}
 	}
 	return filepath.Join(base, "Cairn", "pairing.json")
+}
+
+// PanelRuntimeInfo records the active loopback WebPanel endpoint and IPC token for single-instance handoff.
+type PanelRuntimeInfo struct {
+	PID       int    `json:"pid"`
+	Port      int    `json:"port"`
+	URL       string `json:"url"`
+	IPCToken  string `json:"ipc_token"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// panelRuntimePathOverride allows unit tests to isolate panel_runtime.json without touching user AppData.
+var panelRuntimePathOverride string
+
+func isRunningUnderGoTest() bool {
+	if len(os.Args) == 0 {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(os.Args[0])))
+	return strings.HasSuffix(base, ".test.exe") || strings.HasSuffix(base, ".test")
+}
+
+func GetPanelRuntimePath() string {
+	if p := strings.TrimSpace(panelRuntimePathOverride); p != "" {
+		return p
+	}
+	return filepath.Join(filepath.Dir(GetPairingCachePath()), "panel_runtime.json")
+}
+
+func generatePanelIPCToken() string {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("ipc-%d-%d", os.Getpid(), time.Now().UnixNano())
+}
+
+func WritePanelRuntimeInfoAt(path string, info PanelRuntimeInfo) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil
+	}
+	if info.PID <= 0 {
+		info.PID = os.Getpid()
+	}
+	info.URL = strings.TrimRight(strings.TrimSpace(info.URL), "/")
+	info.IPCToken = strings.TrimSpace(info.IPCToken)
+	if info.UpdatedAt == "" {
+		info.UpdatedAt = time.Now().Format(time.RFC3339)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(info, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	tmpFile, err := os.CreateTemp(dir, "panel_runtime-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Chmod(0o600)
+	if _, err := tmpFile.Write(b); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(path)
+		if err2 := os.Rename(tmpPath, path); err2 != nil {
+			_ = os.Remove(tmpPath)
+			return os.WriteFile(path, b, 0o600)
+		}
+	}
+	return nil
+}
+
+func ReadPanelRuntimeInfoAt(path string) (*PanelRuntimeInfo, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, os.ErrNotExist
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	raw = stripUTF8BOM(raw)
+	var info PanelRuntimeInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return nil, err
+	}
+	info.URL = strings.TrimRight(strings.TrimSpace(info.URL), "/")
+	info.IPCToken = strings.TrimSpace(info.IPCToken)
+	if info.Port <= 0 || info.Port > 65535 || info.URL == "" {
+		return nil, fmt.Errorf("invalid panel runtime info")
+	}
+	u, err := url.Parse(info.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !isLoopbackRemoteAddr(u.Host) {
+		return nil, fmt.Errorf("non-loopback panel runtime url")
+	}
+	return &info, nil
+}
+
+func ReadPanelRuntimeInfo() (*PanelRuntimeInfo, error) {
+	return ReadPanelRuntimeInfoAt(GetPanelRuntimePath())
+}
+
+// RemovePanelRuntimeInfoIfOwned deletes path only if it belongs to expectedPID (and matching ipcToken if non-empty).
+func RemovePanelRuntimeInfoIfOwned(path string, expectedPID int, expectedToken string) {
+	path = strings.TrimSpace(path)
+	if path == "" || expectedPID <= 0 {
+		return
+	}
+	info, err := ReadPanelRuntimeInfoAt(path)
+	if err != nil || info == nil {
+		return
+	}
+	if info.PID != expectedPID {
+		return
+	}
+	if expectedToken != "" && info.IPCToken != "" && info.IPCToken != expectedToken {
+		return
+	}
+	_ = os.Remove(path)
+}
+
+func resolveRunningPanelURL() string {
+	if info, err := ReadPanelRuntimeInfo(); err == nil && info != nil && info.URL != "" {
+		return info.URL
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", DefaultWebPanelPort)
 }
 
 func ReadPairingCacheAt(path string) (*PairingCache, error) {

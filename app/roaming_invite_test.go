@@ -398,3 +398,399 @@ func TestApplyRoamingInviteCodeDirectLANFastPath(t *testing.T) {
 		t.Fatalf("must not spawn EasyTier when office LAN is directly reachable")
 	}
 }
+
+func TestApplyRoamingInviteCodeRetriesTransient502AndSucceeds(t *testing.T) {
+	const (
+		pairCode  = "R3TY-5028"
+		issuedTok = "sk5_retry_ok_tok_888"
+	)
+
+	var claimAttempts atomic.Int32
+	remoteRouterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/session":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/pairing/claim":
+			n := claimAttempts.Add(1)
+			if n <= 2 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"error":"tunnel warming up"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":true,"mcp_token":"%s"}`, issuedTok)))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer remoteRouterSrv.Close()
+	remoteRouterPort := remoteRouterSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	deadSrv := httptest.NewServer(http.NotFoundHandler())
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	proxyPort, err := pickFreeLoopbackPort()
+	if err != nil {
+		t.Fatalf("pickFreeLoopbackPort failed: %v", err)
+	}
+	app, _ := newIsolatedAppForInviteTest(t, proxyPort)
+	defer app.Shutdown()
+
+	unreachableDirectRC := NewRouterClient("192.168.101.1", 80)
+	unreachableDirectRC.BaseURL = deadURL
+	app.roamingInviteDirectClientOvr = unreachableDirectRC
+	app.roamingClaimRetryDelays = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
+
+	app.roamingTunnel.findBinaryFn = func() string { return `C:\mock\easytier-core.exe` }
+	app.roamingTunnel.pickForwardPortFn = func() (int, error) { return remoteRouterPort, nil }
+	app.roamingTunnel.probePortFn = func(ctx context.Context, port int) (bool, int64) {
+		return port == remoteRouterPort, 12
+	}
+	app.roamingTunnel.startProcessFn = func(ctx context.Context, binPath string, args []string, extraEnv []string) (*exec.Cmd, *limitedBuffer, error) {
+		return &exec.Cmd{}, newLimitedBuffer(4096), nil
+	}
+
+	inviteCode := encodeTestRoamingInvite(t, RoamingInvitePayload{
+		Version:      1,
+		RouterName:   "研发中心成蹊路由",
+		HomeLanIP:    "192.168.101.1",
+		HomePort:     80,
+		PairCode:     pairCode,
+		RouterMeshIP: "10.126.126.1",
+		EasyTier: &RoamingInviteEasyTier{
+			NetworkName: "cairn-retry-mesh",
+			Peers:       []string{"tcp://183.230.36.171:11010"},
+		},
+	}, false)
+
+	res, err := app.ApplyRoamingInviteCode(context.Background(), inviteCode)
+	if err != nil {
+		t.Fatalf("expected transient 502 retry to succeed, got error: %v", err)
+	}
+	if !res.OK || res.ConnectedVia != "easytier_no_tun" || res.TunnelReadyUnpaired {
+		t.Fatalf("unexpected retry success result: %+v", res)
+	}
+	if got := claimAttempts.Load(); got != 3 {
+		t.Fatalf("expected 3 claim attempts (1 initial + 2 retries), got %d", got)
+	}
+	snap := app.StatusSnapshot()
+	if !snap.Paired || snap.TunnelReadyUnpaired || snap.RoamingPairingStage != "paired" {
+		t.Fatalf("expected paired snapshot after retry, got paired=%v tunnel_ready_unpaired=%v stage=%q",
+			snap.Paired, snap.TunnelReadyUnpaired, snap.RoamingPairingStage)
+	}
+}
+
+func TestApplyRoamingInviteCodeStopsImmediatelyOnExpiredCodeAndKeepsTunnel(t *testing.T) {
+	statusCodes := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"400_bad_request", http.StatusBadRequest, `{"error":"pair code expired"}`},
+		{"403_invalid_code", http.StatusForbidden, `{"code":"PAIR_CODE_INVALID","error":"invalid or expired"}`},
+		{"404_not_found", http.StatusNotFound, `{"error":"not found"}`},
+		{"410_gone", http.StatusGone, `{"error":"pair code already used"}`},
+	}
+
+	for _, tc := range statusCodes {
+		t.Run(tc.name, func(t *testing.T) {
+			var claimAttempts atomic.Int32
+			remoteRouterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/session":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				case "/api/pairing/claim":
+					claimAttempts.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				default:
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				}
+			}))
+			defer remoteRouterSrv.Close()
+			remoteRouterPort := remoteRouterSrv.Listener.Addr().(*net.TCPAddr).Port
+
+			deadSrv := httptest.NewServer(http.NotFoundHandler())
+			deadURL := deadSrv.URL
+			deadSrv.Close()
+
+			proxyPort, err := pickFreeLoopbackPort()
+			if err != nil {
+				t.Fatalf("pickFreeLoopbackPort failed: %v", err)
+			}
+			app, _ := newIsolatedAppForInviteTest(t, proxyPort)
+			defer app.Shutdown()
+
+			unreachableDirectRC := NewRouterClient("192.168.101.1", 80)
+			unreachableDirectRC.BaseURL = deadURL
+			app.roamingInviteDirectClientOvr = unreachableDirectRC
+			app.roamingClaimRetryDelays = []time.Duration{50 * time.Millisecond, 50 * time.Millisecond}
+
+			app.roamingTunnel.findBinaryFn = func() string { return `C:\mock\easytier-core.exe` }
+			app.roamingTunnel.pickForwardPortFn = func() (int, error) { return remoteRouterPort, nil }
+			app.roamingTunnel.probePortFn = func(ctx context.Context, port int) (bool, int64) {
+				return port == remoteRouterPort, 10
+			}
+			app.roamingTunnel.startProcessFn = func(ctx context.Context, binPath string, args []string, extraEnv []string) (*exec.Cmd, *limitedBuffer, error) {
+				return &exec.Cmd{}, newLimitedBuffer(4096), nil
+			}
+
+			inviteCode := encodeTestRoamingInvite(t, RoamingInvitePayload{
+				Version:      1,
+				RouterName:   "总部网关",
+				HomeLanIP:    "192.168.101.1",
+				HomePort:     80,
+				PairCode:     "DEAD-BEEF",
+				RouterMeshIP: "10.126.126.1",
+				EasyTier: &RoamingInviteEasyTier{
+					NetworkName: "cairn-expired-mesh",
+					Peers:       []string{"tcp://183.230.36.171:11010"},
+				},
+			}, false)
+
+			res, err := app.ApplyRoamingInviteCode(context.Background(), inviteCode)
+			if err == nil {
+				t.Fatalf("expected error on HTTP %d, got nil", tc.status)
+			}
+			if got := claimAttempts.Load(); got != 1 {
+				t.Fatalf("must NOT retry business failure HTTP %d; got %d attempts", tc.status, got)
+			}
+			if !strings.Contains(err.Error(), "异地隧道已连通") || !strings.Contains(err.Error(), "无需重连隧道") {
+				t.Fatalf("expected actionable Chinese tunnel-ready guidance, got: %v", err)
+			}
+			if res == nil || !res.TunnelReadyUnpaired || res.ConnectedVia != "easytier_no_tun" {
+				t.Fatalf("expected result to preserve TunnelReadyUnpaired=true, got %+v", res)
+			}
+			if !app.roamingTunnel.IsRoamingTunnelConnected() {
+				t.Fatalf("tunnel MUST remain connected after expired pair code failure")
+			}
+			snap := app.StatusSnapshot()
+			if snap.Paired || !snap.TunnelReadyUnpaired || snap.RoamingPairingStage != "awaiting_pair_code" {
+				t.Fatalf("expected tunnel_ready_unpaired snapshot, got paired=%v tunnel_ready_unpaired=%v stage=%q",
+					snap.Paired, snap.TunnelReadyUnpaired, snap.RoamingPairingStage)
+			}
+			wantEntry := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
+			if snap.TunnelProxyURL != wantEntry {
+				t.Fatalf("expected tunnel_proxy_url=%q, got %q", wantEntry, snap.TunnelProxyURL)
+			}
+		})
+	}
+}
+
+func TestClaimPairCodeAndUniversalCodeReuseActiveTunnelWhenUnpaired(t *testing.T) {
+	const (
+		expiredCode = "OLD1-CODE"
+		freshCode   = "NEW2-PAIR"
+		issuedTok   = "sk5_reused_tunnel_tok_777"
+	)
+
+	var lastClaimedCode atomic.Value
+	remoteRouterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/session":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/pairing/claim":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			c, _ := body["pair_code"].(string)
+			lastClaimedCode.Store(c)
+			w.Header().Set("Content-Type", "application/json")
+			if c == expiredCode {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"PAIR_CODE_INVALID","error":"expired"}`))
+				return
+			}
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":true,"mcp_token":"%s"}`, issuedTok)))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer remoteRouterSrv.Close()
+	remoteRouterPort := remoteRouterSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	deadSrv := httptest.NewServer(http.NotFoundHandler())
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	proxyPort, err := pickFreeLoopbackPort()
+	if err != nil {
+		t.Fatalf("pickFreeLoopbackPort failed: %v", err)
+	}
+	app, _ := newIsolatedAppForInviteTest(t, proxyPort)
+	defer app.Shutdown()
+
+	unreachableDirectRC := NewRouterClient("192.168.101.1", 80)
+	unreachableDirectRC.BaseURL = deadURL
+	app.roamingInviteDirectClientOvr = unreachableDirectRC
+	app.roamingClaimRetryDelays = []time.Duration{10 * time.Millisecond}
+
+	app.roamingTunnel.findBinaryFn = func() string { return `C:\mock\easytier-core.exe` }
+	app.roamingTunnel.pickForwardPortFn = func() (int, error) { return remoteRouterPort, nil }
+	app.roamingTunnel.probePortFn = func(ctx context.Context, port int) (bool, int64) {
+		return port == remoteRouterPort, 11
+	}
+	app.roamingTunnel.startProcessFn = func(ctx context.Context, binPath string, args []string, extraEnv []string) (*exec.Cmd, *limitedBuffer, error) {
+		return &exec.Cmd{}, newLimitedBuffer(4096), nil
+	}
+
+	inviteCode := encodeTestRoamingInvite(t, RoamingInvitePayload{
+		Version:      1,
+		RouterName:   "异地研发路由",
+		HomeLanIP:    "192.168.101.1",
+		HomePort:     80,
+		PairCode:     expiredCode,
+		RouterMeshIP: "10.126.126.1",
+		EasyTier: &RoamingInviteEasyTier{
+			NetworkName: "cairn-reuse-mesh",
+			Peers:       []string{"tcp://183.230.36.171:11010"},
+		},
+	}, false)
+
+	// Step 1: Invite opens tunnel, but expired pair code leaves app in tunnel_ready_unpaired state.
+	if _, err := app.ApplyRoamingInviteCode(context.Background(), inviteCode); err == nil {
+		t.Fatalf("expected expired code to fail initial claim")
+	}
+	snapBefore := app.StatusSnapshot()
+	if !snapBefore.TunnelReadyUnpaired || snapBefore.Paired {
+		t.Fatalf("expected tunnel_ready_unpaired=true paired=false before bare code claim, got %+v", snapBefore)
+	}
+
+	// Step 2: User enters a fresh bare 8-char pair code with NO router IP via ApplyUniversalCode.
+	uRes := app.ApplyUniversalCode(context.Background(), freshCode)
+	if !uRes.OK {
+		t.Fatalf("expected bare 8-char code to succeed via active tunnel, got error: %s", uRes.Error)
+	}
+	if gotCode, _ := lastClaimedCode.Load().(string); gotCode != freshCode {
+		t.Fatalf("expected router to receive fresh code %q, got %q", freshCode, gotCode)
+	}
+	if uRes.Status == nil || !uRes.Status.Paired || uRes.Status.TunnelReadyUnpaired || uRes.Status.RoamingPairingStage != "paired" {
+		t.Fatalf("expected paired status after reusing tunnel, got %+v", uRes.Status)
+	}
+
+	savedCreds, err := ReadPairingCacheAt(app.cachePath)
+	if err != nil {
+		t.Fatalf("ReadPairingCacheAt failed: %v", err)
+	}
+	wantEntry := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
+	if savedCreds.McpToken != issuedTok || savedCreds.RouterIP != "192.168.101.1" ||
+		savedCreds.McpURL != wantEntry+"/mcp" || savedCreds.BusURL != wantEntry+"/api/ai-butler/bus" {
+		t.Fatalf("unexpected persisted credentials after tunnel reuse: %+v", savedCreds)
+	}
+}
+
+func TestStatusSnapshotThreeStates(t *testing.T) {
+	proxyPort, err := pickFreeLoopbackPort()
+	if err != nil {
+		t.Fatalf("pickFreeLoopbackPort failed: %v", err)
+	}
+	app, _ := newIsolatedAppForInviteTest(t, proxyPort)
+	defer app.Shutdown()
+
+	// State 1: Unpaired & disconnected
+	s1 := app.StatusSnapshot()
+	if s1.Paired || s1.TunnelReadyUnpaired || s1.RoamingPairingStage != "" || s1.TunnelProxyURL != "" {
+		t.Fatalf("unexpected unpaired/disconnected snapshot: paired=%v tru=%v stage=%q url=%q",
+			s1.Paired, s1.TunnelReadyUnpaired, s1.RoamingPairingStage, s1.TunnelProxyURL)
+	}
+
+	// State 2a: Tunnel connected & unpaired, claiming in progress
+	if err := app.roamingTunnel.Start(); err != nil {
+		t.Fatalf("roamingTunnel.Start failed: %v", err)
+	}
+	app.roamingTunnel.mu.Lock()
+	app.roamingTunnel.activeMode = RoamingTunnelModeTunnel
+	app.roamingTunnel.tunnelConnected = true
+	app.roamingTunnel.mu.Unlock()
+
+	app.mu.Lock()
+	app.pairing = true
+	app.mu.Unlock()
+
+	s2a := app.StatusSnapshot()
+	if s2a.Paired || !s2a.TunnelReadyUnpaired || s2a.RoamingPairingStage != "claiming" || s2a.TunnelProxyURL == "" {
+		t.Fatalf("unexpected tunnel-claiming snapshot: paired=%v tru=%v stage=%q url=%q",
+			s2a.Paired, s2a.TunnelReadyUnpaired, s2a.RoamingPairingStage, s2a.TunnelProxyURL)
+	}
+
+	// State 2b: Tunnel connected & unpaired, awaiting pair code
+	app.mu.Lock()
+	app.pairing = false
+	app.mu.Unlock()
+
+	s2b := app.StatusSnapshot()
+	if s2b.Paired || !s2b.TunnelReadyUnpaired || s2b.RoamingPairingStage != "awaiting_pair_code" {
+		t.Fatalf("unexpected tunnel-awaiting snapshot: paired=%v tru=%v stage=%q",
+			s2b.Paired, s2b.TunnelReadyUnpaired, s2b.RoamingPairingStage)
+	}
+
+	// State 3: Paired & tunnel connected
+	app.mu.Lock()
+	app.creds = &PairingCache{RouterIP: "192.168.101.1", RouterPort: 80, McpToken: "sk5_ok_tok"}
+	app.mu.Unlock()
+
+	s3 := app.StatusSnapshot()
+	if !s3.Paired || s3.TunnelReadyUnpaired || s3.RoamingPairingStage != "paired" {
+		t.Fatalf("unexpected paired snapshot: paired=%v tru=%v stage=%q",
+			s3.Paired, s3.TunnelReadyUnpaired, s3.RoamingPairingStage)
+	}
+}
+
+func TestClaimPairCodeExplicitDifferentRouterIPDoesNotFallbackToOldTunnel(t *testing.T) {
+	var tunnelClaimHits atomic.Int32
+	remoteRouterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/pairing/claim" {
+			tunnelClaimHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"mcp_token":"sk5_wrong_router_tok"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer remoteRouterSrv.Close()
+	remoteRouterPort := remoteRouterSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	proxyPort, err := pickFreeLoopbackPort()
+	if err != nil {
+		t.Fatalf("pickFreeLoopbackPort failed: %v", err)
+	}
+	app, _ := newIsolatedAppForInviteTest(t, proxyPort)
+	defer app.Shutdown()
+
+	if err := app.roaming.SetHomeProfile(RoamingHomeProfile{
+		RouterName:     "路由器A",
+		HomeLANIP:      "192.168.101.1",
+		HomeRouterPort: 80,
+		MeshEnabled:    true,
+		MeshTunnelIP:   "10.126.126.1",
+	}); err != nil {
+		t.Fatalf("SetHomeProfile failed: %v", err)
+	}
+	if err := app.roamingTunnel.Start(); err != nil {
+		t.Fatalf("roamingTunnel.Start failed: %v", err)
+	}
+	app.roamingTunnel.mu.Lock()
+	app.roamingTunnel.activeMode = RoamingTunnelModeTunnel
+	app.roamingTunnel.tunnelConnected = true
+	app.roamingTunnel.tunnelForwardPort = remoteRouterPort
+	app.roamingTunnel.mu.Unlock()
+
+	// Explicitly target a different unreachable router B IP with a short timeout context.
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	res := app.ApplyUniversalCodeWithRouter(ctx, "ABCD-EFGH", "127.0.0.1")
+	if res.OK {
+		t.Fatalf("expected unreachable explicit router B to fail, not silently claim via router A tunnel")
+	}
+	if got := tunnelClaimHits.Load(); got != 0 {
+		t.Fatalf("router A tunnel must NOT be called when explicit targetIP differs from HomeLANIP; got %d hits", got)
+	}
+	if res.TypeLabel == "异地隧道配对码" {
+		t.Fatalf("expected non-tunnel type label when targeting explicit different router IP, got %q", res.TypeLabel)
+	}
+}

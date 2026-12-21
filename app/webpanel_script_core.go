@@ -296,7 +296,10 @@ const panelScriptHTML = `<script>
       ms = state.lastDoctorLatencyMs;
     }
     if (ms > 0) parts.push('延迟：' + ms + 'ms');
-    if (snap.paired || snap.has_creds) {
+    if (snap.tunnel_ready_unpaired && !(snap.paired || snap.has_creds)) {
+      parts.push('异地隧道已连通 · 待完成配对');
+      if (snap.tunnel_proxy_url) parts.push('本地通道：' + snap.tunnel_proxy_url);
+    } else if (snap.paired || snap.has_creds) {
       if (snap.lan_verified) {
         parts.push('内网指纹：已校验');
       } else if (snap.lan_mismatch_reason) {
@@ -415,6 +418,7 @@ const panelScriptHTML = `<script>
     var connPill = $('headerConnPill');
     var connText = $('headerConnText');
     var busSt = String(snap.bus_state || 'disconnected');
+    var tunnelReadyUnpaired = Boolean(snap.tunnel_ready_unpaired) && !state.paired;
     if (busSt === 'connected') {
       if (dot) dot.className = 'brand-dot online';
       if (connPill) connPill.className = 'pill conn-pill ok';
@@ -422,6 +426,12 @@ const panelScriptHTML = `<script>
       setPill($('routerOnlinePill'), '已连接', 'ok');
       setPill($('busStatePill'), '已就绪', 'ok');
       setHint($('pairHintText'), '', '');
+    } else if (tunnelReadyUnpaired) {
+      if (dot) dot.className = 'brand-dot warn';
+      if (connPill) connPill.className = 'pill conn-pill warn';
+      if (connText) connText.textContent = '隧道已通 · 待配对';
+      setPill($('routerOnlinePill'), '隧道已通 · 待配对', 'warn');
+      setPill($('busStatePill'), snap.pairing ? '配对中' : '待配对', 'warn');
     } else if (busSt === 'connecting' || snap.pairing) {
       if (dot) dot.className = 'brand-dot warn';
       if (connPill) connPill.className = 'pill conn-pill warn';
@@ -449,7 +459,7 @@ const panelScriptHTML = `<script>
     var rolePill = $('headerRolePill');
     if (rolePill) {
       rolePill.textContent = roleInfo.label;
-      rolePill.className = roleInfo.cls;
+      rolePill.className = tunnelReadyUnpaired ? (roleInfo.cls + ' hidden') : roleInfo.cls;
       rolePill.title = roleInfo.tip;
     }
     var expPill = $('headerExpiresPill');
@@ -481,19 +491,43 @@ const panelScriptHTML = `<script>
 
     $('routerDisplayName').textContent = snap.router_ip ? ('成蹊 CairnOS (' + snap.router_ip + ')') : '成蹊 CairnOS';
     var subText = '';
+    var subIsErr = false;
+    var snapPairMsg = String(snap.pair_message || '').trim();
+    var pairMsgIsErr = /失败|无效|截断|不完整|拒绝|超时|过期|错误/.test(snapPairMsg);
     if (busSt === 'connected') {
       subText = '已就绪，正常上网即可（关闭窗口会在右下角安静运行）';
+      if (!snap.pairing && snapPairMsg && snapPairMsg.indexOf('导入连接失败') === 0) {
+        if (state.lastShownImportErrMsg !== snapPairMsg) {
+          state.lastShownImportErrMsg = snapPairMsg;
+          setPairHintWithCairnFallback(snapPairMsg, 'err', true);
+          state.pairExpandedManual = true;
+        }
+      } else {
+        state.lastShownImportErrMsg = '';
+      }
+    } else if (tunnelReadyUnpaired) {
+      if (snap.pairing) {
+        subText = snapPairMsg || '已连通目标路由器，正在完成最后一步配对';
+      } else {
+        subText = '已连通目标路由器，输入 8 位配对码即可完成最后一步';
+      }
+      subIsErr = false;
     } else if (busSt === 'connecting' || snap.pairing) {
-      subText = snap.pair_message || '正在连接路由器，请稍候...';
+      subText = snapPairMsg || '正在连接路由器，请稍候...';
     } else if (busSt === 'auth_expired') {
-      subText = '连接凭证已失效，请重新连接路由器';
+      subText = snapPairMsg || '连接凭证已失效，请重新连接路由器';
+      subIsErr = true;
+    } else if (snapPairMsg) {
+      subText = snapPairMsg;
+      subIsErr = pairMsgIsErr;
     } else {
       subText = state.paired
         ? '暂未连上路由器，请确认已接入路由器网络或点击下方重连'
-        : '尚未连接路由器，点击下方按钮一键连接';
+        : '尚未连接路由器，可一键申请或直接导入 .cairn 文件';
     }
     $('routerStatusSub').textContent = subText;
     $('routerStatusSub').title = subText;
+    $('routerStatusSub').classList.toggle('is-err', subIsErr);
 
     var guardRow = $('guardianSummaryRow');
     var guardText = $('guardianSummaryText');
@@ -570,10 +604,22 @@ const panelScriptHTML = `<script>
       }
     }
     if (fallbackBtn) {
-      fallbackBtn.textContent = state.paired ? '重新配对 / 切换路由器 ▾' : '使用配对码 / 二维码接入 ▾';
+      fallbackBtn.textContent = state.paired ? '切换路由器 / 输码 ▾' : '配对码 / 扫码接入 ▾';
+    }
+    var tunnelPairBox = $('tunnelQuickPairBox');
+    var showTunnelQuickPair = tunnelReadyUnpaired && (!snap.pairing || state.tunnelQuickPairSubmitting) && !showPair;
+    if (tunnelPairBox) {
+      tunnelPairBox.className = showTunnelQuickPair ? 'tunnel-pair-box' : 'tunnel-pair-box hidden';
+      if (showTunnelQuickPair && !state.tunnelQuickPairSubmitting && snapPairMsg && state.lastTunnelPairMsg !== snapPairMsg) {
+        state.lastTunnelPairMsg = snapPairMsg;
+        setHint($('tunnelPairHint'), snapPairMsg, pairMsgIsErr ? 'err' : '');
+      } else if (!tunnelReadyUnpaired) {
+        state.lastTunnelPairMsg = '';
+        setHint($('tunnelPairHint'), '', '');
+      }
     }
     if (ctaRow) {
-      ctaRow.className = (needConnectCta && !showPair) ? 'connect-cta-row' : 'connect-cta-row hidden';
+      ctaRow.className = (needConnectCta && !showPair && !showTunnelQuickPair) ? 'connect-cta-row' : 'connect-cta-row hidden';
     }
     if (!state.paired && !state.unpairedDiscoverDone) {
       state.unpairedDiscoverDone = true;
@@ -1914,17 +1960,37 @@ const panelScriptHTML = `<script>
     }
   });
 
+  function setPairHintWithCairnFallback(msg, kind, showCairnAction) {
+    setHint($('pairHintText'), msg, kind);
+    var cairnBtn = $('btnPairHintImportCairn');
+    if (cairnBtn) {
+      cairnBtn.classList.toggle('hidden', !showCairnAction);
+    }
+  }
+
+  function ensurePairDrawerVisible() {
+    state.pairExpandedManual = true;
+    var pairBox = $('pairDrawerCard');
+    if (pairBox && pairBox.classList.contains('hidden')) {
+      pairBox.className = 'pair-box';
+    }
+    var ctaRow = $('routerConnectCtaRow');
+    if (ctaRow) ctaRow.className = 'connect-cta-row hidden';
+    var toggleBtn = $('btnTogglePairBox');
+    if (toggleBtn) toggleBtn.textContent = '收起';
+  }
+
   async function submitUnifiedConnectCode(rawOverride) {
     var btn = $('btnPairCodeClaim');
     var ip = ($('pairRouterIpInput') ? $('pairRouterIpInput').value : '').trim();
     var code = (typeof rawOverride === 'string' ? rawOverride : ($('pairCodeInput') ? $('pairCodeInput').value : '')).trim();
     if (!code) {
-      setHint($('pairHintText'), '请粘贴 8 位配对码、cairn-roam:// 接入码，或导入 .cairn 文件', 'err');
+      setPairHintWithCairnFallback('请粘贴 8 位配对码、cairn-roam:// 接入码，或导入 .cairn 文件', 'err', true);
       return;
     }
     if (btn) btn.disabled = true;
     var isRoam = code.toLowerCase().indexOf('cairn-roam://') >= 0 || (code.charAt(0) === '{' && code.indexOf('"et"') >= 0);
-    setHint($('pairHintText'), isRoam ? '已识别跨城漫游接入码，正在建立加密通道并自动绑定...' : '正在识别并连接路由器...', '');
+    setPairHintWithCairnFallback(isRoam ? '已识别跨城漫游接入码，正在建立加密通道并自动绑定...' : '正在识别并连接路由器...', '', false);
     try {
       var res = await apiJSON('/api/universal-code/apply', {
         method: 'POST',
@@ -1934,14 +2000,16 @@ const panelScriptHTML = `<script>
       if (res.ok) {
         state.pairExpandedManual = false;
         if ($('pairCodeInput')) $('pairCodeInput').value = '';
-        setHint($('pairHintText'), (res.data && res.data.message) || '连接成功，已自动绑定路由器！', 'ok');
+        setPairHintWithCairnFallback((res.data && res.data.message) || '连接成功，已自动绑定路由器！', 'ok', false);
         if (res.data && res.data.status) renderStatus(res.data.status);
         refreshAll(true);
       } else {
-        setHint($('pairHintText'), (res.data && res.data.error) || '接入码无效或连接失败', 'err');
+        var errMsg = (res.data && res.data.error) || '接入码无效或连接失败';
+        var suggestCairn = /截断|不完整|\.cairn|无法识别|格式/.test(errMsg);
+        setPairHintWithCairnFallback(errMsg, 'err', suggestCairn);
       }
     } catch (e) {
-      setHint($('pairHintText'), '连接失败：' + e.message, 'err');
+      setPairHintWithCairnFallback('连接失败：' + e.message, 'err', false);
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -1953,12 +2021,71 @@ const panelScriptHTML = `<script>
 
   if ($('pairCodeInput')) {
     $('pairCodeInput').addEventListener('input', function () {
-      setHint($('pairHintText'), '', '');
+      setPairHintWithCairnFallback('', '', false);
     });
     $('pairCodeInput').addEventListener('keydown', function (ev) {
       if (ev.key === 'Enter') {
         ev.preventDefault();
         submitUnifiedConnectCode();
+      }
+    });
+  }
+
+  async function submitTunnelQuickPairCode() {
+    var input = $('tunnelPairCodeInput');
+    var btn = $('btnTunnelPairClaim');
+    var hint = $('tunnelPairHint');
+    var code = (input ? input.value : '').trim();
+    if (!code) {
+      setHint(hint, '请输入管理员提供的 8 位配对码（如 ABCD-EFGH）', 'err');
+      if (input) input.focus();
+      return;
+    }
+    state.tunnelQuickPairSubmitting = true;
+    if (btn) btn.disabled = true;
+    if (input) input.disabled = true;
+    setHint(hint, '正在通过已连通的异地隧道完成最后一步配对...', '');
+    try {
+      var res = await apiJSON('/api/universal-code/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ router_ip: '', code: code })
+      });
+      if (res.ok) {
+        if (input) input.value = '';
+        state.lastTunnelPairMsg = '';
+        state.tunnelQuickPairSubmitting = false;
+        setHint(hint, (res.data && res.data.message) || '配对成功，已连接路由器！', 'ok');
+        if (res.data && res.data.status) renderStatus(res.data.status);
+        refreshAll(true);
+      } else {
+        state.tunnelQuickPairSubmitting = false;
+        setHint(hint, (res.data && res.data.error) || '配对码无效或已过期，请确认后重试', 'err');
+        if (res.data && res.data.status) renderStatus(res.data.status);
+      }
+    } catch (e) {
+      state.tunnelQuickPairSubmitting = false;
+      setHint(hint, '配对请求失败：' + e.message, 'err');
+    } finally {
+      state.tunnelQuickPairSubmitting = false;
+      if (btn) btn.disabled = false;
+      if (input) input.disabled = false;
+    }
+  }
+
+  if ($('btnTunnelPairClaim')) {
+    $('btnTunnelPairClaim').addEventListener('click', function () {
+      submitTunnelQuickPairCode();
+    });
+  }
+  if ($('tunnelPairCodeInput')) {
+    $('tunnelPairCodeInput').addEventListener('input', function () {
+      setHint($('tunnelPairHint'), '', '');
+    });
+    $('tunnelPairCodeInput').addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submitTunnelQuickPairCode();
       }
     });
   }
@@ -2807,32 +2934,92 @@ const panelScriptHTML = `<script>
     });
   }
 
-  if ($('btnPairImportCairnFile') && $('pairCairnFileInput')) {
-    $('btnPairImportCairnFile').addEventListener('click', function () {
+  async function handleCairnFileImport(f) {
+    if (!f) return;
+    ensurePairDrawerVisible();
+    if (f.size > 65536) {
+      setPairHintWithCairnFallback('所选文件过大（超过 64KB），请确认选择的是 1KB .cairn 连接文件', 'err', true);
+      return;
+    }
+    try {
+      var text = await f.text();
+      var trimmed = String(text || '').trim();
+      if (!trimmed) {
+        setPairHintWithCairnFallback('所选 .cairn 文件为空', 'err', true);
+        return;
+      }
+      if ($('pairCodeInput')) $('pairCodeInput').value = trimmed;
+      await submitUnifiedConnectCode(trimmed);
+    } catch (e) {
+      setPairHintWithCairnFallback('读取 .cairn 文件失败：' + e.message, 'err', true);
+    }
+  }
+
+  if ($('pairCairnFileInput')) {
+    var openCairnFilePicker = function () {
       $('pairCairnFileInput').click();
-    });
+    };
+    if ($('btnPairImportCairnFile')) {
+      $('btnPairImportCairnFile').addEventListener('click', openCairnFilePicker);
+    }
+    if ($('btnQuickImportCairnFile')) {
+      $('btnQuickImportCairnFile').addEventListener('click', openCairnFilePicker);
+    }
+    if ($('btnPairHintImportCairn')) {
+      $('btnPairHintImportCairn').addEventListener('click', openCairnFilePicker);
+    }
     $('pairCairnFileInput').addEventListener('change', async function () {
       var f = this.files && this.files[0];
       this.value = '';
-      if (!f) return;
-      if (f.size > 65536) {
-        setHint($('pairHintText'), '所选文件过大（超过 64KB），请确认选择的是 1KB .cairn 连接文件', 'err');
-        return;
-      }
-      try {
-        var text = await f.text();
-        var trimmed = String(text || '').trim();
-        if (!trimmed) {
-          setHint($('pairHintText'), '所选 .cairn 文件为空', 'err');
-          return;
-        }
-        if ($('pairCodeInput')) $('pairCodeInput').value = trimmed;
-        await submitUnifiedConnectCode(trimmed);
-      } catch (e) {
-        setHint($('pairHintText'), '读取 .cairn 文件失败：' + e.message, 'err');
-      }
+      await handleCairnFileImport(f);
     });
   }
+
+  (function bindCairnDropZone() {
+    var card = $('popoverRouterCard');
+    var overlay = $('cairnDropOverlay');
+    if (!card) return;
+    var dragDepth = 0;
+    var hasFiles = function (ev) {
+      return ev.dataTransfer && ev.dataTransfer.types && Array.prototype.indexOf.call(ev.dataTransfer.types, 'Files') >= 0;
+    };
+    var setDropActive = function (on) {
+      card.classList.toggle('cairn-drop-active', on);
+      if (overlay) overlay.classList.toggle('hidden', !on);
+    };
+    card.addEventListener('dragenter', function (ev) {
+      if (!hasFiles(ev)) return;
+      ev.preventDefault();
+      dragDepth += 1;
+      setDropActive(true);
+    });
+    card.addEventListener('dragover', function (ev) {
+      if (!hasFiles(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+      setDropActive(true);
+    });
+    card.addEventListener('dragleave', function (ev) {
+      if (!hasFiles(ev)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) setDropActive(false);
+    });
+    card.addEventListener('drop', async function (ev) {
+      if (!hasFiles(ev)) return;
+      ev.preventDefault();
+      dragDepth = 0;
+      setDropActive(false);
+      var f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (!f) return;
+      if (f.type && f.type.indexOf('image/') === 0) {
+        ensurePairDrawerVisible();
+        setPairHintWithCairnFallback('已拖入二维码截图，正在本地识别...', '', false);
+        await decodePairQRFromBlob(f);
+        return;
+      }
+      await handleCairnFileImport(f);
+    });
+  })();
 
   document.addEventListener('paste', function (ev) {
     var pairBox = $('pairDrawerCard');

@@ -133,13 +133,19 @@ func main() {
 
 	startupConnect, startupConnectErr := ParseStartupConnectRequest(*connectFile, *connectURI, flag.Args())
 
-	// Single-instance guard: if already running, forward connect payload (if any) or wake existing tray instance and exit.
+	// Single-instance guard: if already running, forward connect payload/error (if any) or wake existing tray instance and exit.
 	mutexHandle, primary := AcquireSingleInstance()
 	if !primary {
 		if startupConnect.Code != "" {
 			if err := ForwardConnectToRunningInstance("", startupConnect.Code, startupConnect.Source); err != nil {
 				wakeExistingInstance()
 			}
+		} else if startupConnectErr != nil {
+			if err := ForwardConnectErrorToRunningInstance("", startupConnectErr.Error(), "startup-error"); err != nil {
+				wakeExistingInstance()
+			}
+		} else {
+			wakeExistingInstance()
 		}
 		return
 	}

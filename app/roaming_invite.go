@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -14,7 +16,13 @@ const (
 	DefaultRoamingInviteWaitWindow = 45 * time.Second
 	DefaultRoamingInviteDirectWait = 2 * time.Second
 	MissingEasyTierBundleMessage   = "本机缺少零驱动漫游引擎（easytier-core.exe / Packet.dll），请解压【CairnHelper-Windows-完整绿色包.zip】运行"
+	TunnelClaimInvalidCodeMessage  = "异地隧道已连通，但该配对码已失效或已被使用。无需重连隧道，直接输入管理员新给的 8 位配对码即可完成配对。"
 )
+
+var defaultRoamingClaimRetryDelays = []time.Duration{
+	1500 * time.Millisecond,
+	3000 * time.Millisecond,
+}
 
 // RoamingInviteEasyTier matches the router-side compact JSON schema for EasyTier zero-driver roaming.
 type RoamingInviteEasyTier struct {
@@ -37,11 +45,12 @@ type RoamingInvitePayload struct {
 
 // RoamingInviteResult is the structured white-box response returned by ApplyRoamingInviteCode.
 type RoamingInviteResult struct {
-	OK           bool   `json:"ok"`
-	ConnectedVia string `json:"connected_via"`  // "lan" | "easytier_no_tun"
-	RouterName   string `json:"router_name"`
-	ProxyBaseURL string `json:"proxy_base_url"` // e.g. "http://127.0.0.1:18080/v1"
-	Message      string `json:"message"`
+	OK                  bool   `json:"ok"`
+	ConnectedVia        string `json:"connected_via"`  // "lan" | "easytier_no_tun"
+	RouterName          string `json:"router_name"`
+	ProxyBaseURL        string `json:"proxy_base_url"` // e.g. "http://127.0.0.1:18080/v1"
+	TunnelReadyUnpaired bool   `json:"tunnel_ready_unpaired,omitempty"`
+	Message             string `json:"message"`
 }
 
 // ParseRoamingInviteCode parses and validates a 1-line "cairn-roam://<base64url-JSON>" remote invite code.
@@ -56,9 +65,10 @@ func ParseRoamingInviteCode(raw string) (*RoamingInvitePayload, error) {
 	}
 
 	encoded := trimmed[len(RoamingInviteScheme):]
-	// Strip accidental line breaks or spaces introduced when copying from chat apps.
+	// Strip accidental line breaks, full-width spaces, or zero-width chars introduced when copying from chat apps.
 	encoded = strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+		switch r {
+		case ' ', '\t', '\r', '\n', '\u3000', '\u00a0', '\u200b', '\u200c', '\u200d', '\ufeff', '\u2060', '\u00ad', '\u200e', '\u200f':
 			return -1
 		}
 		return r
@@ -166,6 +176,9 @@ func BuildRoamingHomeProfileFromInvite(payload *RoamingInvitePayload) RoamingHom
 //     persist pairing.json (keeping company HomeLanIP while routing roaming traffic via 127.0.0.1:<port>);
 //  6. Return structured RoamingInviteResult.
 func (a *AppController) ApplyRoamingInviteCode(ctx context.Context, rawCode string) (*RoamingInviteResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	payload, err := ParseRoamingInviteCode(rawCode)
 	if err != nil {
 		return nil, err
@@ -187,6 +200,8 @@ func (a *AppController) ApplyRoamingInviteCode(ctx context.Context, rawCode stri
 	// Step 3: Enable RoamingAutoTunnelEnabled=true and persist helper_settings.json.
 	a.mu.Lock()
 	a.roamingAutoTunnel = true
+	a.routerIP = prof.HomeLANIP
+	a.routerPort = prof.HomeRouterPort
 	a.pairing = true
 	a.pairMessage = "正在应用 1 行远程接入码并建立公司路由器连接..."
 	cid := a.clientID
@@ -195,7 +210,11 @@ func (a *AppController) ApplyRoamingInviteCode(ctx context.Context, rawCode stri
 	settings := a.currentSettingsLocked()
 	directOvr := a.roamingInviteDirectClientOvr
 	waitTimeout := a.roamingInviteWaitTimeout
+	retryDelays := a.roamingClaimRetryDelays
 	a.mu.Unlock()
+	if retryDelays == nil {
+		retryDelays = defaultRoamingClaimRetryDelays
+	}
 
 	if waitTimeout <= 0 {
 		waitTimeout = DefaultRoamingInviteWaitWindow
@@ -265,14 +284,80 @@ func (a *AppController) ApplyRoamingInviteCode(ctx context.Context, rawCode stri
 	}
 
 	// Step 5: Claim the 8-character unified pairing code via /api/pairing/claim over the connected router endpoint.
+	// When the tunnel has just come up, transient first-packet timeouts / connection resets / 5xx are retried
+	// briefly while keeping the tunnel intact; explicit business rejections (400/401/403/404/410) stop immediately.
 	a.mu.Lock()
-	a.pairMessage = "已连通公司路由器，正在自动认领配对凭证..."
+	if connectedVia == "easytier_no_tun" {
+		a.pairMessage = "异地隧道已通，正在自动完成最后一步配对..."
+	} else {
+		a.pairMessage = "已连通公司路由器，正在自动认领配对凭证..."
+	}
 	a.mu.Unlock()
 
-	creds, err := claimRC.ClaimPairCode(ctx, payload.PairCode, cid, cname)
-	if err != nil {
-		a.setPairingError(err.Error())
-		return nil, err
+	var (
+		creds   PairingCache
+		lastErr error
+	)
+	totalRetries := len(retryDelays)
+	for attempt := 0; attempt <= totalRetries; attempt++ {
+		if attempt > 0 {
+			a.mu.Lock()
+			if connectedVia == "easytier_no_tun" {
+				a.pairMessage = fmt.Sprintf("隧道已通，正在自动完成最后一步配对（重试 %d/%d）...", attempt, totalRetries)
+			} else {
+				a.pairMessage = fmt.Sprintf("正在自动完成最后一步配对（重试 %d/%d）...", attempt, totalRetries)
+			}
+			a.mu.Unlock()
+
+			delay := retryDelays[attempt-1]
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					lastErr = ctx.Err()
+					attempt = totalRetries // break out
+					continue
+				case <-timer.C:
+				}
+			}
+		}
+
+		creds, lastErr = claimRC.ClaimPairCode(ctx, payload.PairCode, cid, cname)
+		if lastErr == nil {
+			break
+		}
+		retryable, _ := classifyRoamingClaimError(ctx, lastErr)
+		if !retryable {
+			break
+		}
+	}
+
+	if lastErr != nil {
+		if connectedVia == "easytier_no_tun" {
+			_, isBizInvalid := classifyRoamingClaimError(ctx, lastErr)
+			proxyBaseURL := strings.TrimRight(proxyEntry, "/") + "/v1"
+			var userMsg string
+			switch {
+			case isBizInvalid:
+				userMsg = TunnelClaimInvalidCodeMessage
+			case IsHTTPStatus(lastErr, http.StatusTooManyRequests):
+				userMsg = "异地隧道已连通，但配对尝试过于频繁，请 1 分钟后直接输入 8 位配对码完成配对（无需重连隧道）。"
+			default:
+				userMsg = fmt.Sprintf("异地隧道已连通，但自动配对暂时失败（%v）。隧道已保持连接，无需重连，可直接输入 8 位配对码完成最后一步。", lastErr)
+			}
+			a.setPairingError(userMsg)
+			return &RoamingInviteResult{
+				OK:                  false,
+				ConnectedVia:        connectedVia,
+				RouterName:          prof.RouterName,
+				ProxyBaseURL:        proxyBaseURL,
+				TunnelReadyUnpaired: true,
+				Message:             userMsg,
+			}, errors.New(userMsg)
+		}
+		a.setPairingError(lastErr.Error())
+		return nil, lastErr
 	}
 
 	// Always preserve company HomeLanIP / HomePort while ensuring ongoing roaming communication
@@ -305,6 +390,36 @@ func (a *AppController) ApplyRoamingInviteCode(ctx context.Context, rawCode stri
 		ProxyBaseURL: proxyBaseURL,
 		Message:      msg,
 	}, nil
+}
+
+func classifyRoamingClaimError(ctx context.Context, err error) (retryable bool, businessInvalid bool) {
+	if err == nil {
+		return false, false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false, false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false, false
+	}
+	var he *HTTPStatusError
+	if errors.As(err, &he) {
+		switch {
+		case he.StatusCode >= 500 || he.StatusCode == http.StatusRequestTimeout:
+			return true, false
+		case he.StatusCode == http.StatusBadRequest ||
+			he.StatusCode == http.StatusUnauthorized ||
+			he.StatusCode == http.StatusForbidden ||
+			he.StatusCode == http.StatusNotFound ||
+			he.StatusCode == http.StatusGone:
+			return false, true
+		default:
+			// Other 4xx such as 429 Too Many Requests should not be retried immediately.
+			return false, false
+		}
+	}
+	// Non-HTTP errors (EOF, connection reset, transient dial/read timeout while parent ctx is alive) are retryable.
+	return true, false
 }
 
 func (a *AppController) setPairingError(msg string) {

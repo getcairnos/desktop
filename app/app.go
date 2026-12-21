@@ -125,6 +125,7 @@ type AppController struct {
 	// Optional test hooks for ApplyRoamingInviteCode / finishPairing / shutdown / pairing
 	roamingInviteDirectClientOvr *RouterClient
 	roamingInviteWaitTimeout     time.Duration
+	roamingClaimRetryDelays      []time.Duration
 	pairClientOvr                *RouterClient
 	syncMcpClientsFn             func(mcpURL, token, serverName string) []McpClientSyncResult
 	disarmRoamingSvcFn           func(ctx context.Context)
@@ -1141,9 +1142,12 @@ type StatusSnapshot struct {
 	ApprovalCount     int                   `json:"approval_count"`
 	LANVerified       bool                  `json:"lan_verified"`
 	LANMismatchReason string                `json:"lan_mismatch_reason,omitempty"`
-	OnCairnLAN        bool                  `json:"on_cairn_lan"`
-	RoamingAuto       bool                  `json:"roaming_auto"`
-	AwayAIPrompt      AwayAIPromptStatus      `json:"away_ai_prompt"`
+	OnCairnLAN          bool                    `json:"on_cairn_lan"`
+	RoamingAuto         bool                    `json:"roaming_auto"`
+	TunnelReadyUnpaired bool                    `json:"tunnel_ready_unpaired"`
+	TunnelProxyURL      string                  `json:"tunnel_proxy_url,omitempty"`
+	RoamingPairingStage string                  `json:"roaming_pairing_stage,omitempty"`
+	AwayAIPrompt        AwayAIPromptStatus      `json:"away_ai_prompt"`
 	AntiBanGuard      AntiBanGuardStatus      `json:"antiban_guard"`
 	RouterHandshake   ClientHandshakeSnapshot `json:"router_handshake,omitempty"`
 	GuardianStats     GuardianStatsSnapshot   `json:"guardian_stats,omitempty"`
@@ -1210,6 +1214,26 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 	snap.SavedRouters = a.ListSavedRouters()
 	snap.OnCairnLAN = a.isOnCairnLAN()
 	snap.RoamingAuto = a.isRoamingAutoEnabled()
+	if a.roamingTunnel != nil {
+		q := a.roamingTunnel.QuickState()
+		tunnelConnected := a.roamingTunnel.IsRoamingTunnelConnected()
+		tunnelEntry := a.roamingTunnel.ActiveUnifiedEntryURL()
+		if tunnelEntry != "" {
+			snap.TunnelProxyURL = tunnelEntry
+		}
+		if tunnelConnected && !snap.Paired {
+			snap.TunnelReadyUnpaired = true
+			if snap.Pairing {
+				snap.RoamingPairingStage = "claiming"
+			} else {
+				snap.RoamingPairingStage = "awaiting_pair_code"
+			}
+		} else if snap.Paired && tunnelConnected {
+			snap.RoamingPairingStage = "paired"
+		} else if !snap.Paired && q.Mode == RoamingTunnelModeConnecting {
+			snap.RoamingPairingStage = "tunnel_connecting"
+		}
+	}
 	snap.AwayAIPrompt = a.computeAwayAIPromptSnapshot(nil)
 	snap.AntiBanGuard = a.GetAntiBanGuardStatus()
 	if a.handshakeMgr != nil {
@@ -1565,29 +1589,111 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 }
 
 func (a *AppController) ClaimPairCode(targetIP, code string) (StatusSnapshot, error) {
+	return a.ClaimPairCodeContext(context.Background(), targetIP, code)
+}
+
+func (a *AppController) ClaimPairCodeContext(ctx context.Context, targetIP, code string) (StatusSnapshot, error) {
+	snap, _, err := a.claimPairCodeInternal(ctx, targetIP, code)
+	return snap, err
+}
+
+func (a *AppController) claimPairCodeInternal(ctx context.Context, targetIP, code string) (StatusSnapshot, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := NormalizePairCode(code); err != nil {
+		return a.StatusSnapshot(), false, err
+	}
+
+	explicitTargetIP := strings.TrimSpace(targetIP)
+	tunnelEntry := ""
+	if a.roamingTunnel != nil {
+		tunnelEntry = strings.TrimSpace(a.roamingTunnel.ActiveUnifiedEntryURL())
+	}
+
+	var roamingProf *RoamingHomeProfile
+	if a.roaming != nil {
+		roamingProf = a.roaming.HomeProfileWithSecret()
+	}
+	onCairnLAN := a.isOnCairnLAN()
+
+	// Only allow reusing the active roaming tunnel when targetIP is empty or matches the
+	// roaming profile's HomeLANIP. If the user explicitly targets a different router IP,
+	// never silently fall back to the old router's tunnel.
+	canUseTunnel := tunnelEntry != ""
+	if explicitTargetIP != "" {
+		if roamingProf == nil || strings.TrimSpace(roamingProf.HomeLANIP) == "" ||
+			!strings.EqualFold(explicitTargetIP, strings.TrimSpace(roamingProf.HomeLANIP)) {
+			canUseTunnel = false
+		}
+	}
+
 	a.mu.Lock()
-	if strings.TrimSpace(targetIP) != "" {
-		a.routerIP = strings.TrimSpace(targetIP)
+	if explicitTargetIP != "" {
+		a.routerIP = explicitTargetIP
+	} else if canUseTunnel && roamingProf != nil && strings.TrimSpace(roamingProf.HomeLANIP) != "" {
+		a.routerIP = strings.TrimSpace(roamingProf.HomeLANIP)
+		if roamingProf.HomeRouterPort > 0 && roamingProf.HomeRouterPort <= 65535 {
+			a.routerPort = roamingProf.HomeRouterPort
+		}
 	}
 	ip := a.routerIP
 	port := a.routerPort
 	cid := a.clientID
 	cname := a.clientName
+	pairOvr := a.pairClientOvr
 	a.pairing = true
-	a.pairMessage = "正在校验 8 位配对码..."
+	if canUseTunnel && !onCairnLAN {
+		a.pairMessage = "正在通过已连通的异地隧道校验 8 位配对码..."
+	} else {
+		a.pairMessage = "正在校验 8 位配对码..."
+	}
 	a.mu.Unlock()
 
-	rc := NewRouterClient(ip, port)
-	creds, err := rc.ClaimPairCode(context.Background(), code, cid, cname)
+	var (
+		rc        *RouterClient
+		viaTunnel bool
+	)
+	if pairOvr != nil {
+		rc = pairOvr
+	} else if canUseTunnel {
+		// Preserve LAN-first priority when the host is on the Cairn LAN;
+		// otherwise directly reuse the active local roaming proxy tunnel.
+		if onCairnLAN {
+			lanRC := NewRouterClient(ip, port)
+			probeCtx, probeCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			probe := lanRC.ProbeSessionWithTimeout(probeCtx, 1500*time.Millisecond)
+			probeCancel()
+			if probe.Reachable {
+				rc = lanRC
+			}
+		}
+		if rc == nil {
+			rc = NewRouterClient(ip, port)
+			rc.BaseURL = tunnelEntry
+			viaTunnel = true
+		}
+	} else {
+		rc = NewRouterClient(ip, port)
+	}
+
+	creds, err := rc.ClaimPairCode(ctx, code, cid, cname)
 	if err != nil {
 		a.mu.Lock()
 		a.pairing = false
 		a.pairMessage = err.Error()
 		a.mu.Unlock()
-		return a.StatusSnapshot(), err
+		return a.StatusSnapshot(), viaTunnel, err
+	}
+	if viaTunnel {
+		creds.RouterIP = ip
+		creds.RouterPort = port
+		cleanEntry := strings.TrimRight(tunnelEntry, "/")
+		creds.McpURL = cleanEntry + DefaultMcpPath
+		creds.BusURL = cleanEntry + "/api/ai-butler/bus"
 	}
 	a.finishPairing(creds)
-	return a.StatusSnapshot(), nil
+	return a.StatusSnapshot(), viaTunnel, nil
 }
 
 func (a *AppController) finishPairing(creds PairingCache) {
@@ -3706,28 +3812,60 @@ func (a *AppController) ApplyUniversalCodeWithRouter(ctx context.Context, rawCod
 		if parsed.RouterIP != "" {
 			targetIP = parsed.RouterIP
 		}
-		snap, err := a.ClaimPairCode(targetIP, parsed.Code)
+		snap, viaTunnel, err := a.claimPairCodeInternal(ctx, targetIP, parsed.Code)
 		if err != nil {
+			typeLabel := "局域网配对码"
+			if viaTunnel {
+				typeLabel = "异地隧道配对码"
+			}
 			return UniversalCodeResult{
 				OK:        false,
 				CodeType:  "pair_code",
-				TypeLabel: "局域网配对码",
+				TypeLabel: typeLabel,
 				Error:     err.Error(),
 				Status:    &snap,
 			}
 		}
+		typeLabel := "局域网配对码"
+		msg := fmt.Sprintf("已成功通过配对码绑定路由器 (%s)", snap.RouterIP)
+		if viaTunnel {
+			typeLabel = "异地隧道配对码"
+			msg = fmt.Sprintf("已通过已连通的异地隧道完成配对并绑定路由器 (%s)", snap.RouterIP)
+		}
 		return UniversalCodeResult{
 			OK:        true,
 			CodeType:  "pair_code",
-			TypeLabel: "局域网配对码",
-			Message:   fmt.Sprintf("已成功通过配对码绑定路由器 (%s)", snap.RouterIP),
+			TypeLabel: typeLabel,
+			Message:   msg,
 			Status:    &snap,
 		}
 	default:
 		return UniversalCodeResult{
 			OK:    false,
-			Error: "无法识别该内容：请粘贴 8 位配对码（如 ABCD-EFGH）、cairn-roam:// 接入码或导入 .cairn 文件",
+			Error: DiagnoseConnectInputError(code),
 		}
+	}
+}
+
+// ReportConnectImportError records a secondary-instance startup import failure
+// into pairMessage and opens the control panel so the user sees a clear explanation.
+func (a *AppController) ReportConnectImportError(errMsg string, openPanel bool) {
+	msg := strings.TrimSpace(errMsg)
+	if msg == "" {
+		msg = "导入连接失败：无法识别连接文件或接入码"
+	} else if !strings.HasPrefix(msg, "导入连接失败") {
+		msg = "导入连接失败：" + msg
+	}
+	a.setPairingError(msg)
+
+	a.mu.RLock()
+	tray := a.tray
+	a.mu.RUnlock()
+	if tray != nil {
+		tray.RequestUpdate(AppNameCN+" · 导入未完成", msg)
+	}
+	if openPanel {
+		go a.OpenPanel()
 	}
 }
 

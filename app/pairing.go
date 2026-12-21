@@ -364,16 +364,25 @@ func NormalizePairCode(raw string) (string, error) {
 	return clean[:4] + "-" + clean[4:], nil
 }
 
-// pairingHTTPError maps unified pairing endpoint errors to user-facing messages.
+type pairingRejectedError struct {
+	msg   string
+	cause error
+}
+
+func (e *pairingRejectedError) Error() string { return e.msg }
+func (e *pairingRejectedError) Unwrap() error { return e.cause }
+
+// pairingHTTPError maps unified pairing endpoint errors to user-facing messages
+// while preserving the underlying *HTTPStatusError for callers that inspect status codes.
 // Returns nil when err is not one of the well-known pairing rejections.
 func pairingHTTPError(err error) error {
 	switch {
 	case IsHTTPStatus(err, http.StatusForbidden) && HTTPStatusCode(err) == pairErrCodeInvalid:
-		return errors.New(PairCodeInvalidMsg)
+		return &pairingRejectedError{msg: PairCodeInvalidMsg, cause: err}
 	case IsHTTPStatus(err, http.StatusTooManyRequests):
-		return errors.New(PairRateLimitedMsg)
+		return &pairingRejectedError{msg: PairRateLimitedMsg, cause: err}
 	case IsHTTPStatus(err, http.StatusNotFound):
-		return errors.New(pairEndpointMissingMsg)
+		return &pairingRejectedError{msg: pairEndpointMissingMsg, cause: err}
 	}
 	return nil
 }

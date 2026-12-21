@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -72,7 +74,27 @@ type WebPanelServer struct {
 	listener         net.Listener
 	server           *http.Server
 	url              string
+	port             int
+	ipcToken         string
+	runtimePath      string
 	lastActivityUnix atomic.Int64
+}
+
+func resolveWebPanelRuntimePath(app *AppController) string {
+	if p := strings.TrimSpace(panelRuntimePathOverride); p != "" {
+		return p
+	}
+	if app != nil && strings.TrimSpace(app.cachePath) != "" {
+		defaultCache := filepath.Clean(GetPairingCachePath())
+		appCache := filepath.Clean(strings.TrimSpace(app.cachePath))
+		if !strings.EqualFold(appCache, defaultCache) {
+			return filepath.Join(filepath.Dir(appCache), "panel_runtime.json")
+		}
+	}
+	if isRunningUnderGoTest() {
+		return ""
+	}
+	return GetPanelRuntimePath()
 }
 
 func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
@@ -80,10 +102,17 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	if err != nil {
 		return nil, err
 	}
+	port := 0
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+		port = tcpAddr.Port
+	}
 	wp := &WebPanelServer{
-		app:      app,
-		listener: ln,
-		url:      fmt.Sprintf("http://%s", ln.Addr().String()),
+		app:         app,
+		listener:    ln,
+		url:         fmt.Sprintf("http://%s", ln.Addr().String()),
+		port:        port,
+		ipcToken:    generatePanelIPCToken(),
+		runtimePath: resolveWebPanelRuntimePath(app),
 	}
 
 	mux := http.NewServeMux()
@@ -283,11 +312,28 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 		_ = wp.server.Serve(ln)
 	}()
 
+	if wp.runtimePath != "" && wp.port > 0 {
+		_ = WritePanelRuntimeInfoAt(wp.runtimePath, PanelRuntimeInfo{
+			PID:       os.Getpid(),
+			Port:      wp.port,
+			URL:       wp.url,
+			IPCToken:  wp.ipcToken,
+			UpdatedAt: time.Now().Format(time.RFC3339),
+		})
+	}
+
 	return wp, nil
 }
 
 func (wp *WebPanelServer) URL() string {
 	return wp.url
+}
+
+func (wp *WebPanelServer) IPCToken() string {
+	if wp == nil {
+		return ""
+	}
+	return wp.ipcToken
 }
 
 // IsRecentlyActive reports whether the local Web panel received user/UI traffic within window.
@@ -306,6 +352,9 @@ func (wp *WebPanelServer) IsRecentlyActive(window time.Duration) bool {
 }
 
 func (wp *WebPanelServer) Close() {
+	if wp.runtimePath != "" {
+		RemovePanelRuntimeInfoIfOwned(wp.runtimePath, os.Getpid(), wp.ipcToken)
+	}
 	if wp.server != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

@@ -275,3 +275,200 @@ func TestApplyUniversalCodeAutoDetectsPairCode(t *testing.T) {
 	}
 	_ = claimedCode
 }
+
+func TestParseUnifiedConnectInput_ClipboardSanitizationAndTruncationDiagnosis(t *testing.T) {
+	roamURI := makeTestRoamURI(t, "9JXR-ERRV", "192.168.101.203")
+
+	t.Run("ZeroWidthAndFullWidthSpacesAndSoftWraps", func(t *testing.T) {
+		mid := len(roamURI) / 2
+		messy := "\ufeff\u200b" + roamURI[:mid] + "\u200c\n\u3000\u2060" + roamURI[mid:] + "\u200d\u00ad"
+		got := ParseUnifiedConnectInput(messy)
+		if got.Kind != "roam" || got.Code != roamURI {
+			t.Fatalf("expected cleaned roam URI, got %+v", got)
+		}
+	})
+
+	t.Run("MarkdownCodeFencesAndQuotesAndBrackets", func(t *testing.T) {
+		cases := []string{
+			"`" + roamURI + "`",
+			"```text\n" + roamURI + "\n```",
+			"“" + roamURI + "”",
+			"「" + roamURI + "」",
+			"《" + roamURI + "》",
+			"【" + roamURI + "】",
+			"<" + roamURI + ">",
+			"(" + roamURI + ")",
+			"请复制《" + roamURI + "》到电脑助手",
+		}
+		for _, raw := range cases {
+			got := ParseUnifiedConnectInput(raw)
+			if got.Kind != "roam" || got.Code != roamURI {
+				t.Fatalf("failed to parse wrapped roam URI %q: got %+v", raw, got)
+			}
+		}
+		if got := ParseUnifiedConnectInput("(9JXR-ERRV)"); got.Kind != "pair_code" || got.Code != "9JXR-ERRV" {
+			t.Fatalf("expected parenthesized pair code to parse, got %+v", got)
+		}
+	})
+
+	t.Run("TruncatedRoamCodeGivesFriendlyDiagnosis", func(t *testing.T) {
+		truncated := roamURI[:len(roamURI)-12]
+		if got := ParseUnifiedConnectInput(truncated); got.Kind != "" {
+			t.Fatalf("expected truncated roam URI to fail parsing, got %+v", got)
+		}
+		diag := DiagnoseConnectInputError(truncated)
+		if diag != TruncatedRoamCodeMessage {
+			t.Fatalf("expected TruncatedRoamCodeMessage, got %q", diag)
+		}
+
+		app := NewAppController("192.168.101.1", 80)
+		app.settingsPath = filepath.Join(t.TempDir(), "s.json")
+		defer app.Shutdown()
+		res := app.ApplyUniversalCode(context.Background(), truncated)
+		if res.OK || res.Error != TruncatedRoamCodeMessage {
+			t.Fatalf("expected ApplyUniversalCode to surface truncation hint, got %+v", res)
+		}
+	})
+
+	t.Run("TruncatedJSONGivesFriendlyDiagnosis", func(t *testing.T) {
+		diag := DiagnoseConnectInputError(`{"format":"cairn-connect-v1","uri":"cairn-roam://abc`)
+		if !strings.Contains(diag, "不完整") && !strings.Contains(diag, "截断") {
+			t.Fatalf("expected truncation diagnosis for broken JSON, got %q", diag)
+		}
+	})
+}
+
+func TestStartupConnectRequest_WindowsPathEdgeCases(t *testing.T) {
+	baseDir := t.TempDir()
+	spacedChineseDir := filepath.Join(baseDir, "我的 办公 配置")
+	if err := os.MkdirAll(spacedChineseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	roamURI := makeTestRoamURI(t, "ABCD-EFGH", "192.168.101.203")
+	upperExtFile := filepath.Join(spacedChineseDir, "公司 路由.CAIRN")
+	if err := os.WriteFile(upperExtFile, []byte(`{"uri":"`+roamURI+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Quoted --connect-file with spaces, Chinese characters, and uppercase .CAIRN
+	req1, err := ParseStartupConnectRequest(`"`+upperExtFile+`"`, "", nil)
+	if err != nil || req1.Source != "connect-file" || req1.Code != roamURI {
+		t.Fatalf("expected quoted Chinese/spaced .CAIRN --connect-file to parse, got %+v err=%v", req1, err)
+	}
+
+	// Quoted positional argument with spaces, Chinese characters, and uppercase .CAIRN
+	req2, err := ParseStartupConnectRequest("", "", []string{`"` + upperExtFile + `"`})
+	if err != nil || req2.Source != "positional-file" || req2.Code != roamURI {
+		t.Fatalf("expected quoted positional .CAIRN to parse, got %+v err=%v", req2, err)
+	}
+
+	// Truncated URI via --connect-uri returns friendly truncation error
+	if _, err := ParseStartupConnectRequest("", roamURI[:len(roamURI)-10], nil); err == nil || !strings.Contains(err.Error(), "截断") {
+		t.Fatalf("expected truncation error for truncated --connect-uri, got %v", err)
+	}
+}
+
+func TestPanelRuntimeDiscoveryAndForwarding(t *testing.T) {
+	tmp := t.TempDir()
+	rtPath := filepath.Join(tmp, "panel_runtime.json")
+	origOverride := panelRuntimePathOverride
+	origRetryTimeout := webPanelListenRetryTimeout
+	panelRuntimePathOverride = rtPath
+	webPanelListenRetryTimeout = 0
+	defer func() {
+		panelRuntimePathOverride = origOverride
+		webPanelListenRetryTimeout = origRetryTimeout
+	}()
+
+	// Start a first server (occupies DefaultWebPanelPort or ephemeral) and a second server guaranteed to be on a dynamic port.
+	app1 := NewAppController("127.0.0.1", 1)
+	app1.cachePath = filepath.Join(tmp, "p1.json")
+	app1.settingsPath = filepath.Join(tmp, "s1.json")
+	defer app1.Shutdown()
+
+	wp1, err := StartWebPanelServer(app1)
+	if err != nil {
+		t.Fatalf("StartWebPanelServer #1 failed: %v", err)
+	}
+	defer wp1.Close()
+
+	app2 := NewAppController("127.0.0.1", 1)
+	app2.cachePath = filepath.Join(tmp, "p2.json")
+	app2.settingsPath = filepath.Join(tmp, "s2.json")
+	if app2.roaming != nil {
+		app2.roaming.cachePath = filepath.Join(tmp, "r2.json")
+	}
+	if app2.roamingTunnel != nil {
+		app2.roamingTunnel.findBinaryFn = func() string { return "" }
+	}
+	defer app2.Shutdown()
+
+	wp2, err := StartWebPanelServer(app2)
+	if err != nil {
+		t.Fatalf("StartWebPanelServer #2 (dynamic port) failed: %v", err)
+	}
+
+	// 1. panel_runtime.json should reflect wp2's dynamic port and IPC token.
+	info, err := ReadPanelRuntimeInfoAt(rtPath)
+	if err != nil {
+		t.Fatalf("ReadPanelRuntimeInfoAt failed: %v", err)
+	}
+	if info.PID != os.Getpid() || info.URL != wp2.URL() || info.IPCToken == "" || info.IPCToken != wp2.IPCToken() {
+		t.Fatalf("unexpected panel_runtime.json info: %+v vs wp2.URL=%s", info, wp2.URL())
+	}
+	if got := resolveRunningPanelURL(); got != wp2.URL() {
+		t.Fatalf("expected resolveRunningPanelURL=%q, got %q", wp2.URL(), got)
+	}
+
+	// 2. Wrong X-Cairn-IPC-Token must be rejected with 403 Forbidden.
+	badTokReq, err := http.NewRequest(http.MethodPost, wp2.URL()+"/api/connect/import", strings.NewReader(`{"code":"9JXR-ERRV","open_panel":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badTokReq.Header.Set("Content-Type", "application/json")
+	badTokReq.Header.Set(PanelIPCTokenHeader, "wrong-token-123")
+	badTokResp, err := http.DefaultClient.Do(badTokReq)
+	if err != nil {
+		t.Fatalf("wrong token request failed: %v", err)
+	}
+	badTokResp.Body.Close()
+	if badTokResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for wrong IPC token, got %d", badTokResp.StatusCode)
+	}
+
+	// 3. ForwardConnectErrorToRunningInstance with empty baseURL discovers wp2's dynamic port via panel_runtime.json
+	//    and records the error into app2's StatusSnapshot().PairMessage.
+	errPayload := connectImportForwardPayload{
+		ErrorMessage: "连接文件内容为空",
+		Source:       "startup-error",
+		OpenPanel:    false,
+	}
+	if err := forwardConnectPayloadToRunningInstance("", errPayload); err != nil {
+		t.Fatalf("forwardConnectPayloadToRunningInstance error report failed: %v", err)
+	}
+	if msg := app2.StatusSnapshot().PairMessage; !strings.Contains(msg, "连接文件内容为空") {
+		t.Fatalf("expected PairMessage to contain forwarded error, got %q", msg)
+	}
+
+	// 4. Forward valid connect code via dynamic port discovery (open_panel=false to avoid spawning browser window in tests).
+	codePayload := connectImportForwardPayload{
+		Code:      "9JXR-ERRV",
+		Source:    "connect-file",
+		OpenPanel: false,
+	}
+	if err := forwardConnectPayloadToRunningInstance("", codePayload); err != nil {
+		t.Fatalf("forwardConnectPayloadToRunningInstance code import failed: %v", err)
+	}
+
+	// 5. RemovePanelRuntimeInfoIfOwned must NOT delete file owned by another PID.
+	RemovePanelRuntimeInfoIfOwned(rtPath, os.Getpid()+99999, wp2.IPCToken())
+	if _, err := os.Stat(rtPath); err != nil {
+		t.Fatalf("expected panel_runtime.json to remain when PID mismatches, err=%v", err)
+	}
+
+	// 6. Closing wp2 removes panel_runtime.json since PID & token match.
+	wp2.Close()
+	if _, err := os.Stat(rtPath); !os.IsNotExist(err) {
+		t.Fatalf("expected panel_runtime.json to be removed after wp2.Close(), err=%v", err)
+	}
+}

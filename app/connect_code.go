@@ -20,7 +20,10 @@ import (
 
 const (
 	MaxConnectFileBytes = 64 * 1024 // .cairn files are typically ~1KB; cap at 64KB to prevent memory abuse.
+	PanelIPCTokenHeader = "X-Cairn-IPC-Token"
 )
+
+const TruncatedRoamCodeMessage = "接入码似乎不完整（可能在复制时被截断），请重新完整复制，或直接点击「导入 .cairn 文件」更省心"
 
 // UnifiedConnectInput describes the auto-detected payload from user input, QR code,
 // .cairn file, or cairn-roam:// URI.
@@ -56,8 +59,78 @@ func isPrivateLanIPv4Host(raw string) bool {
 	return false
 }
 
+var connectOuterWrapperPairs = [][2]string{
+	{"`", "`"},
+	{`"`, `"`},
+	{"'", "'"},
+	{"<", ">"},
+	{"“", "”"},
+	{"‘", "’"},
+	{"「", "」"},
+	{"『", "』"},
+	{"【", "】"},
+	{"《", "》"},
+	{"〈", "〉"},
+	{"（", "）"},
+	{"(", ")"},
+}
+
+// sanitizeConnectInputText strips invisible zero-width chars, full-width spaces,
+// Markdown code fences, and matching outer quote/bracket wrappers commonly introduced
+// by chat apps (WeChat/DingTalk/Feishu/browser copy).
+func sanitizeConnectInputText(raw string) string {
+	s := string(stripUTF8BOM([]byte(raw)))
+	s = strings.Map(func(r rune) rune {
+		switch r {
+		case '\u200b', '\u200c', '\u200d', '\ufeff', '\u2060', '\u00ad', '\u200e', '\u200f':
+			return -1
+		case '\u3000', '\u00a0':
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	// Strip fenced Markdown code block ```[lang]\n...\n```
+	if strings.HasPrefix(s, "```") && strings.HasSuffix(s, "```") && len(s) >= 6 {
+		inner := strings.TrimSuffix(strings.TrimPrefix(s, "```"), "```")
+		if nl := strings.IndexByte(inner, '\n'); nl >= 0 {
+			firstLine := strings.TrimSpace(inner[:nl])
+			if firstLine == "" || (!strings.Contains(firstLine, "://") && !strings.Contains(firstLine, "{") && len(firstLine) <= 24) {
+				inner = inner[nl+1:]
+			}
+		}
+		s = strings.TrimSpace(inner)
+	}
+	for i := 0; i < 4; i++ {
+		changed := false
+		for _, pair := range connectOuterWrapperPairs {
+			openTok, closeTok := pair[0], pair[1]
+			if len(s) >= len(openTok)+len(closeTok) && strings.HasPrefix(s, openTok) && strings.HasSuffix(s, closeTok) {
+				s = strings.TrimSpace(s[len(openTok) : len(s)-len(closeTok)])
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return s
+}
+
+func stripOuterDoubleQuotes(s string) string {
+	t := strings.TrimSpace(s)
+	for len(t) >= 2 && t[0] == '"' && t[len(t)-1] == '"' {
+		t = strings.TrimSpace(t[1 : len(t)-1])
+	}
+	return t
+}
+
 func extractRoamURIFromText(s string) string {
-	trimmed := strings.TrimSpace(s)
+	trimmed := sanitizeConnectInputText(s)
 	if trimmed == "" {
 		return ""
 	}
@@ -66,7 +139,7 @@ func extractRoamURIFromText(s string) string {
 		// Stop at first non-URI delimiter if user pasted extra notes after a blank line,
 		// while preserving wrapped base64 lines.
 		candidate := trimmed
-		if idx := strings.IndexAny(candidate, "\"'<>"); idx > 0 {
+		if idx := strings.IndexAny(candidate, "\"'<>`“”‘’「」『』【】《》〈〉（），。"); idx > 0 {
 			candidate = candidate[:idx]
 		}
 		if _, err := ParseRoamingInviteCode(candidate); err == nil {
@@ -90,7 +163,7 @@ func extractRoamURIFromText(s string) string {
 }
 
 func normalizeRoamURIString(raw string) string {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := sanitizeConnectInputText(raw)
 	if len(trimmed) < len(RoamingInviteScheme) || !strings.EqualFold(trimmed[:len(RoamingInviteScheme)], RoamingInviteScheme) {
 		return trimmed
 	}
@@ -101,6 +174,39 @@ func normalizeRoamURIString(raw string) string {
 		return r
 	}, trimmed[len(RoamingInviteScheme):])
 	return RoamingInviteScheme + encoded
+}
+
+// DiagnoseConnectInputError returns a clear, beginner-friendly error message when
+// ParseUnifiedConnectInput fails (e.g. specifically flagging truncated cairn-roam:// codes).
+func DiagnoseConnectInputError(raw string) string {
+	cleaned := sanitizeConnectInputText(raw)
+	if cleaned == "" {
+		return "请输入 8 位配对码、cairn-roam:// 接入码，或导入 .cairn 连接文件"
+	}
+	low := strings.ToLower(cleaned)
+	if idx := strings.Index(low, RoamingInviteScheme); idx >= 0 {
+		candidate := cleaned[idx:]
+		if cut := strings.IndexAny(candidate, "\"'<>`“”‘’「」『』【】《》〈〉（），。"); cut > 0 {
+			candidate = candidate[:cut]
+		}
+		if _, err := ParseRoamingInviteCode(candidate); err != nil {
+			errText := err.Error()
+			if strings.Contains(errText, "内容为空") ||
+				strings.Contains(errText, "Base64") ||
+				strings.Contains(errText, "JSON") {
+				return TruncatedRoamCodeMessage
+			}
+			return errText
+		}
+		return TruncatedRoamCodeMessage
+	}
+	if strings.HasPrefix(cleaned, "{") {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(cleaned), &obj); err != nil {
+			return "连接文件内容似乎不完整（JSON 格式被截断或损坏），请重新导出或直接点击「导入 .cairn 文件」"
+		}
+	}
+	return "无法识别该内容：请粘贴 8 位配对码（如 ABCD-EFGH）、cairn-roam:// 接入码或导入 .cairn 文件"
 }
 
 func parseConnectJSONPayload(raw string) (UnifiedConnectInput, bool) {
@@ -198,7 +304,7 @@ func parseStructuredPairString(raw string) (UnifiedConnectInput, bool) {
 //   - a cairn-roam:// remote roaming URI (directly, embedded in text, or inside a .cairn JSON file), or
 //   - an 8-character LAN pairing code (bare "9JXR-ERRV" / "9JXRERRV", URL/host+code, or JSON).
 func ParseUnifiedConnectInput(raw string) UnifiedConnectInput {
-	trimmed := strings.TrimSpace(string(stripUTF8BOM([]byte(raw))))
+	trimmed := sanitizeConnectInputText(raw)
 	if trimmed == "" {
 		return UnifiedConnectInput{}
 	}
@@ -220,7 +326,7 @@ func ParseUnifiedConnectInput(raw string) UnifiedConnectInput {
 // ReadConnectFilePayload safely reads a local .cairn file (bounded to 64KB)
 // and extracts its validated connect code.
 func ReadConnectFilePayload(filePath string) (string, error) {
-	p := strings.TrimSpace(filePath)
+	p := stripOuterDoubleQuotes(filePath)
 	if p == "" {
 		return "", errors.New("连接文件路径不能为空")
 	}
@@ -257,7 +363,7 @@ func ReadConnectFilePayload(filePath string) (string, error) {
 	raw := strings.TrimSpace(string(stripUTF8BOM(data)))
 	parsed := ParseUnifiedConnectInput(raw)
 	if parsed.Kind == "" {
-		return "", errors.New("无法识别该 .cairn 文件内容：未找到有效的 cairn-roam:// 接入码或 8 位配对码")
+		return "", errors.New("无法识别该 .cairn 文件内容：" + DiagnoseConnectInputError(raw))
 	}
 	// Preserve JSON if it carried router_ip alongside pair_code, otherwise return canonical code.
 	if parsed.Kind == "roam" {
@@ -274,22 +380,22 @@ type StartupConnectRequest struct {
 
 // ParseStartupConnectRequest resolves --connect-file, --connect-uri, or positional .cairn / cairn-roam:// arguments.
 func ParseStartupConnectRequest(connectFileFlag, connectURIFlag string, positionalArgs []string) (StartupConnectRequest, error) {
-	if cf := strings.TrimSpace(connectFileFlag); cf != "" {
+	if cf := stripOuterDoubleQuotes(connectFileFlag); cf != "" {
 		code, err := ReadConnectFilePayload(cf)
 		if err != nil {
 			return StartupConnectRequest{}, err
 		}
 		return StartupConnectRequest{Code: code, Source: "connect-file"}, nil
 	}
-	if cu := strings.TrimSpace(connectURIFlag); cu != "" {
+	if cu := sanitizeConnectInputText(connectURIFlag); cu != "" {
 		parsed := ParseUnifiedConnectInput(cu)
 		if parsed.Kind != "roam" {
-			return StartupConnectRequest{}, errors.New("无效的 cairn-roam:// 协议链接")
+			return StartupConnectRequest{}, errors.New(DiagnoseConnectInputError(cu))
 		}
 		return StartupConnectRequest{Code: parsed.Code, Source: "connect-uri"}, nil
 	}
 	for _, arg := range positionalArgs {
-		a := strings.TrimSpace(arg)
+		a := stripOuterDoubleQuotes(arg)
 		if a == "" {
 			continue
 		}
@@ -297,7 +403,7 @@ func ParseStartupConnectRequest(connectFileFlag, connectURIFlag string, position
 		if strings.HasPrefix(low, RoamingInviteScheme) {
 			parsed := ParseUnifiedConnectInput(a)
 			if parsed.Kind != "roam" {
-				return StartupConnectRequest{}, errors.New("无效的 cairn-roam:// 协议链接")
+				return StartupConnectRequest{}, errors.New(DiagnoseConnectInputError(a))
 			}
 			return StartupConnectRequest{Code: parsed.Code, Source: "positional-uri"}, nil
 		}
@@ -312,22 +418,20 @@ func ParseStartupConnectRequest(connectFileFlag, connectURIFlag string, position
 	return StartupConnectRequest{}, nil
 }
 
-// ForwardConnectToRunningInstance sends an imported connect code to an already-running
-// CairnHelper instance over its loopback WebPanel API.
-func ForwardConnectToRunningInstance(panelBaseURL, code, source string) error {
-	base := strings.TrimRight(strings.TrimSpace(panelBaseURL), "/")
-	if base == "" {
-		base = fmt.Sprintf("http://127.0.0.1:%d", DefaultWebPanelPort)
-	}
+type connectImportForwardPayload struct {
+	Code         string `json:"code,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
+	Source       string `json:"source,omitempty"`
+	OpenPanel    bool   `json:"open_panel"`
+}
+
+func postConnectImportToEndpoint(baseURL, ipcToken string, payload connectImportForwardPayload) error {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !isLoopbackRemoteAddr(u.Host) {
 		return errors.New("拒绝向非本机回环地址转发连接凭证")
 	}
-	body, err := json.Marshal(map[string]any{
-		"code":       code,
-		"source":     source,
-		"open_panel": true,
-	})
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -338,6 +442,9 @@ func ForwardConnectToRunningInstance(panelBaseURL, code, source string) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if tok := strings.TrimSpace(ipcToken); tok != "" {
+		req.Header.Set(PanelIPCTokenHeader, tok)
+	}
 	client := &http.Client{
 		Timeout: 6 * time.Second,
 		Transport: &http.Transport{
@@ -357,4 +464,64 @@ func ForwardConnectToRunningInstance(panelBaseURL, code, source string) error {
 		return fmt.Errorf("本地实例返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	return nil
+}
+
+func forwardConnectPayloadToRunningInstance(panelBaseURL string, payload connectImportForwardPayload) error {
+	explicit := strings.TrimRight(strings.TrimSpace(panelBaseURL), "/")
+	if explicit != "" {
+		token := ""
+		if info, err := ReadPanelRuntimeInfo(); err == nil && info != nil && strings.EqualFold(info.URL, explicit) {
+			token = info.IPCToken
+		}
+		return postConnectImportToEndpoint(explicit, token, payload)
+	}
+
+	defaultBase := fmt.Sprintf("http://127.0.0.1:%d", DefaultWebPanelPort)
+	var firstErr error
+	triedDefault := false
+	if info, err := ReadPanelRuntimeInfo(); err == nil && info != nil && info.URL != "" {
+		if strings.EqualFold(info.URL, defaultBase) {
+			triedDefault = true
+		}
+		if err := postConnectImportToEndpoint(info.URL, info.IPCToken, payload); err == nil {
+			return nil
+		} else {
+			firstErr = err
+		}
+	}
+	if !triedDefault {
+		if err := postConnectImportToEndpoint(defaultBase, "", payload); err == nil {
+			return nil
+		} else if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return errors.New("无法连接运行中的本地实例")
+}
+
+// ForwardConnectToRunningInstance sends an imported connect code to an already-running
+// CairnHelper instance over its loopback WebPanel API (discovering dynamic port via panel_runtime.json).
+func ForwardConnectToRunningInstance(panelBaseURL, code, source string) error {
+	return forwardConnectPayloadToRunningInstance(panelBaseURL, connectImportForwardPayload{
+		Code:      code,
+		Source:    source,
+		OpenPanel: true,
+	})
+}
+
+// ForwardConnectErrorToRunningInstance reports a secondary-instance startup parse error
+// to the running CairnHelper instance so the user sees a clear prompt instead of a silent exit.
+func ForwardConnectErrorToRunningInstance(panelBaseURL, errMsg, source string) error {
+	msg := strings.TrimSpace(errMsg)
+	if msg == "" {
+		msg = "无法解析导入的连接文件或链接"
+	}
+	return forwardConnectPayloadToRunningInstance(panelBaseURL, connectImportForwardPayload{
+		ErrorMessage: msg,
+		Source:       source,
+		OpenPanel:    true,
+	})
 }

@@ -85,8 +85,16 @@ func TestValidateAndExtractAllAssets(t *testing.T) {
 	}
 }
 
-func TestSetupVersionMatches191(t *testing.T) {
-	if setupAppVersion != "1.9.1" {
-		t.Fatalf("expected setupAppVersion=1.9.1, got %q", setupAppVersion)
+func TestSetupVersionMatchesAppVersion(t *testing.T) {
+	if setupAppVersion != "1.9.2" {
+		t.Fatalf("expected setupAppVersion=1.9.2, got %q", setupAppVersion)
+	}
+	cfgBytes, err := os.ReadFile(filepath.Join("..", "..", "config.go"))
+	if err != nil {
+		t.Fatalf("read app/config.go: %v", err)
+	}
+	want := `AppVersion        = "` + setupAppVersion + `"`
+	if !bytes.Contains(cfgBytes, []byte(`"`+setupAppVersion+`"`)) {
+		t.Fatalf("expected app/config.go to contain %q matching setupAppVersion=%q", want, setupAppVersion)
 	}
 }

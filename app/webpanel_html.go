@@ -163,6 +163,7 @@ const panelBodyHTML = `<body>
 
       <!-- 1. 当前连接（极简安心状态 + 一键连接） -->
       <section class="section-card" id="popoverRouterCard">
+        <div class="cairn-drop-overlay hidden" id="cairnDropOverlay" aria-hidden="true">松开鼠标即可导入 .cairn 连接文件</div>
         <div class="section-head">
           <div class="section-head-title">
             <span class="section-title">当前连接</span>
@@ -183,7 +184,19 @@ const panelBodyHTML = `<body>
 
         <div class="connect-cta-row hidden" id="routerConnectCtaRow">
           <button type="button" class="btn btn-primary connect-cta-btn" id="btnQuickConnectRouter">一键申请接入（无需输码）</button>
-          <button type="button" class="footer-link connect-fallback-link" id="btnTogglePairFallback">使用配对码 / 接入码 / .cairn 文件接入 ▾</button>
+          <div class="connect-cta-secondary-row">
+            <button type="button" class="btn btn-sm connect-cairn-btn" id="btnQuickImportCairnFile" title="导入路由器导出的 1KB .cairn 连接文件，或直接拖入本卡片">导入 .cairn 文件</button>
+            <button type="button" class="footer-link connect-fallback-link" id="btnTogglePairFallback">配对码 / 扫码接入 ▾</button>
+          </div>
+        </div>
+
+        <div class="tunnel-pair-box hidden" id="tunnelQuickPairBox" role="region" aria-label="异地隧道补配对">
+          <div class="tunnel-pair-tip" id="tunnelQuickPairTip">无需重连隧道或填写路由器地址，直接输入 8 位配对码即可完成最后一步</div>
+          <div class="input-row">
+            <input type="text" id="tunnelPairCodeInput" placeholder="输入 8 位配对码（如 ABCD-EFGH）" autocomplete="off" spellcheck="false" aria-label="8 位配对码">
+            <button type="button" class="btn btn-primary" id="btnTunnelPairClaim">一键连接</button>
+          </div>
+          <div class="msg-hint" id="tunnelPairHint"></div>
         </div>
 
         <div class="compact-list hidden" id="savedRoutersList"></div>
@@ -208,7 +221,10 @@ const panelBodyHTML = `<body>
             <input type="text" id="pairCodeInput" placeholder="粘贴 8 位配对码、cairn-roam:// 接入码或导入 .cairn 文件" autocomplete="off" spellcheck="false">
             <button type="button" class="btn btn-primary" id="btnPairCodeClaim">一键连接</button>
           </div>
-          <div class="msg-hint" id="pairHintText"></div>
+          <div class="pair-hint-row">
+            <div class="msg-hint" id="pairHintText"></div>
+            <button type="button" class="footer-link pair-hint-cairn-btn hidden" id="btnPairHintImportCairn">改选 .cairn 文件</button>
+          </div>
         </div>
       </section>
 

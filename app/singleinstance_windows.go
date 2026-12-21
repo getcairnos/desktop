@@ -65,7 +65,8 @@ type winWorkAreaRect struct {
 }
 
 // AcquireSingleInstance creates a named Win32 mutex.
-// If another instance is already running, it wakes that instance to open its Web panel and returns (0, false).
+// If another instance is already running, it closes the duplicate handle and returns (0, false)
+// so main() can decide whether to forward connect payloads/errors or wake the existing instance.
 func AcquireSingleInstance() (uintptr, bool) {
 	namePtr, err := syscall.UTF16PtrFromString(singleMutexName)
 	if err != nil {
@@ -74,7 +75,6 @@ func AcquireSingleInstance() (uintptr, bool) {
 	handle, _, lastErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
 	if handle != 0 && lastErr == errAlreadyExists {
 		_, _, _ = procCloseHandle.Call(handle)
-		wakeExistingInstance()
 		return 0, false
 	}
 	return handle, true
@@ -96,7 +96,7 @@ func wakeExistingInstance() {
 		_, _, _ = procPostMessageW.Call(hwnd, wmCairnWake, 0, 0)
 		return
 	}
-	OpenPanelWindow(fmt.Sprintf("http://127.0.0.1:%d/", DefaultWebPanelPort))
+	OpenPanelWindow(strings.TrimRight(resolveRunningPanelURL(), "/") + "/")
 }
 
 func getPanelProfileDir() string {
