@@ -1,0 +1,357 @@
+package computecore
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestValidateHeadlessAuthTargetWhitelist(t *testing.T) {
+	for _, valid := range []string{"claude", "CLAUDE", " gemini ", "Codex"} {
+		got, err := ValidateHeadlessAuthTarget(valid)
+		if err != nil {
+			t.Fatalf("expected %q to be valid, got err: %v", valid, err)
+		}
+		if got != strings.ToLower(strings.TrimSpace(valid)) {
+			t.Fatalf("unexpected normalized target: %q", got)
+		}
+	}
+
+	for _, bad := range []string{
+		"",
+		"   ",
+		"bash",
+		"sh",
+		"claude;id",
+		"claude && whoami",
+		"../claude",
+		"/usr/bin/claude",
+		"claude --version",
+		"openai",
+		"codebuddy",
+	} {
+		if _, err := ValidateHeadlessAuthTarget(bad); err == nil {
+			t.Fatalf("expected invalid/injection target %q to be rejected", bad)
+		}
+	}
+}
+
+func TestExtractOAuthURLAndCallbackPort(t *testing.T) {
+	cases := []struct {
+		name     string
+		line     string
+		wantURL  string
+		wantPort int
+		wantPath string
+		wantOK   bool
+	}{
+		{
+			name:     "ANSI colored claude URL with encoded redirect_uri",
+			line:     "\x1b[32mOpen browser:\x1b[0m https://claude.ai/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A45678%2Fcallback&state=xyz.",
+			wantURL:  "https://claude.ai/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A45678%2Fcallback&state=xyz",
+			wantPort: 45678,
+			wantPath: "/callback",
+			wantOK:   true,
+		},
+		{
+			name:     "Direct 127.0.0.1 callback listener line",
+			line:     "Waiting for OAuth callback on http://127.0.0.1:1455/auth/callback)",
+			wantURL:  "",
+			wantPort: 1455,
+			wantPath: "/auth/callback",
+			wantOK:   true,
+		},
+		{
+			name:     "Gemini encoded 127.0.0.1 redirect_uri",
+			line:     "Please visit: https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3a%2f%2f127.0.0.1%3a54321%2foauth2callback&scope=openid",
+			wantURL:  "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3a%2f%2f127.0.0.1%3a54321%2foauth2callback&scope=openid",
+			wantPort: 54321,
+			wantPath: "/oauth2callback",
+			wantOK:   true,
+		},
+		{
+			name:     "Reject privileged port below 1024",
+			line:     "Listening on http://127.0.0.1:80/callback",
+			wantURL:  "",
+			wantPort: 0,
+			wantPath: "",
+			wantOK:   false,
+		},
+		{
+			name:     "Reject non-loopback redirect_uri",
+			line:     "https://auth.openai.com/authorize?redirect_uri=https%3A%2F%2Fevil.example.com%3A8443%2Fcb",
+			wantURL:  "https://auth.openai.com/authorize?redirect_uri=https%3A%2F%2Fevil.example.com%3A8443%2Fcb",
+			wantPort: 0,
+			wantPath: "",
+			wantOK:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if gotURL := ExtractOAuthURL(tc.line); gotURL != tc.wantURL {
+				t.Fatalf("ExtractOAuthURL = %q, want %q", gotURL, tc.wantURL)
+			}
+			port, path, ok := ExtractLoopbackCallbackPort(tc.line)
+			if ok != tc.wantOK || port != tc.wantPort || (tc.wantOK && path != tc.wantPath) {
+				t.Fatalf("ExtractLoopbackCallbackPort = (%d, %q, %v), want (%d, %q, %v)",
+					port, path, ok, tc.wantPort, tc.wantPath, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestLoopbackCallbackForwarderBindGuardAndAntiSSRF(t *testing.T) {
+	for _, badBind := range []string{"0.0.0.0", "::", "[::]", "8.8.8.8", "1.1.1.1", "example.com"} {
+		if _, err := StartLoopbackCallbackForwarder(badBind, 14550, 50*time.Millisecond, nil); err == nil {
+			t.Fatalf("expected bind %q to be rejected", badBind)
+		}
+	}
+
+	// Start a mock local CLI OAuth callback server on 127.0.0.1:<port>.
+	var gotPath, gotQuery, gotHeader string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		gotHeader = r.Header.Get("X-Test-Trace")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OAuth Login Complete"))
+	}))
+	defer backend.Close()
+
+	u, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatalf("parse backend url: %v", err)
+	}
+	targetPort, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("parse backend port: %v", err)
+	}
+
+	var forwardedPath string
+	var mu sync.Mutex
+	fw, err := StartLoopbackCallbackForwarder("127.0.0.1", targetPort, 80*time.Millisecond, func(method, path string, statusCode int) {
+		mu.Lock()
+		forwardedPath = path
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("StartLoopbackCallbackForwarder failed: %v", err)
+	}
+	defer fw.Close()
+
+	// Verify anti-SSRF: CONNECT method rejected with 405.
+	conn, err := net.DialTimeout("tcp", fw.ListenAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial forwarder: %v", err)
+	}
+	_, _ = fmt.Fprintf(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	respLine, _ := bufio.NewReader(conn).ReadString('\n')
+	_ = conn.Close()
+	if !strings.Contains(respLine, "405") {
+		t.Fatalf("expected CONNECT to be rejected with 405, got %q", respLine)
+	}
+
+	// Verify anti-SSRF: absolute-URI open proxy request rejected with 403.
+	conn2, err := net.DialTimeout("tcp", fw.ListenAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial forwarder for absolute URI: %v", err)
+	}
+	_, _ = fmt.Fprintf(conn2, "GET http://example.com/secret HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	respLine2, _ := bufio.NewReader(conn2).ReadString('\n')
+	_ = conn2.Close()
+	if !strings.Contains(respLine2, "403") {
+		t.Fatalf("expected absolute-URI proxy request to be rejected with 403, got %q", respLine2)
+	}
+
+	// Verify legitimate callback forwarding.
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/oauth/callback?code=secret-code-123&state=ok", fw.ListenAddr()), nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("X-Test-Trace", "cairn-trace-1")
+	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("forward request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "OAuth Login Complete" {
+		t.Fatalf("unexpected forwarded response: status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if gotPath != "/oauth/callback" || gotQuery != "code=secret-code-123&state=ok" || gotHeader != "cairn-trace-1" {
+		t.Fatalf("backend received mismatch: path=%q query=%q header=%q", gotPath, gotQuery, gotHeader)
+	}
+
+	select {
+	case <-fw.CallbackDone():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected CallbackDone to close after grace delay")
+	}
+
+	mu.Lock()
+	fp := forwardedPath
+	mu.Unlock()
+	if fp != "/oauth/callback" {
+		t.Fatalf("expected onForward path /oauth/callback (without query), got %q", fp)
+	}
+}
+
+// TestHeadlessAuthHelperProcess is invoked as a subprocess by TestRunHeadlessAuthEndToEnd and TestRunHeadlessAuthTimeout.
+func TestHeadlessAuthHelperProcess(t *testing.T) {
+	mode := os.Getenv("CAIRN_AUTH_HELPER_MODE")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "oauth_success":
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			os.Exit(2)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		done := make(chan struct{})
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("OK"))
+				close(done)
+			}),
+		}
+		go func() { _ = srv.Serve(ln) }()
+		fmt.Printf("\x1b[36mVisit:\x1b[0m https://claude.ai/oauth/authorize?redirect_uri=http%%3A%%2F%%2F127.0.0.1%%3A%d%%2Fcb\n", port)
+		select {
+		case <-done:
+			time.Sleep(50 * time.Millisecond)
+			_ = srv.Close()
+			os.Exit(0)
+		case <-time.After(5 * time.Second):
+			_ = srv.Close()
+			os.Exit(3)
+		}
+	case "hang":
+		fmt.Println("https://claude.ai/oauth/authorize?client_id=test")
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+}
+
+func TestRunHeadlessAuthEndToEnd(t *testing.T) {
+	var outBuf, errBuf bytes.Buffer
+	var outMu sync.Mutex
+	safeOut := &lockedBuffer{buf: &outBuf, mu: &outMu}
+
+	doneCh := make(chan struct {
+		res *HeadlessAuthResult
+		err error
+	}, 1)
+
+	go func() {
+		res, err := RunHeadlessAuth(context.Background(), HeadlessAuthOptions{
+			Target:             "claude",
+			BindIP:             "127.0.0.1",
+			Timeout:            10 * time.Second,
+			CallbackGraceDelay: 60 * time.Millisecond,
+			PostCallbackWait:   2 * time.Second,
+			HomeDir:            t.TempDir(),
+			Stdout:             safeOut,
+			Stderr:             &errBuf,
+			BuildCommandFn: func(ctx context.Context, target string) (*exec.Cmd, error) {
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHeadlessAuthHelperProcess")
+				cmd.Env = append(os.Environ(), "CAIRN_AUTH_HELPER_MODE=oauth_success")
+				return cmd, nil
+			},
+		})
+		doneCh <- struct {
+			res *HeadlessAuthResult
+			err error
+		}{res: res, err: err}
+	}()
+
+	// Wait until guidance prints the proxy listen address.
+	var proxyAddr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		outMu.Lock()
+		s := outBuf.String()
+		outMu.Unlock()
+		if idx := strings.Index(s, "私网监听地址 : http://"); idx >= 0 {
+			rest := s[idx+len("私网监听地址 : http://"):]
+			if nl := strings.IndexByte(rest, '\n'); nl > 0 {
+				proxyAddr = strings.TrimSpace(rest[:nl])
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if proxyAddr == "" {
+		t.Fatalf("did not observe proxy listen address in stdout: %s (stderr: %s)", outBuf.String(), errBuf.String())
+	}
+
+	// Simulate user browser hitting the private callback forwarder with an OAuth code.
+	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Get("http://" + proxyAddr + "/cb?code=top-secret-oauth-code-999")
+	if err != nil {
+		t.Fatalf("callback GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 from callback forwarder, got %d", resp.StatusCode)
+	}
+
+	outcome := <-doneCh
+	if outcome.err != nil {
+		t.Fatalf("RunHeadlessAuth failed: %v", outcome.err)
+	}
+	if !outcome.res.CallbackForwarded || outcome.res.LocalCallbackPort < 1024 || outcome.res.ProxyListenPort < 1024 {
+		t.Fatalf("unexpected HeadlessAuthResult: %+v", outcome.res)
+	}
+	if strings.Contains(outBuf.String(), "top-secret-oauth-code-999") {
+		t.Fatalf("stdout leaked OAuth code query param: %s", outBuf.String())
+	}
+}
+
+func TestRunHeadlessAuthTimeoutCleansUp(t *testing.T) {
+	var outBuf, errBuf bytes.Buffer
+	_, err := RunHeadlessAuth(context.Background(), HeadlessAuthOptions{
+		Target:  "codex",
+		BindIP:  "127.0.0.1",
+		Timeout: 350 * time.Millisecond,
+		HomeDir: t.TempDir(),
+		Stdout:  &outBuf,
+		Stderr:  &errBuf,
+		BuildCommandFn: func(ctx context.Context, target string) (*exec.Cmd, error) {
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHeadlessAuthHelperProcess")
+			cmd.Env = append(os.Environ(), "CAIRN_AUTH_HELPER_MODE=hang")
+			return cmd, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected timeout error from RunHeadlessAuth")
+	}
+}
+
+type lockedBuffer struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}

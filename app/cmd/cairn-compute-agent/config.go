@@ -31,6 +31,7 @@ type AgentConfig struct {
 	OllamaBaseURL        string                              `json:"ollama_base_url,omitempty"`
 	LMStudioBaseURL      string                              `json:"lm_studio_base_url,omitempty"`
 	CustomEndpoints      []computecore.CustomLocalAIEndpoint `json:"custom_endpoints,omitempty"`
+	MultiIPBinds         []computecore.MultiIPBindRule       `json:"multi_ip_binds,omitempty"`
 }
 
 const (

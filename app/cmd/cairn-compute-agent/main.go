@@ -40,6 +40,8 @@ func runCLI(args []string, stdout, stderr io.Writer) error {
 		return cmdRun(args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(args[1:], stdout)
+	case "auth":
+		return cmdAuth(args[1:], stdout, stderr)
 	case "install-service":
 		return cmdInstallService(args[1:])
 	case "uninstall-service":
@@ -66,6 +68,7 @@ func printUsage(w io.Writer) {
   init               初始化配对并生成 0600 权限配置文件
   run                前台运行算力节点（支持 SIGHUP 热重载引擎、SIGTERM 0秒优雅下线）
   doctor             一键体检（CLI 探测、登录态、绑定安全审计、路由器连通性）
+  auth               无头 OAuth 极简授权（claude | gemini | codex，私网受控回调转发）
   install-service    安装并启用 systemd 常驻服务（自动识别 root 系统级 / 非 root 用户级）
   uninstall-service  停止并彻底卸载 systemd 服务
   version            显示版本号、提交哈希与架构
@@ -273,6 +276,11 @@ func (a *AgentRunner) buildHeartbeatPayload(engines []computecore.ComputeEngineI
 
 // Run starts the agent until ctx is cancelled, sending a synchronous 0-second offline drain on exit.
 func (a *AgentRunner) Run(ctx context.Context, reloadCh <-chan os.Signal) error {
+	if len(a.Config.MultiIPBinds) > 0 {
+		if err := computecore.ValidateMultiIPBindRules(a.Config.MultiIPBinds, computecore.HostInterfaceIPv4Set()); err != nil {
+			return fmt.Errorf("多 IP 源地址绑定安全校验未通过 (Fail-Closed): %w", err)
+		}
+	}
 	engines := a.rescanEngines(ctx)
 	readyCount := 0
 	for _, e := range engines {
@@ -520,6 +528,13 @@ func cmdDoctor(args []string, stdout io.Writer) error {
 			fmt.Fprintf(stdout, "绑定安全   : [SAFE/FAIL-CLOSED] 未检测到私网/组网 IP，将仅启用出站长轮询（不开放入站监听）\n")
 		} else {
 			fmt.Fprintf(stdout, "绑定安全   : [OK] 仅绑定私网/组网地址 %s:%d（严禁 0.0.0.0/公网）\n", bindIP, cfg.GatewayPort)
+		}
+		if len(cfg.MultiIPBinds) > 0 {
+			if vErr := computecore.ValidateMultiIPBindRules(cfg.MultiIPBinds, computecore.HostInterfaceIPv4Set()); vErr != nil {
+				fmt.Fprintf(stdout, "多IP源绑定 : [FAIL] %d 条规则安全校验未通过: %v\n", len(cfg.MultiIPBinds), vErr)
+			} else {
+				fmt.Fprintf(stdout, "多IP源绑定 : [OK] %d 条纯白源地址绑定规则校验通过（仅私网监听 + 本机源 IPv4）\n", len(cfg.MultiIPBinds))
+			}
 		}
 	}
 

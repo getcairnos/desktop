@@ -172,3 +172,23 @@ func TestRenderSystemdUnitHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthSubcommandRejectsInvalidTargetBindAndTimeout(t *testing.T) {
+	var out, errBuf bytes.Buffer
+
+	if err := runCLI([]string{"auth", "bash", "--bind", "127.0.0.1"}, &out, &errBuf); err == nil {
+		t.Fatal("expected auth with non-whitelisted target to fail")
+	}
+	if err := runCLI([]string{"auth", "claude;whoami", "--bind", "127.0.0.1"}, &out, &errBuf); err == nil {
+		t.Fatal("expected auth with shell injection target to fail")
+	}
+	if err := runCLI([]string{"auth", "claude", "--bind", "0.0.0.0"}, &out, &errBuf); err == nil {
+		t.Fatal("expected auth with --bind 0.0.0.0 to fail")
+	}
+	if err := runCLI([]string{"auth", "gemini", "--bind", "8.8.8.8"}, &out, &errBuf); err == nil {
+		t.Fatal("expected auth with public --bind 8.8.8.8 to fail")
+	}
+	if err := runCLI([]string{"auth", "codex", "--bind", "127.0.0.1", "--timeout", "9999"}, &out, &errBuf); err == nil {
+		t.Fatal("expected auth with excessive --timeout to fail")
+	}
+}
