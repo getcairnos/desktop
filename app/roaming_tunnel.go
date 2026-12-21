@@ -41,6 +41,8 @@ const (
 	easyTierTunDevName      = "CairnGateway"
 	easyTierP2PListenerIPv4 = "udp://0.0.0.0:0"
 	easyTierP2PListenerIPv6 = "udp://[::]:0"
+	easyTierCompressionAlgo = "zstd"
+	easyTierTunMTU          = "1360"
 
 	defaultAutoPredownloadCooldown = 10 * time.Minute
 	defaultConnectingDiagThreshold = 10 * time.Second
@@ -436,6 +438,7 @@ func buildEasyTierNoTunArgs(cfg EasyTierRoamingConfig, homeLANIP string, interna
 	for _, p := range resolveEasyTierPeers(cfg.Peers) {
 		args = append(args, "-p", p)
 	}
+	args = append(args, "--compression", easyTierCompressionAlgo)
 	if cfg.EnableKCP {
 		args = append(args, "--enable-kcp-proxy")
 	}
@@ -507,6 +510,7 @@ func buildEasyTierTunArgs(cfg EasyTierRoamingConfig, homeLANIP string, internalF
 	for _, p := range resolveEasyTierPeers(cfg.Peers) {
 		args = append(args, "-p", p)
 	}
+	args = append(args, "--compression", easyTierCompressionAlgo, "--mtu", easyTierTunMTU)
 	if cfg.EnableKCP {
 		args = append(args, "--enable-kcp-proxy")
 	}
@@ -773,6 +777,16 @@ func (m *RoamingTunnelManager) QuickState() RoamingTunnelQuickState {
 		LocalProxyPort:  m.localProxyPort,
 		ProxyListening:  m.proxyLn != nil,
 	}
+}
+
+// IsRoamingTunnelConnected reports whether the roaming tunnel (either full TUN or zero-driver --no-tun)
+// is currently connected to the home router.
+func (m *RoamingTunnelManager) IsRoamingTunnelConnected() bool {
+	st := m.QuickState()
+	if !st.TunnelConnected {
+		return false
+	}
+	return st.TunActive || st.Mode == RoamingTunnelModeEasyTierTun || st.Mode == RoamingTunnelModeTunnel
 }
 
 // ActiveUnifiedEntryURL returns "http://127.0.0.1:<localProxyPort>" when the unified local

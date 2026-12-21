@@ -39,6 +39,7 @@ func TestBuildEasyTierNoTunArgs(t *testing.T) {
 		"--network-name", "cairn-office-mesh",
 		"-p", "wss://38.190.226.177:8443",
 		"-p", "udp://relay2.example.com:11010",
+		"--compression", easyTierCompressionAlgo,
 		"--enable-kcp-proxy",
 		"--port-forward", "tcp://127.0.0.1:28123/192.168.101.1:80",
 	}
@@ -67,6 +68,7 @@ func TestBuildEasyTierNoTunArgs(t *testing.T) {
 		"-l", easyTierP2PListenerIPv6,
 		"-d",
 		"--network-name", "cairn-min",
+		"--compression", easyTierCompressionAlgo,
 		"--port-forward", "tcp://127.0.0.1:29000/10.144.0.1:80",
 	}
 	if !reflect.DeepEqual(gotMin, wantMin) {

@@ -3236,7 +3236,9 @@ func (a *AppController) UpgradeToFullTunnel(ctx context.Context) (RoamingUpgrade
 // LaunchRDPSmart launches Windows Remote Desktop (mstsc.exe) for raw target.
 // When currently connected in zero-driver (--no-tun) roaming mode with local loopback SOCKS5
 // available, it automatically creates a controlled 127.0.0.1 ephemeral TCP-over-SOCKS5 bridge
-// for strict RFC1918 IPv4 targets; on direct LAN or full TUN mode it launches mstsc natively.
+// for strict RFC1918 IPv4 targets and launches mstsc with a low-bandwidth .rdp profile.
+// In full TUN roaming mode it connects directly to the target with the low-bandwidth .rdp profile;
+// on direct LAN it launches mstsc natively via /v:<target>.
 func (a *AppController) LaunchRDPSmart(raw string) (target string, bridged bool, localAddr string, err error) {
 	if a != nil && a.roamingTunnel != nil && a.rdpBridge != nil {
 		if socks5Addr := a.roamingTunnel.ActiveNoTunSocks5Addr(); socks5Addr != "" {
@@ -3248,11 +3250,21 @@ func (a *AppController) LaunchRDPSmart(raw string) (target string, bridged bool,
 			if bErr != nil {
 				return displayTarget, false, "", bErr
 			}
-			if launchErr := launchRDPCmdFn(bridgeAddr); launchErr != nil {
+			if launchErr := launchRoamingRDPCmdFn(bridgeAddr); launchErr != nil {
 				return displayTarget, true, bridgeAddr, launchErr
 			}
 			return displayTarget, true, bridgeAddr, nil
 		}
+	}
+	if a != nil && a.roamingTunnel != nil && a.roamingTunnel.IsRoamingTunnelConnected() {
+		validTarget, valErr := ValidateSafeRDPTarget(raw)
+		if valErr != nil {
+			return "", false, "", valErr
+		}
+		if launchErr := launchRoamingRDPCmdFn(validTarget); launchErr != nil {
+			return validTarget, false, "", launchErr
+		}
+		return validTarget, false, "", nil
 	}
 	nativeTarget, nativeErr := LaunchSafeRDPTarget(raw)
 	return nativeTarget, false, "", nativeErr

@@ -50,6 +50,8 @@ func TestBuildEasyTierTunArgs(t *testing.T) {
 		"--network-name cairn-office-net",
 		"-p tcp://peer1.example.com:11010",
 		"-p udp://peer2.example.com:11010",
+		"--compression zstd",
+		"--mtu 1360",
 		"--enable-kcp-proxy",
 		"--port-forward tcp://127.0.0.1:19123/192.168.101.1:80",
 	}

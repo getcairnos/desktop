@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -66,11 +69,14 @@ var (
 	safeSMBSharePathRegex = regexp.MustCompile(`^[a-zA-Z0-9._-]+(\\[a-zA-Z0-9._-]+)*$`)
 
 	// Testable OS launcher hooks.
-	launchRDPCmdFn = func(target string) error {
+	launchRDPCmdFn = defaultLaunchRDPCmd
+	// launchRoamingRDPCmdFn launches RDP in roaming mode using a temporary low-bandwidth .rdp profile.
+	launchRoamingRDPCmdFn = defaultLaunchRoamingRDPCmd
+	execMSTSCFileFn       = func(rdpFilePath string) error {
 		if runtime.GOOS != "windows" {
 			return fmt.Errorf("一键远程桌面仅支持 Windows 系统")
 		}
-		cmd := exec.Command("mstsc.exe", "/v:"+target)
+		cmd := exec.Command("mstsc.exe", rdpFilePath)
 		if err := cmd.Start(); err != nil {
 			return fmt.Errorf("启动系统远程桌面失败: %w", err)
 		}
@@ -79,6 +85,7 @@ var (
 		}
 		return nil
 	}
+	roamingRDPProfileCleanupDelay = 2 * time.Minute
 	openBrowserServiceFn = func(rawURL string) error {
 		OpenURLInBrowser(rawURL)
 		return nil
@@ -251,6 +258,109 @@ func ValidateSafeRDPTarget(raw string) (string, error) {
 	return validHost, nil
 }
 
+func defaultLaunchRDPCmd(target string) error {
+	if runtime.GOOS != "windows" {
+		return fmt.Errorf("一键远程桌面仅支持 Windows 系统")
+	}
+	cmd := exec.Command("mstsc.exe", "/v:"+target)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动系统远程桌面失败: %w", err)
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
+
+// formatRoamingRDPProfile builds a low-bandwidth Windows .rdp profile for roaming sessions.
+// Target is strictly checked against control/newline/shell characters to prevent directive injection.
+func formatRoamingRDPProfile(target string) (string, error) {
+	t := strings.TrimSpace(target)
+	if t == "" || hasUnsafeShellChars(t) || strings.ContainsAny(t, "\r\n") {
+		return "", fmt.Errorf("远程桌面目标包含非法字符")
+	}
+	lines := []string{
+		"full address:s:" + t,
+		"compression:i:1",
+		"disable wallpaper:i:1",
+		"disable full window drag:i:1",
+		"disable menu anims:i:1",
+		"disable themes:i:1",
+	}
+	return strings.Join(lines, "\r\n") + "\r\n", nil
+}
+
+func cleanupStaleRoamingRDPProfiles(dir string, maxAge time.Duration) {
+	if strings.TrimSpace(dir) == "" || maxAge <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, "cairn-rdp-") || !strings.HasSuffix(name, ".rdp") {
+			continue
+		}
+		if info, infoErr := e.Info(); infoErr == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+func writeRoamingRDPProfile(target string) (string, error) {
+	content, err := formatRoamingRDPProfile(target)
+	if err != nil {
+		return "", err
+	}
+	tmpDir := os.TempDir()
+	cleanupStaleRoamingRDPProfiles(tmpDir, 10*time.Minute)
+
+	f, err := os.CreateTemp(tmpDir, "cairn-rdp-*.rdp")
+	if err != nil {
+		return "", fmt.Errorf("创建临时远程桌面配置文件失败: %w", err)
+	}
+	path := f.Name()
+	_ = f.Chmod(0600)
+	if _, wErr := f.WriteString(content); wErr != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("写入临时远程桌面配置文件失败: %w", wErr)
+	}
+	if cErr := f.Close(); cErr != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("关闭临时远程桌面配置文件失败: %w", cErr)
+	}
+	return path, nil
+}
+
+func defaultLaunchRoamingRDPCmd(target string) error {
+	if runtime.GOOS != "windows" {
+		return fmt.Errorf("一键远程桌面仅支持 Windows 系统")
+	}
+	rdpPath, err := writeRoamingRDPProfile(target)
+	if err != nil {
+		return err
+	}
+	if err := execMSTSCFileFn(rdpPath); err != nil {
+		_ = os.Remove(rdpPath)
+		return err
+	}
+	delay := roamingRDPProfileCleanupDelay
+	if delay <= 0 {
+		delay = 2 * time.Minute
+	}
+	time.AfterFunc(delay, func() {
+		_ = os.Remove(rdpPath)
+	})
+	return nil
+}
+
 // LaunchSafeRDPTarget validates target and launches mstsc.exe /v:<target> safely without a shell.
 func LaunchSafeRDPTarget(raw string) (string, error) {
 	target, err := ValidateSafeRDPTarget(raw)
@@ -372,6 +482,81 @@ func ValidateAndOpenLanService(protocol, rawTarget string) (string, error) {
 	}
 }
 
+func sanitizeHostLANToolURL(raw, baseURL string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || hasUnsafeURLPartChars(s) || strings.ContainsAny(s, "\r\n\t ") {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return s
+	}
+	if strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//") {
+		if baseURL != "" {
+			return baseURL + s
+		}
+		return s
+	}
+	return ""
+}
+
+// parseHostLANInstalledTools parses router GET /api/host/lan-tools installed_tools
+// supporting both the current router array format ([]struct{ID, Installed, EntryPath})
+// and the legacy object format (HostLANInstalledTools).
+func parseHostLANInstalledTools(raw json.RawMessage, routerBaseURL string) (HostLANInstalledTools, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return HostLANInstalledTools{}, nil
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(routerBaseURL), "/")
+
+	switch trimmed[0] {
+	case '[':
+		var items []struct {
+			ID        string `json:"id"`
+			Installed bool   `json:"installed"`
+			EntryPath string `json:"entry_path"`
+		}
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return HostLANInstalledTools{}, err
+		}
+		var out HostLANInstalledTools
+		for _, item := range items {
+			if !item.Installed {
+				continue
+			}
+			entryURL := sanitizeHostLANToolURL(item.EntryPath, baseURL)
+			switch strings.ToLower(strings.TrimSpace(item.ID)) {
+			case "native-wol", "native-wol-hub", "wol":
+				out.Wol = true
+			case "native-quick-drop", "quick-drop", "quick_drop":
+				out.QuickDrop = true
+				if entryURL != "" {
+					out.QuickDropURL = entryURL
+				}
+			case "native-clip-board", "clip-board", "clip_board":
+				out.ClipBoard = true
+				if entryURL != "" {
+					out.ClipBoardURL = entryURL
+				}
+			}
+		}
+		return out, nil
+
+	case '{':
+		var out HostLANInstalledTools
+		if err := json.Unmarshal(trimmed, &out); err != nil {
+			return HostLANInstalledTools{}, err
+		}
+		out.QuickDropURL = sanitizeHostLANToolURL(out.QuickDropURL, baseURL)
+		out.ClipBoardURL = sanitizeHostLANToolURL(out.ClipBoardURL, baseURL)
+		return out, nil
+
+	default:
+		return HostLANInstalledTools{}, fmt.Errorf("unexpected installed_tools JSON token")
+	}
+}
+
 func (a *AppController) FetchHostLANTools(ctx context.Context) HostLANToolsResponse {
 	a.mu.RLock()
 	var creds *PairingCache
@@ -407,9 +592,20 @@ func (a *AppController) FetchHostLANTools(ctx context.Context) HostLANToolsRespo
 	var parsed struct {
 		Devices        []HostLANToolsDevice  `json:"devices"`
 		QuickServices  []HostLANQuickService `json:"quick_services"`
-		InstalledTools HostLANInstalledTools `json:"installed_tools"`
+		InstalledTools json.RawMessage       `json:"installed_tools"`
 	}
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return HostLANToolsResponse{
+			OK:            false,
+			Devices:       []HostLANToolsDevice{},
+			QuickServices: []HostLANQuickService{},
+			Role:          creds.EffectiveRole(),
+			CanWrite:      creds.EffectiveCanWrite(),
+			Error:         fmt.Sprintf("解析局域网工具数据失败：%v", err),
+		}
+	}
+	installedTools, err := parseHostLANInstalledTools(parsed.InstalledTools, rc.baseURL())
+	if err != nil {
 		return HostLANToolsResponse{
 			OK:            false,
 			Devices:       []HostLANToolsDevice{},
@@ -430,7 +626,7 @@ func (a *AppController) FetchHostLANTools(ctx context.Context) HostLANToolsRespo
 		OK:             true,
 		Devices:        parsed.Devices,
 		QuickServices:  parsed.QuickServices,
-		InstalledTools: parsed.InstalledTools,
+		InstalledTools: installedTools,
 		Role:           creds.EffectiveRole(),
 		CanWrite:       creds.EffectiveCanWrite(),
 	}

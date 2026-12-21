@@ -301,11 +301,20 @@ func TestV186RDPSocks5BridgeEndToEndAndIdleReclaim(t *testing.T) {
 
 func TestV186HandleToolsRDPBridgedVsNative(t *testing.T) {
 	origLaunch := launchRDPCmdFn
-	defer func() { launchRDPCmdFn = origLaunch }()
+	origRoamingLaunch := launchRoamingRDPCmdFn
+	defer func() {
+		launchRDPCmdFn = origLaunch
+		launchRoamingRDPCmdFn = origRoamingLaunch
+	}()
 
 	var launchedTarget string
+	var launchedRoamingTarget string
 	launchRDPCmdFn = func(target string) error {
 		launchedTarget = target
+		return nil
+	}
+	launchRoamingRDPCmdFn = func(target string) error {
+		launchedRoamingTarget = target
 		return nil
 	}
 
@@ -320,11 +329,11 @@ func TestV186HandleToolsRDPBridgedVsNative(t *testing.T) {
 	if rec1.Code != http.StatusOK {
 		t.Fatalf("expected 200 on direct LAN RDP, got %d: %s", rec1.Code, rec1.Body.String())
 	}
-	if launchedTarget != "192.168.101.50" {
-		t.Fatalf("expected native target 192.168.101.50, got %q", launchedTarget)
+	if launchedTarget != "192.168.101.50" || launchedRoamingTarget != "" {
+		t.Fatalf("expected native target 192.168.101.50 (no roaming profile), got native=%q roaming=%q", launchedTarget, launchedRoamingTarget)
 	}
 
-	// 2. Simulate connected --no-tun roaming mode with loopback SOCKS5 port -> bridged 127.0.0.1:<ephemeral>
+	// 2. Simulate connected --no-tun roaming mode with loopback SOCKS5 port -> bridged 127.0.0.1:<ephemeral> with roaming profile
 	app.roamingTunnel.mu.Lock()
 	app.roamingTunnel.tunnelRunning = true
 	app.roamingTunnel.tunnelConnected = true
@@ -346,11 +355,29 @@ func TestV186HandleToolsRDPBridgedVsNative(t *testing.T) {
 	if bridged, _ := body2["bridged"].(bool); !bridged {
 		t.Fatalf("expected bridged=true in --no-tun mode, got %+v", body2)
 	}
-	if !strings.HasPrefix(launchedTarget, "127.0.0.1:") {
-		t.Fatalf("expected mstsc launched against 127.0.0.1:<ephemeral>, got %q", launchedTarget)
+	if !strings.HasPrefix(launchedRoamingTarget, "127.0.0.1:") {
+		t.Fatalf("expected roaming mstsc launched against 127.0.0.1:<ephemeral>, got %q", launchedRoamingTarget)
 	}
 
-	// 3. Stopping tunnel must close all RDP bridges
+	// 3. Simulate full TUN roaming mode -> direct target with roaming low-bandwidth profile
+	launchedRoamingTarget = ""
+	app.roamingTunnel.mu.Lock()
+	app.roamingTunnel.tunActive = true
+	app.roamingTunnel.activeMode = RoamingTunnelModeEasyTierTun
+	app.roamingTunnel.tunnelSocks5Port = 0
+	app.roamingTunnel.mu.Unlock()
+
+	req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18618/api/tools/rdp", strings.NewReader(`{"target":"192.168.101.50"}`))
+	rec3 := httptest.NewRecorder()
+	wp.handleToolsRDP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200 on full TUN roaming RDP, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+	if launchedRoamingTarget != "192.168.101.50" {
+		t.Fatalf("expected full TUN roaming RDP profile for 192.168.101.50, got %q", launchedRoamingTarget)
+	}
+
+	// 4. Stopping tunnel must close all RDP bridges
 	app.roamingTunnel.stopEasyTierTunnel()
 	if app.rdpBridge.ActiveBridgeCount() != 0 {
 		t.Fatalf("expected RDP bridges closed on tunnel stop, got %d", app.rdpBridge.ActiveBridgeCount())

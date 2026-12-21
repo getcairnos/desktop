@@ -315,7 +315,7 @@ func ParseRouterRoamingProfile(raw map[string]any, fallbackIP string, fallbackPo
 		etRaw = sub
 	}
 	if etRaw != nil {
-		etCfg := &EasyTierRoamingConfig{}
+		etCfg := &EasyTierRoamingConfig{EnableKCP: true}
 		if prof.EasyTierRoaming != nil {
 			etCfg = prof.EasyTierRoaming.clone(false)
 		}
@@ -361,6 +361,8 @@ func ParseRouterRoamingProfile(raw map[string]any, fallbackIP string, fallbackPo
 		}
 		if b, ok := mapBool(etRaw, "enable_kcp"); ok {
 			etCfg.EnableKCP = b
+		} else {
+			etCfg.EnableKCP = true
 		}
 		if v := firstString(etRaw, "router_mesh_ip", "mesh_tunnel_ip", "virtual_ip"); v != "" {
 			etCfg.RouterMeshIP = v

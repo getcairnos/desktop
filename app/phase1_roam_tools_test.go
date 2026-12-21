@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -655,5 +656,201 @@ func TestPhase1NotifyAdminConcurrentCooldownAndCategorySanitization(t *testing.T
 	}
 	if cat, _ := gotCat.Load().(string); cat != "route_fluctuation" {
 		t.Fatalf("expected invalid category normalized to route_fluctuation, got %q", cat)
+	}
+}
+
+func TestFetchHostLANToolsInstalledToolsArrayAndLegacyObject(t *testing.T) {
+	// 1. Router array format ([]struct{ID, Installed, EntryPath})
+	arraySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/host/lan-tools" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":             true,
+			"devices":        []any{},
+			"quick_services": []any{},
+			"installed_tools": []map[string]any{
+				{"id": "native-wol", "installed": true, "entry_path": "/api/plugins/native-wol/ui/"},
+				{"id": "native-quick-drop", "installed": true, "entry_path": "/api/plugins/native-quick-drop/ui/"},
+				{"id": "native-clip-board", "installed": false, "entry_path": "/api/plugins/native-clip-board/ui/"},
+			},
+		})
+	}))
+	defer arraySrv.Close()
+
+	app := NewAppController("192.168.101.1", 80)
+	app.settingsPath = filepath.Join(t.TempDir(), "settings.json")
+	defer app.Shutdown()
+
+	app.mu.Lock()
+	app.creds = &PairingCache{
+		RouterIP:   "192.168.101.1",
+		RouterPort: 80,
+		McpToken:   "tok-array-1",
+		BusURL:     arraySrv.URL + "/api/host-bus",
+		Role:       "admin",
+	}
+	app.mu.Unlock()
+
+	res := app.FetchHostLANTools(context.Background())
+	if !res.OK {
+		t.Fatalf("FetchHostLANTools array format failed: %+v", res)
+	}
+	if !res.InstalledTools.Wol || !res.InstalledTools.QuickDrop || res.InstalledTools.ClipBoard {
+		t.Fatalf("unexpected installed_tools flags: %+v", res.InstalledTools)
+	}
+	wantQuickDropURL := arraySrv.URL + "/api/plugins/native-quick-drop/ui/"
+	if res.InstalledTools.QuickDropURL != wantQuickDropURL || res.InstalledTools.ClipBoardURL != "" {
+		t.Fatalf("unexpected installed_tools URLs: got %+v, want quick_drop_url=%q", res.InstalledTools, wantQuickDropURL)
+	}
+
+	// 2. Direct parser checks: legacy object, null/empty, and invalid JSON token
+	legacy, err := parseHostLANInstalledTools(json.RawMessage(`{"wol":true,"quick_drop":false,"clip_board":true,"clip_board_url":"http://192.168.101.1/plugins/clip"}`), "http://192.168.101.1")
+	if err != nil || !legacy.Wol || legacy.QuickDrop || !legacy.ClipBoard || legacy.ClipBoardURL != "http://192.168.101.1/plugins/clip" {
+		t.Fatalf("unexpected legacy parse result: %+v err=%v", legacy, err)
+	}
+	empty, err := parseHostLANInstalledTools(json.RawMessage(`null`), "http://192.168.101.1")
+	if err != nil || empty.Wol || empty.QuickDrop || empty.ClipBoard {
+		t.Fatalf("unexpected null parse result: %+v err=%v", empty, err)
+	}
+	if _, err := parseHostLANInstalledTools(json.RawMessage(`"invalid"`), "http://192.168.101.1"); err == nil {
+		t.Fatalf("expected error for invalid installed_tools JSON type")
+	}
+
+	// 3. URL sanitization: block javascript:, protocol-relative //evil.com, and bare relative paths in both formats
+	unsafeArr, err := parseHostLANInstalledTools(json.RawMessage(`[
+		{"id":"native-quick-drop","installed":true,"entry_path":"javascript:alert(1)"},
+		{"id":"native-clip-board","installed":true,"entry_path":"//evil.com/phish"}
+	]`), "http://192.168.101.1")
+	if err != nil || unsafeArr.QuickDropURL != "" || unsafeArr.ClipBoardURL != "" {
+		t.Fatalf("expected unsafe array entry_path URLs to be stripped, got %+v err=%v", unsafeArr, err)
+	}
+	unsafeBare, err := parseHostLANInstalledTools(json.RawMessage(`[
+		{"id":"native-quick-drop","installed":true,"entry_path":"api/plugins/foo"}
+	]`), "http://192.168.101.1")
+	if err != nil || unsafeBare.QuickDropURL != "" {
+		t.Fatalf("expected bare relative entry_path to be stripped, got %+v err=%v", unsafeBare, err)
+	}
+	unsafeLegacy, err := parseHostLANInstalledTools(json.RawMessage(`{
+		"quick_drop":true,"quick_drop_url":"javascript:alert(1)",
+		"clip_board":true,"clip_board_url":"//evil.com/x"
+	}`), "http://192.168.101.1")
+	if err != nil || unsafeLegacy.QuickDropURL != "" || unsafeLegacy.ClipBoardURL != "" {
+		t.Fatalf("expected unsafe legacy URLs to be stripped, got %+v err=%v", unsafeLegacy, err)
+	}
+}
+
+func TestParseRouterRoamingProfileEnableKCPDefaultOnLegacyUpgrade(t *testing.T) {
+	prev := &RoamingHomeProfile{
+		GatewayID: "gw-1",
+		EasyTierRoaming: &EasyTierRoamingConfig{
+			Enabled:     true,
+			NetworkName: "cairn-net",
+			EnableKCP:   false,
+		},
+	}
+
+	// 1. Router payload omits enable_kcp -> defaults to true even when prev had EnableKCP=false
+	payloadOmit := map[string]any{
+		"gateway_id": "gw-1",
+		"mesh_home_access": map[string]any{
+			"easytier_roaming": map[string]any{
+				"enabled":      true,
+				"network_name": "cairn-net",
+			},
+		},
+	}
+	gotDefault := ParseRouterRoamingProfile(payloadOmit, "192.168.101.1", 80, prev)
+	if gotDefault.EasyTierRoaming == nil || !gotDefault.EasyTierRoaming.EnableKCP {
+		t.Fatalf("expected EnableKCP=true when router omits enable_kcp on legacy upgrade, got %+v", gotDefault.EasyTierRoaming)
+	}
+
+	// 2. Router payload explicitly sets enable_kcp: false -> respected as false
+	payloadFalse := map[string]any{
+		"gateway_id": "gw-1",
+		"mesh_home_access": map[string]any{
+			"easytier_roaming": map[string]any{
+				"enabled":      true,
+				"network_name": "cairn-net",
+				"enable_kcp":   false,
+			},
+		},
+	}
+	gotFalse := ParseRouterRoamingProfile(payloadFalse, "192.168.101.1", 80, prev)
+	if gotFalse.EasyTierRoaming == nil || gotFalse.EasyTierRoaming.EnableKCP {
+		t.Fatalf("expected EnableKCP=false when router explicitly disables it, got %+v", gotFalse.EasyTierRoaming)
+	}
+}
+
+func TestRoamingRDPProfileGenerationEscapingAndCleanup(t *testing.T) {
+	// 1. Valid profile contains all low-bandwidth optimizations and CRLF line endings
+	profile, err := formatRoamingRDPProfile("127.0.0.1:54321")
+	if err != nil {
+		t.Fatalf("formatRoamingRDPProfile failed: %v", err)
+	}
+	for _, want := range []string{
+		"full address:s:127.0.0.1:54321\r\n",
+		"compression:i:1\r\n",
+		"disable wallpaper:i:1\r\n",
+		"disable full window drag:i:1\r\n",
+		"disable menu anims:i:1\r\n",
+		"disable themes:i:1\r\n",
+	} {
+		if !strings.Contains(profile, want) {
+			t.Fatalf("roaming .rdp profile missing %q:\n%s", want, profile)
+		}
+	}
+
+	// 2. Reject CRLF/directive injection and shell metacharacters
+	for _, bad := range []string{
+		"",
+		"192.168.101.50\r\nalternate shell:s:calc.exe",
+		"192.168.101.50\ncompression:i:0",
+		"192.168.101.50 & calc.exe",
+	} {
+		if _, err := formatRoamingRDPProfile(bad); err == nil {
+			t.Fatalf("expected formatRoamingRDPProfile to reject %q", bad)
+		}
+	}
+
+	// 3. End-to-end defaultLaunchRoamingRDPCmd writes temp .rdp, passes path to execMSTSCFileFn, and cleans up
+	origExec := execMSTSCFileFn
+	origDelay := roamingRDPProfileCleanupDelay
+	defer func() {
+		execMSTSCFileFn = origExec
+		roamingRDPProfileCleanupDelay = origDelay
+	}()
+
+	roamingRDPProfileCleanupDelay = 50 * time.Millisecond
+	var capturedPath string
+	var capturedBody string
+	execMSTSCFileFn = func(rdpFilePath string) error {
+		capturedPath = rdpFilePath
+		raw, rErr := os.ReadFile(rdpFilePath)
+		if rErr != nil {
+			return rErr
+		}
+		capturedBody = string(raw)
+		return nil
+	}
+
+	if err := defaultLaunchRoamingRDPCmd("192.168.101.88:3389"); err != nil {
+		t.Fatalf("defaultLaunchRoamingRDPCmd failed: %v", err)
+	}
+	if !strings.HasSuffix(capturedPath, ".rdp") || !strings.Contains(capturedBody, "full address:s:192.168.101.88:3389\r\n") {
+		t.Fatalf("unexpected captured .rdp file: path=%q body=%q", capturedPath, capturedBody)
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(capturedPath); os.IsNotExist(statErr) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, statErr := os.Stat(capturedPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected temp .rdp profile %q to be cleaned up", capturedPath)
 	}
 }
