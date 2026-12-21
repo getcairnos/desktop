@@ -67,10 +67,13 @@ $VerTag     = "v$AppVersion"
 $VerDisplay = "$VerTag ($BuildTag)"
 $ZipName    = "CairnHelper-$VerTag-windows-amd64.zip"
 $ZipPath    = Join-Path $DistDir $ZipName
-$SetupName  = "CairnHelper-Setup-$VerTag-windows-amd64.exe"
-$SetupPath  = Join-Path $DistDir $SetupName
-$DownloadURL = "https://github.com/$GitHubRepo/releases/download/$VerTag/$ZipName"
-$SetupDownloadURL = "https://github.com/$GitHubRepo/releases/download/$VerTag/$SetupName"
+$SetupName       = "CairnHelper-Setup-$VerTag-windows-amd64.exe"
+$SetupPath       = Join-Path $DistDir $SetupName
+$SetupLatestName = "CairnHelper-Setup-latest-windows-amd64.exe"
+$SetupLatestPath = Join-Path $DistDir $SetupLatestName
+$DownloadURL            = "https://github.com/$GitHubRepo/releases/download/$VerTag/$ZipName"
+$SetupDownloadURL       = "https://github.com/$GitHubRepo/releases/download/$VerTag/$SetupName"
+$SetupLatestDownloadURL = "https://github.com/$GitHubRepo/releases/latest/download/$SetupLatestName"
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host " CairnHelper Pure-White Release Pipeline | $VerDisplay" -ForegroundColor Cyan
@@ -260,6 +263,13 @@ if ($LASTEXITCODE -ne 0 -or ($setupVerOut -notlike "*$VerTag*")) {
 $setupHash = (Get-FileHash -Path $SetupPath -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host ("  -> 已生成单文件安装器: {0} ({1:N0} 字节, SHA256={2}, --version='{3}')" -f $SetupName, $setupInfo.Length, $setupHash, $setupVerOut) -ForegroundColor Green
 
+Copy-Item -Path $SetupPath -Destination $SetupLatestPath -Force
+$setupLatestHash = (Get-FileHash -Path $SetupLatestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($setupLatestHash -ne $setupHash) {
+    Fail "永久固定名安装器校验不一致 ($SetupLatestName=$setupLatestHash != $SetupName=$setupHash)"
+}
+Write-Host ("  -> 已生成永久固定名安装器副本: {0} (SHA256={1})" -f $SetupLatestName, $setupLatestHash) -ForegroundColor Green
+
 # ------------------------------------------------------------------
 # [4/5] Package Zip, SHA-256 & Standard latest.json
 # ------------------------------------------------------------------
@@ -295,37 +305,39 @@ $zipHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant
 $updatedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 
 # Write SHA256SUMS.txt
-$sumsText = "$zipHash  $ZipName`n$setupHash  $SetupName`n$exeHash  CairnHelper.exe`n"
+$sumsText = "$zipHash  $ZipName`n$setupHash  $SetupName`n$setupLatestHash  $SetupLatestName`n$exeHash  CairnHelper.exe`n"
 [System.IO.File]::WriteAllText($SumsPath, $sumsText, $utf8NoBom)
 
 # Write latest.json aligned 100% with app/self_update.go RouterHelperMeta semantics:
 #   sha256 / size_bytes describe CairnHelper.exe (for binary self-update verification),
 #   while zip_* fields describe the downloadable release archive.
 $manifestObj = [ordered]@{
-    ok                 = $true
-    available          = $true
-    filename           = "CairnHelper.exe"
-    version            = $VerTag
-    version_display    = $VerDisplay
-    sha256             = $exeHash
-    size_bytes         = [int64]$exeInfo.Length
-    zip_filename       = $ZipName
-    zip_sha256         = $zipHash
-    zip_size_bytes     = [int64]$zipInfo.Length
-    zip_download_url   = $DownloadURL
-    setup_filename     = $SetupName
-    setup_sha256       = $setupHash
-    setup_size_bytes   = [int64]$setupInfo.Length
-    setup_download_url = $SetupDownloadURL
-    updated_at         = $updatedAt
-    download_url       = $DownloadURL
+    ok                        = $true
+    available                 = $true
+    filename                  = "CairnHelper.exe"
+    version                   = $VerTag
+    version_display           = $VerDisplay
+    sha256                    = $exeHash
+    size_bytes                = [int64]$exeInfo.Length
+    zip_filename              = $ZipName
+    zip_sha256                = $zipHash
+    zip_size_bytes            = [int64]$zipInfo.Length
+    zip_download_url          = $DownloadURL
+    setup_filename            = $SetupName
+    setup_sha256              = $setupHash
+    setup_size_bytes          = [int64]$setupInfo.Length
+    setup_download_url        = $SetupDownloadURL
+    setup_latest_filename     = $SetupLatestName
+    setup_latest_download_url = $SetupLatestDownloadURL
+    updated_at                = $updatedAt
+    download_url              = $DownloadURL
 }
 $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
 [System.IO.File]::WriteAllText($LatestJson, $manifestJson, $utf8NoBom)
 
 # Self-verify latest.json contract
 $parsed = Get-Content -Path $LatestJson -Raw -Encoding UTF8 | ConvertFrom-Json
-if (-not $parsed.ok -or -not $parsed.available -or $parsed.version -ne $VerTag -or $parsed.sha256 -ne $exeHash -or $parsed.size_bytes -ne [int64]$exeInfo.Length -or $parsed.zip_sha256 -ne $zipHash -or $parsed.zip_size_bytes -ne [int64]$zipInfo.Length -or $parsed.zip_filename -ne $ZipName -or $parsed.zip_download_url -ne $DownloadURL -or $parsed.download_url -ne $DownloadURL) {
+if (-not $parsed.ok -or -not $parsed.available -or $parsed.version -ne $VerTag -or $parsed.sha256 -ne $exeHash -or $parsed.size_bytes -ne [int64]$exeInfo.Length -or $parsed.zip_sha256 -ne $zipHash -or $parsed.zip_size_bytes -ne [int64]$zipInfo.Length -or $parsed.zip_filename -ne $ZipName -or $parsed.zip_download_url -ne $DownloadURL -or $parsed.setup_filename -ne $SetupName -or $parsed.setup_sha256 -ne $setupHash -or $parsed.setup_size_bytes -ne [int64]$setupInfo.Length -or $parsed.setup_download_url -ne $SetupDownloadURL -or $parsed.setup_latest_filename -ne $SetupLatestName -or $parsed.setup_latest_download_url -ne $SetupLatestDownloadURL -or $parsed.download_url -ne $DownloadURL) {
     Fail "latest.json 契约校验失败"
 }
 
@@ -346,8 +358,8 @@ if (-not $ghCmd) {
 }
 
 Write-Host "`n[5/5] 发布至 GitHub Release ($GitHubRepo / $VerTag)..." -ForegroundColor Yellow
-$releaseNotes = "CairnHelper $VerDisplay pure-white Windows amd64 release.`n`n- SHA-256 ($ZipName): $zipHash`n- SHA-256 ($SetupName): $setupHash`n- SHA-256 (CairnHelper.exe): $exeHash"
-& $ghCmd.Source release create $VerTag $ZipPath $SetupPath $LatestJson $SumsPath --repo $GitHubRepo --title "CairnHelper $VerTag" --notes $releaseNotes
+$releaseNotes = "CairnHelper $VerDisplay pure-white Windows amd64 release.`n`n- SHA-256 ($ZipName): $zipHash`n- SHA-256 ($SetupName): $setupHash`n- SHA-256 ($SetupLatestName): $setupLatestHash`n- SHA-256 (CairnHelper.exe): $exeHash"
+& $ghCmd.Source release create $VerTag $ZipPath $SetupPath $SetupLatestPath $LatestJson $SumsPath --repo $GitHubRepo --title "CairnHelper $VerTag" --notes $releaseNotes
 if ($LASTEXITCODE -ne 0) {
     Fail "gh release create 失败 (exit=$LASTEXITCODE)"
 }

@@ -69,18 +69,21 @@ jobs:
           $verDisplay = "$verTag ($buildTag)"
           $zipName = "CairnHelper-$verTag-windows-amd64.zip"
           $setupName = "CairnHelper-Setup-$verTag-windows-amd64.exe"
+          $setupLatestName = "CairnHelper-Setup-latest-windows-amd64.exe"
 
-          Write-Host "Release Tag:     $verTag"
-          Write-Host "Build Tag:       $buildTag"
-          Write-Host "Version Display: $verDisplay"
-          Write-Host "Archive Name:    $zipName"
-          Write-Host "Installer Name:  $setupName"
+          Write-Host "Release Tag:      $verTag"
+          Write-Host "Build Tag:        $buildTag"
+          Write-Host "Version Display:  $verDisplay"
+          Write-Host "Archive Name:     $zipName"
+          Write-Host "Installer Name:   $setupName"
+          Write-Host "Latest Installer: $setupLatestName"
 
           "ver_tag=$verTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "build_tag=$buildTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "ver_display=$verDisplay" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "setup_name=$setupName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_latest_name=$setupLatestName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Run go vet and unit tests
         working-directory: app
@@ -256,17 +259,23 @@ jobs:
           $verDisplay = "${{ steps.meta.outputs.ver_display }}"
           $zipName = "${{ steps.meta.outputs.zip_name }}"
           $setupName = "${{ steps.meta.outputs.setup_name }}"
+          $setupLatestName = "${{ steps.meta.outputs.setup_latest_name }}"
           $repo = "${{ github.repository }}"
           $downloadURL = "https://github.com/$repo/releases/download/$verTag/$zipName"
           $setupDownloadURL = "https://github.com/$repo/releases/download/$verTag/$setupName"
+          $setupLatestDownloadURL = "https://github.com/$repo/releases/latest/download/$setupLatestName"
 
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           $exePath = "dist/CairnHelper.exe"
           $verPath = "dist/CairnHelper.version"
           $zipPath = "dist/$zipName"
           $setupPath = "dist/$setupName"
+          $setupLatestPath = "dist/$setupLatestName"
           $sumsPath = "dist/SHA256SUMS.txt"
           $latestJsonPath = "dist/latest.json"
+
+          # Duplicate the final (potentially SignPath-signed) installer under the permanent unversioned filename
+          Copy-Item -Path $setupPath -Destination $setupLatestPath -Force
 
           [System.IO.File]::WriteAllText($verPath, $verDisplay, $utf8NoBom)
 
@@ -294,6 +303,10 @@ jobs:
           $exeHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $setupHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupLatestHash = (Get-FileHash -Path $setupLatestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($setupLatestHash -ne $setupHash) {
+            throw "SHA-256 mismatch between $setupName ($setupHash) and $setupLatestName ($setupLatestHash)"
+          }
           $updatedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 
           $agentLinuxAmd64Hash = (Get-FileHash -Path "dist/cairn-compute-agent-linux-amd64" -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -301,27 +314,29 @@ jobs:
           $agentDarwinArm64Hash = (Get-FileHash -Path "dist/cairn-compute-agent-darwin-arm64" -Algorithm SHA256).Hash.ToLowerInvariant()
           $installShHash = (Get-FileHash -Path "dist/install-compute-agent.sh" -Algorithm SHA256).Hash.ToLowerInvariant()
 
-          $sumsText = "$zipHash  $zipName`n$setupHash  $setupName`n$exeHash  CairnHelper.exe`n$agentLinuxAmd64Hash  cairn-compute-agent-linux-amd64`n$agentLinuxArm64Hash  cairn-compute-agent-linux-arm64`n$agentDarwinArm64Hash  cairn-compute-agent-darwin-arm64`n$installShHash  install-compute-agent.sh`n"
+          $sumsText = "$zipHash  $zipName`n$setupHash  $setupName`n$setupLatestHash  $setupLatestName`n$exeHash  CairnHelper.exe`n$agentLinuxAmd64Hash  cairn-compute-agent-linux-amd64`n$agentLinuxArm64Hash  cairn-compute-agent-linux-arm64`n$agentDarwinArm64Hash  cairn-compute-agent-darwin-arm64`n$installShHash  install-compute-agent.sh`n"
           [System.IO.File]::WriteAllText($sumsPath, $sumsText, $utf8NoBom)
 
           $manifestObj = [ordered]@{
-            ok                 = $true
-            available          = $true
-            filename           = "CairnHelper.exe"
-            version            = $verTag
-            version_display    = $verDisplay
-            sha256             = $exeHash
-            size_bytes         = [int64]$exeInfo.Length
-            zip_filename       = $zipName
-            zip_sha256         = $zipHash
-            zip_size_bytes     = [int64]$zipInfo.Length
-            zip_download_url   = $downloadURL
-            setup_filename     = $setupName
-            setup_sha256       = $setupHash
-            setup_size_bytes   = [int64]$setupInfo.Length
-            setup_download_url = $setupDownloadURL
-            updated_at         = $updatedAt
-            download_url       = $downloadURL
+            ok                        = $true
+            available                 = $true
+            filename                  = "CairnHelper.exe"
+            version                   = $verTag
+            version_display           = $verDisplay
+            sha256                    = $exeHash
+            size_bytes                = [int64]$exeInfo.Length
+            zip_filename              = $zipName
+            zip_sha256                = $zipHash
+            zip_size_bytes            = [int64]$zipInfo.Length
+            zip_download_url          = $downloadURL
+            setup_filename            = $setupName
+            setup_sha256              = $setupHash
+            setup_size_bytes          = [int64]$setupInfo.Length
+            setup_download_url        = $setupDownloadURL
+            setup_latest_filename     = $setupLatestName
+            setup_latest_download_url = $setupLatestDownloadURL
+            updated_at                = $updatedAt
+            download_url              = $downloadURL
           }
           $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
           [System.IO.File]::WriteAllText($latestJsonPath, $manifestJson, $utf8NoBom)
@@ -339,6 +354,7 @@ jobs:
             CairnHelper ${{ steps.meta.outputs.ver_display }} Windows x86_64 release.
 
             - **Single-File Installer (`${{ steps.meta.outputs.setup_name }}`, zero-UAC)**: SHA-256 `${{ steps.package.outputs.setup_sha256 }}`
+            - **Permanent Latest Installer (`${{ steps.meta.outputs.setup_latest_name }}`)**: SHA-256 `${{ steps.package.outputs.setup_sha256 }}`
             - **Portable Archive (`${{ steps.meta.outputs.zip_name }}`)**: SHA-256 `${{ steps.package.outputs.zip_sha256 }}`
             - **Binary (`CairnHelper.exe`)**: SHA-256 `${{ steps.package.outputs.exe_sha256 }}`
             - **Code Signing**: ${{ steps.check_signpath.outputs.enabled == 'true' && 'Signed via SignPath.io (SignPath Foundation)' || 'Unsigned build (SignPath not configured)' }}
@@ -347,6 +363,7 @@ jobs:
           files: |
             dist/${{ steps.meta.outputs.zip_name }}
             dist/${{ steps.meta.outputs.setup_name }}
+            dist/${{ steps.meta.outputs.setup_latest_name }}
             dist/cairn-compute-agent-linux-amd64
             dist/cairn-compute-agent-linux-arm64
             dist/cairn-compute-agent-darwin-arm64
