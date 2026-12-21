@@ -13,6 +13,7 @@
 #>
 param(
     [switch]$DryRun,
+    [switch]$ComplianceOnly,
     [switch]$RegenerateRsrc,
     [string]$BuildTag = "",
     [string]$GitHubRepo = "getcairnos/desktop"
@@ -131,6 +132,11 @@ if ($violations.Count -gt 0) {
 }
 Write-Host ("  -> 纯白合规扫描通过：共检查 {0} 个源码与文档文件，0 违规。" -f $scanTargets.Count) -ForegroundColor Green
 
+if ($ComplianceOnly) {
+    Write-Host "`n[ComplianceOnly] 纯白合规扫描已通过，跳过构建与打包。" -ForegroundColor Green
+    exit 0
+}
+
 # ------------------------------------------------------------------
 # [2/5] Quality Gate: go vet & go test
 # ------------------------------------------------------------------
@@ -214,16 +220,35 @@ $exeHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant
 Write-Host ("  -> 已生成 CairnHelper.exe ({0:N0} 字节, SHA256={1}, --version='{2}')" -f $exeInfo.Length, $exeHash, $verOut) -ForegroundColor Green
 
 # Build zero-UAC single-file installer CairnHelper-Setup-v<Ver>-windows-amd64.exe
-Write-Host "`n[3.5/5] 确定性编译无 UAC 单文件安装器 $SetupName..." -ForegroundColor Yellow
+Write-Host "`n[3.5/5] 确定性编译无 UAC 单文件安装器 $SetupName (含完整零驱动漫游引擎)..." -ForegroundColor Yellow
 $SetupDir        = Join-Path $AppDir "cmd\setup"
 $SetupPayloadDir = Join-Path $SetupDir "payload"
-$SetupPayloadExe = Join-Path $SetupPayloadDir "CairnHelper.exe"
 $SetupSysoPath   = Join-Path $SetupDir "rsrc_windows_amd64.syso"
+
+$EngineFiles = @(
+    (Join-Path $DistDir "easytier-core.exe"),
+    (Join-Path $DistDir "Packet.dll"),
+    (Join-Path $DistDir "wintun.dll")
+)
+foreach ($ef in $EngineFiles) {
+    if (-not (Test-Path $ef)) {
+        Fail "缺少漫游引擎组件，无法构建完整安装器与绿色包: $ef"
+    }
+}
+$SetupPayloadFiles = @(
+    (Join-Path $SetupPayloadDir "CairnHelper.exe"),
+    (Join-Path $SetupPayloadDir "easytier-core.exe"),
+    (Join-Path $SetupPayloadDir "Packet.dll"),
+    (Join-Path $SetupPayloadDir "wintun.dll")
+)
 
 Push-Location $AppDir
 try {
     New-Item -ItemType Directory -Path $SetupPayloadDir -Force | Out-Null
-    Copy-Item -Path $ExePath -Destination $SetupPayloadExe -Force
+    Copy-Item -Path $ExePath -Destination (Join-Path $SetupPayloadDir "CairnHelper.exe") -Force
+    foreach ($ef in $EngineFiles) {
+        Copy-Item -Path $ef -Destination (Join-Path $SetupPayloadDir (Split-Path -Leaf $ef)) -Force
+    }
     & $GoExe run ./tools/genrsrc -out cmd/setup/rsrc_windows_amd64.syso -ico assets/cairn.ico -manifest assets/CairnHelper.manifest
     if ($LASTEXITCODE -ne 0) {
         Fail "genrsrc 生成安装器 PE 资源失败 (exit=$LASTEXITCODE)"
@@ -248,13 +273,16 @@ try {
     }
 } finally {
     Pop-Location
-    if (Test-Path $SetupPayloadExe) { Remove-Item -Path $SetupPayloadExe -Force -ErrorAction SilentlyContinue }
+    foreach ($pf in $SetupPayloadFiles) {
+        if (Test-Path $pf) { Remove-Item -Path $pf -Force -ErrorAction SilentlyContinue }
+    }
     if (Test-Path $SetupSysoPath) { Remove-Item -Path $SetupSysoPath -Force -ErrorAction SilentlyContinue }
 }
 
 $setupInfo = Get-Item $SetupPath
-if ($setupInfo.Length -lt $exeInfo.Length) {
-    Fail "安装器体积异常 ($($setupInfo.Length) < $($exeInfo.Length))"
+$minExpectedSetupSize = $exeInfo.Length + (Get-Item (Join-Path $DistDir "easytier-core.exe")).Length + (Get-Item (Join-Path $DistDir "Packet.dll")).Length + (Get-Item (Join-Path $DistDir "wintun.dll")).Length
+if ($setupInfo.Length -lt $minExpectedSetupSize) {
+    Fail "安装器体积异常 ($($setupInfo.Length) < $minExpectedSetupSize)，疑似未内嵌完整漫游引擎"
 }
 $setupVerOut = (& $SetupPath --version 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or ($setupVerOut -notlike "*$VerTag*")) {
@@ -275,10 +303,13 @@ Write-Host ("  -> 已生成永久固定名安装器副本: {0} (SHA256={1})" -f 
 # ------------------------------------------------------------------
 Write-Host "`n[4/5] 打包绿色压缩包与生成标准 latest.json..." -ForegroundColor Yellow
 
-# Pure-white public release bundle strictly includes only CairnHelper.exe + version + user docs
+# Pure-white public release bundle includes CairnHelper.exe + full zero-driver roaming engine + version + user docs
 # (never bundles legacy root .ps1 helper scripts).
 $bundleFiles = @(
     $ExePath,
+    (Join-Path $DistDir "easytier-core.exe"),
+    (Join-Path $DistDir "Packet.dll"),
+    (Join-Path $DistDir "wintun.dll"),
     $bundleVerPath,
     (Join-Path $RepoRoot "使用说明.html"),
     (Join-Path $RepoRoot "README.md")
@@ -298,6 +329,20 @@ try {
     if ($dryRunStageDir -and (Test-Path $dryRunStageDir)) {
         Remove-Item -Path $dryRunStageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+# Verify zip contains all 4 required runtime binaries/DLLs
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipArchive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+try {
+    $entryNames = @($zipArchive.Entries | ForEach-Object { $_.Name })
+    foreach ($reqEntry in @("CairnHelper.exe", "easytier-core.exe", "Packet.dll", "wintun.dll")) {
+        if ($entryNames -notcontains $reqEntry) {
+            Fail "绿色包校验失败：缺少必需组件 $reqEntry"
+        }
+    }
+} finally {
+    $zipArchive.Dispose()
 }
 
 $zipInfo = Get-Item $ZipPath

@@ -36,6 +36,8 @@ func main() {
 	noLaunch := flag.Bool("no-launch", false, "配合 --install 使用：安装完成后不自动启动主面板")
 	fromSetup := flag.Bool("from-setup", false, "内部参数：由单文件安装器调用")
 	quietUninstall := flag.Bool("quiet", false, "配合 --uninstall 使用：静默卸载")
+	connectFile := flag.String("connect-file", "", "导入 .cairn 连接配置文件并自动连接")
+	connectURI := flag.String("connect-uri", "", "导入 cairn-roam:// 协议链接并自动连接")
 	routerIP := flag.String("router-ip", DefaultRouterIP, "成蹊路由器局域网 IP")
 	routerPort := flag.Int("router-port", DefaultRouterPort, "成蹊路由器端口")
 	flag.Parse()
@@ -129,9 +131,16 @@ func main() {
 		return
 	}
 
-	// Single-instance guard: if already running, wake existing tray instance to open its panel and exit.
+	startupConnect, startupConnectErr := ParseStartupConnectRequest(*connectFile, *connectURI, flag.Args())
+
+	// Single-instance guard: if already running, forward connect payload (if any) or wake existing tray instance and exit.
 	mutexHandle, primary := AcquireSingleInstance()
 	if !primary {
+		if startupConnect.Code != "" {
+			if err := ForwardConnectToRunningInstance("", startupConnect.Code, startupConnect.Source); err != nil {
+				wakeExistingInstance()
+			}
+		}
 		return
 	}
 	var releaseOnce sync.Once
@@ -236,7 +245,18 @@ func main() {
 	app.SetTray(tray)
 
 	app.LoadCacheAndConnect()
-	if !*silent {
+	if startupConnect.Code != "" {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			app.ImportConnectCodeAsync(startupConnect.Code, startupConnect.Source, true)
+		}()
+	} else if startupConnectErr != nil {
+		app.setPairingError("导入连接失败：" + startupConnectErr.Error())
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			app.OpenPanel()
+		}()
+	} else if !*silent {
 		// Manual launch (double-click): open the control panel cleanly with zero intrusive dialogs or balloons.
 		go func() {
 			time.Sleep(250 * time.Millisecond)

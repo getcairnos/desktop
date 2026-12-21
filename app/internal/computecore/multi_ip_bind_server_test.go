@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -300,20 +301,13 @@ func TestMultiIPBindManagerShutdownCancelsInFlightDial(t *testing.T) {
 
 	dialStarted := make(chan struct{})
 	dialCanceled := make(chan struct{})
+	var startOnce, cancelOnce sync.Once
 	slowResolver := &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			select {
-			case <-dialStarted:
-			default:
-				close(dialStarted)
-			}
+			startOnce.Do(func() { close(dialStarted) })
 			<-ctx.Done()
-			select {
-			case <-dialCanceled:
-			default:
-				close(dialCanceled)
-			}
+			cancelOnce.Do(func() { close(dialCanceled) })
 			return nil, ctx.Err()
 		},
 	}

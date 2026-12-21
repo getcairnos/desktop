@@ -183,7 +183,7 @@ const panelBodyHTML = `<body>
 
         <div class="connect-cta-row hidden" id="routerConnectCtaRow">
           <button type="button" class="btn btn-primary connect-cta-btn" id="btnQuickConnectRouter">一键申请接入（无需输码）</button>
-          <button type="button" class="footer-link connect-fallback-link" id="btnTogglePairFallback">使用配对码 / 二维码接入 ▾</button>
+          <button type="button" class="footer-link connect-fallback-link" id="btnTogglePairFallback">使用配对码 / 接入码 / .cairn 文件接入 ▾</button>
         </div>
 
         <div class="compact-list hidden" id="savedRoutersList"></div>
@@ -192,19 +192,21 @@ const panelBodyHTML = `<body>
           <div class="discover-row hidden" id="pairDiscoverRow"></div>
           <div class="pair-qr-bar" id="pairQrBar">
             <div class="pair-qr-actions">
-              <button type="button" class="btn btn-xs" id="btnPairCaptureQR" title="内存态截取当前屏幕并自动识别配对二维码（零落盘）">截屏识码</button>
+              <button type="button" class="btn btn-xs" id="btnPairCaptureQR" title="内存态截取当前屏幕并自动识别配对或漫游二维码（零落盘）">截屏识码</button>
               <button type="button" class="btn btn-xs" id="btnPairPickQR" title="从本地选择二维码截图进行识别">选图识码</button>
+              <button type="button" class="btn btn-xs" id="btnPairImportCairnFile" title="导入路由器导出的 1KB .cairn 连接文件，一键自动连接">导入 .cairn 文件</button>
               <input type="file" id="pairQRFileInput" accept="image/*" class="hidden">
+              <input type="file" id="pairCairnFileInput" accept=".cairn,.json,.txt" class="hidden">
             </div>
             <span class="pair-qr-tip">支持 Ctrl+V 粘贴二维码截图</span>
           </div>
           <div class="input-row">
-            <input type="text" id="pairRouterIpInput" placeholder="路由器地址（如 192.168.101.1 或粘贴完整配对串）">
-            <button type="button" class="btn btn-primary" id="btnPairStart">请求连接</button>
+            <input type="text" id="pairRouterIpInput" placeholder="路由器地址（如 192.168.101.1，跨城漫游留空即可）">
+            <button type="button" class="btn" id="btnPairStart">请求连接</button>
           </div>
           <div class="input-row">
-            <input type="text" id="pairCodeInput" placeholder="输入或粘贴配对码（如 ABCD-EFGH）" autocomplete="off" spellcheck="false">
-            <button type="button" class="btn" id="btnPairCodeClaim">配对码绑定</button>
+            <input type="text" id="pairCodeInput" placeholder="粘贴 8 位配对码、cairn-roam:// 接入码或导入 .cairn 文件" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn btn-primary" id="btnPairCodeClaim">一键连接</button>
           </div>
           <div class="msg-hint" id="pairHintText"></div>
         </div>
@@ -290,7 +292,7 @@ const panelBodyHTML = `<body>
           </div>
           <div class="section-head-actions">
             <button type="button" class="btn btn-xs btn-primary hidden" id="btnSyncRoamingFromRouter" title="直接从已连接的路由器自动同步随身护航配置">一键同步配置</button>
-            <button type="button" class="btn btn-xs" id="btnToggleUcDrawer" aria-expanded="false" aria-controls="roamingAdvancedDrawer" title="展开高级详情、快捷直达或手动接入码">高级 / 接入码 ▾</button>
+            <button type="button" class="btn btn-xs" id="btnToggleUcDrawer" aria-expanded="false" aria-controls="roamingAdvancedDrawer" title="展开护航高级详情与内网快捷直达">高级详情 ▾</button>
           </div>
         </div>
         <div class="roaming-status-line" id="roamingServiceSub" title="离网自动开启 AI 专注护航，回网自动释放直连">随身护航待命</div>
@@ -368,27 +370,6 @@ const panelBodyHTML = `<body>
             </div>
             <div class="rl-quick-grid" id="rlQuickServicesList"></div>
           </div>
-
-          <div class="pair-box" id="ucCodeDrawer">
-            <div class="input-row">
-              <input type="text" id="ucCodeInput" placeholder="粘贴 cairn-roam:// 回家漫游接入码">
-              <button type="button" class="btn btn-primary" id="btnApplyUniversalCode">快速连入</button>
-            </div>
-            <div class="rl-pair-toggle-row">
-              <button type="button" class="footer-link" id="btnToggleRlPair">或使用 6 位组网配对码绑定 ▾</button>
-            </div>
-            <div class="pair-box hidden" id="rlPairDrawer">
-              <div class="discover-row hidden" id="rlDiscoverRow"></div>
-              <div class="input-row">
-                <input type="text" id="rlPairRouterUrlInput" placeholder="路由器地址（如 http://192.168.101.1）" value="http://192.168.101.1">
-              </div>
-              <div class="input-row">
-                <input type="text" id="rlPairCodeInput" placeholder="输入或粘贴 6 位配对码 / 配对串">
-                <button type="button" class="btn btn-primary" id="btnRlPairSubmit">绑定</button>
-              </div>
-            </div>
-          </div>
-          <div class="msg-hint" id="ucHintText"></div>
         </div>
       </section>
 

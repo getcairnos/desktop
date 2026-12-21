@@ -31,7 +31,14 @@ const (
 	defaultSelfUpdateMaxBytes          = int64(128 << 20)
 	defaultSelfUpdateZipPath           = "/api/client-downloads/CairnHelper-Windows-%E5%AE%8C%E6%95%B4%E7%BB%BF%E8%89%B2%E5%8C%85.zip"
 	DefaultGitHubLatestJSONURL         = "https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json"
+	officialDesktopReleasePathPrefix   = "/getcairnos/desktop/releases/"
 )
+
+var defaultGitHubRawMirrorPrefixes = []string{
+	"https://gh-proxy.org/",
+	"https://cdn.gh-proxy.com/",
+	"https://ghfast.top/",
+}
 
 // RouterHelperMeta mirrors GET /api/client-downloads/helper-meta on the router
 // as well as GitHub official latest.json manifest.
@@ -85,10 +92,11 @@ type SelfUpdateManager struct {
 	handoffStateFn   func(active bool)
 
 	// Testable hooks
-	exePathFn          func() (string, error)
-	baseURLOvr         string
-	githubMetaURLOvr   string
-	currentVersionOvr  string
+	exePathFn            func() (string, error)
+	baseURLOvr           string
+	githubMetaURLOvr     string
+	githubMetaMirrorsOvr []string
+	currentVersionOvr    string
 	httpClient         *http.Client
 	minBinaryBytes     int64
 	verifyBinaryFn     func(ctx context.Context, binPath string) error
@@ -444,6 +452,94 @@ func (m *SelfUpdateManager) allowedTestHost() string {
 	return strings.ToLower(strings.TrimSpace(u.Host))
 }
 
+func isTrustedGitHubMetaMirrorHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if idx := strings.LastIndex(h, ":"); idx > 0 && !strings.Contains(h, "]") {
+		h = h[:idx]
+	}
+	switch h {
+	case "gh-proxy.org", "cdn.gh-proxy.com", "ghfast.top":
+		return true
+	default:
+		return false
+	}
+}
+
+// validateOfficialDesktopReleaseURL strictly ensures that download URLs returned by latest.json
+// (including via domestic GitHub Raw mirrors) point ONLY to official getcairnos/desktop releases
+// to prevent mirror poisoning / supply-chain hijacking.
+func validateOfficialDesktopReleaseURL(dlURL string, allowedTestHost string) error {
+	raw := strings.TrimSpace(dlURL)
+	if raw == "" {
+		return errors.New("官方更新清单缺少下载地址")
+	}
+	rawLower := strings.ToLower(raw)
+	if strings.Contains(raw, "\\") || strings.Contains(raw, "..") ||
+		strings.Contains(rawLower, "%2e") || strings.Contains(rawLower, "%5c") || strings.Contains(rawLower, "%2f") {
+		return fmt.Errorf("拒绝包含非法路径字符的下载地址: %s", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || u.Host == "" {
+		return errors.New("官方更新下载地址无效")
+	}
+	if u.User != nil {
+		return errors.New("官方更新下载地址不允许包含认证信息")
+	}
+	hostLower := strings.ToLower(strings.TrimSpace(u.Host))
+	if allowedTestHost != "" && hostLower == strings.ToLower(strings.TrimSpace(allowedTestHost)) {
+		return nil
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return errors.New("官方更新源仅允许 HTTPS 下载")
+	}
+	if hostLower != "github.com" {
+		return fmt.Errorf("拒绝非官方 GitHub 下载地址（防镜像投毒）: %s", u.Host)
+	}
+	if strings.Contains(u.Path, "\\") || strings.Contains(u.Path, "..") ||
+		strings.Contains(u.RawPath, "\\") || strings.Contains(u.RawPath, "..") {
+		return fmt.Errorf("拒绝包含路径穿越的下载地址: %s", u.Path)
+	}
+	cleaned := path.Clean(u.Path)
+	if cleaned != u.Path || !strings.HasPrefix(cleaned, officialDesktopReleasePathPrefix) {
+		return fmt.Errorf("拒绝非官方发布仓库路径（防镜像投毒）: %s", u.Path)
+	}
+	return nil
+}
+
+func githubMetaCandidateURLsFor(primaryURL string, mirrorsOvr []string) []string {
+	primary := strings.TrimSpace(primaryURL)
+	if primary == "" {
+		return nil
+	}
+	if len(mirrorsOvr) > 0 {
+		out := make([]string, 0, 1+len(mirrorsOvr))
+		out = append(out, primary)
+		for _, m := range mirrorsOvr {
+			if trimmed := strings.TrimSpace(m); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	}
+	if primary != DefaultGitHubLatestJSONURL {
+		return []string{primary}
+	}
+	out := make([]string, 0, 1+len(defaultGitHubRawMirrorPrefixes))
+	out = append(out, primary)
+	for _, prefix := range defaultGitHubRawMirrorPrefixes {
+		out = append(out, prefix+primary)
+	}
+	return out
+}
+
+func (m *SelfUpdateManager) githubMetaCandidateURLs() ([]string, bool) {
+	primary := m.githubMetaURL()
+	m.mu.RLock()
+	mirrors := append([]string(nil), m.githubMetaMirrorsOvr...)
+	m.mu.RUnlock()
+	return githubMetaCandidateURLsFor(primary, mirrors), len(mirrors) > 0
+}
+
 func isTrustedGitHubHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if idx := strings.LastIndex(h, ":"); idx > 0 && !strings.Contains(h, "]") {
@@ -566,7 +662,7 @@ func (m *SelfUpdateManager) MaybeTriggerBackgroundCheck(minInterval time.Duratio
 
 	go func() {
 		defer m.bgWG.Done()
-		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
+		ctx, cancel := context.WithTimeout(parentCtx, 18*time.Second)
 		defer cancel()
 		_, _ = m.CheckForUpdate(ctx, false)
 	}()
@@ -718,12 +814,29 @@ func (m *SelfUpdateManager) metaHTTPClient(cand updateEndpointCandidate) *http.C
 	}
 }
 
-func (m *SelfUpdateManager) githubMetaHTTPClient(cand updateEndpointCandidate) *http.Client {
+func (m *SelfUpdateManager) githubMetaRedirectGuard(cand updateEndpointCandidate, allowedHosts map[string]bool) func(req *http.Request, via []*http.Request) error {
+	testHost := m.allowedTestHost()
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("更新请求重定向次数过多")
+		}
+		hostLower := strings.ToLower(strings.TrimSpace(req.URL.Host))
+		if allowedHosts[hostLower] && (strings.EqualFold(req.URL.Scheme, "https") || (testHost != "" && hostLower == testHost)) {
+			return nil
+		}
+		if isTrustedGitHubMetaMirrorHost(hostLower) && strings.EqualFold(req.URL.Scheme, "https") {
+			return nil
+		}
+		return validateUpdateDownloadURL(req.URL.String(), cand, testHost)
+	}
+}
+
+func (m *SelfUpdateManager) githubMetaHTTPClient(cand updateEndpointCandidate, allowedHosts map[string]bool) *http.Client {
 	m.mu.RLock()
 	hc := m.httpClient
 	m.mu.RUnlock()
 	var transport http.RoundTripper
-	timeout := 8 * time.Second
+	timeout := 5 * time.Second
 	if hc != nil {
 		transport = hc.Transport
 		if hc.Timeout > 0 {
@@ -731,16 +844,16 @@ func (m *SelfUpdateManager) githubMetaHTTPClient(cand updateEndpointCandidate) *
 		}
 	} else {
 		transport = &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
+			Proxy: resolveSystemProxyURL,
 			DialContext: (&net.Dialer{
-				Timeout: 5 * time.Second,
+				Timeout: 4 * time.Second,
 			}).DialContext,
 		}
 	}
 	return &http.Client{
 		Timeout:       timeout,
 		Transport:     transport,
-		CheckRedirect: m.redirectGuard(cand),
+		CheckRedirect: m.githubMetaRedirectGuard(cand, allowedHosts),
 	}
 }
 
@@ -757,7 +870,7 @@ func (m *SelfUpdateManager) downloadHTTPClient(cand updateEndpointCandidate) *ht
 			timeout = hc.Timeout
 		}
 	} else {
-		proxyFn := http.ProxyFromEnvironment
+		proxyFn := resolveSystemProxyURL
 		if cand.source != "github" {
 			proxyFn = nil
 		}
@@ -776,45 +889,103 @@ func (m *SelfUpdateManager) downloadHTTPClient(cand updateEndpointCandidate) *ht
 }
 
 func (m *SelfUpdateManager) fetchGitHubMeta(ctx context.Context) (RouterHelperMeta, updateEndpointCandidate, error) {
-	metaURL := m.githubMetaURL()
-	if metaURL == "" {
+	candidates, hasMirrorsOvr := m.githubMetaCandidateURLs()
+	if len(candidates) == 0 {
 		return RouterHelperMeta{}, updateEndpointCandidate{}, errors.New("GitHub 官方更新源未启用")
 	}
 	cand := updateEndpointCandidate{baseURL: "", source: "github"}
-	if err := validateUpdateDownloadURL(metaURL, cand, m.allowedTestHost()); err != nil {
-		return RouterHelperMeta{}, updateEndpointCandidate{}, err
+	testHost := m.allowedTestHost()
+
+	allowedMetaHosts := make(map[string]bool, len(candidates))
+	for _, raw := range candidates {
+		if u, err := url.Parse(raw); err == nil && u != nil && u.Host != "" {
+			allowedMetaHosts[strings.ToLower(strings.TrimSpace(u.Host))] = true
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
-	if err != nil {
-		return RouterHelperMeta{}, updateEndpointCandidate{}, err
+
+	var lastErr error
+	for _, metaURL := range candidates {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return RouterHelperMeta{}, updateEndpointCandidate{}, lastErr
+			}
+			return RouterHelperMeta{}, updateEndpointCandidate{}, ctx.Err()
+		}
+		u, parseErr := url.Parse(metaURL)
+		if parseErr != nil || u == nil || u.Host == "" {
+			lastErr = errors.New("更新清单地址无效")
+			continue
+		}
+		hostLower := strings.ToLower(strings.TrimSpace(u.Host))
+		isMirror := isTrustedGitHubMetaMirrorHost(hostLower)
+		if !isMirror && !(hasMirrorsOvr && allowedMetaHosts[hostLower]) {
+			if err := validateUpdateDownloadURL(metaURL, cand, testHost); err != nil {
+				lastErr = err
+				continue
+			}
+		} else if isMirror && !strings.EqualFold(u.Scheme, "https") {
+			lastErr = errors.New("官方镜像仅允许 HTTPS")
+			continue
+		}
+
+		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, metaURL, nil)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, m.currentVersion()))
+		resp, err := m.githubMetaHTTPClient(cand, allowedMetaHosts).Do(req)
+		if err != nil {
+			cancel()
+			lastErr = fmt.Errorf("连接 GitHub 官方源失败: %w", err)
+			continue
+		}
+		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		resp.Body.Close()
+		cancel()
+		if rErr != nil {
+			lastErr = fmt.Errorf("读取 GitHub 官方源响应失败: %w", rErr)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("GitHub 官方源返回 HTTP %d", resp.StatusCode)
+			continue
+		}
+		var meta RouterHelperMeta
+		if err := json.Unmarshal(body, &meta); err != nil {
+			lastErr = fmt.Errorf("解析 GitHub 官方清单失败: %w", err)
+			continue
+		}
+		if strings.TrimSpace(meta.DownloadURL) == "" && strings.TrimSpace(meta.ZipDownloadURL) != "" {
+			meta.DownloadURL = strings.TrimSpace(meta.ZipDownloadURL)
+		}
+		if !meta.Available && strings.TrimSpace(meta.Version) != "" && strings.TrimSpace(meta.DownloadURL) != "" {
+			meta.Available = true
+		}
+		if !meta.Available {
+			lastErr = errors.New("GitHub 官方源暂无可用安装包")
+			continue
+		}
+		// Anti-poisoning guard: even when latest.json is fetched via a domestic Raw mirror,
+		// download_url / zip_download_url MUST strictly point to https://github.com/getcairnos/desktop/releases/...
+		if err := validateOfficialDesktopReleaseURL(meta.DownloadURL, testHost); err != nil {
+			lastErr = err
+			continue
+		}
+		if strings.TrimSpace(meta.ZipDownloadURL) != "" {
+			if err := validateOfficialDesktopReleaseURL(meta.ZipDownloadURL, testHost); err != nil {
+				lastErr = err
+				continue
+			}
+		}
+		return meta, cand, nil
 	}
-	req.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, m.currentVersion()))
-	resp, err := m.githubMetaHTTPClient(cand).Do(req)
-	if err != nil {
-		return RouterHelperMeta{}, updateEndpointCandidate{}, fmt.Errorf("连接 GitHub 官方源失败: %w", err)
+	if lastErr == nil {
+		lastErr = errors.New("连接 GitHub 官方源失败")
 	}
-	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	resp.Body.Close()
-	if rErr != nil {
-		return RouterHelperMeta{}, updateEndpointCandidate{}, fmt.Errorf("读取 GitHub 官方源响应失败: %w", rErr)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return RouterHelperMeta{}, updateEndpointCandidate{}, fmt.Errorf("GitHub 官方源返回 HTTP %d", resp.StatusCode)
-	}
-	var meta RouterHelperMeta
-	if err := json.Unmarshal(body, &meta); err != nil {
-		return RouterHelperMeta{}, updateEndpointCandidate{}, fmt.Errorf("解析 GitHub 官方清单失败: %w", err)
-	}
-	if strings.TrimSpace(meta.DownloadURL) == "" && strings.TrimSpace(meta.ZipDownloadURL) != "" {
-		meta.DownloadURL = strings.TrimSpace(meta.ZipDownloadURL)
-	}
-	if !meta.Available && strings.TrimSpace(meta.Version) != "" && strings.TrimSpace(meta.DownloadURL) != "" {
-		meta.Available = true
-	}
-	if !meta.Available {
-		return RouterHelperMeta{}, updateEndpointCandidate{}, errors.New("GitHub 官方源暂无可用安装包")
-	}
-	return meta, cand, nil
+	return RouterHelperMeta{}, updateEndpointCandidate{}, lastErr
 }
 
 // fetchBestUpdateMeta queries both the router LAN/roaming source and the GitHub official manifest in parallel,
@@ -1059,6 +1230,9 @@ func (m *SelfUpdateManager) ApplySelfUpdate(ctx context.Context) error {
 		dlURL = strings.TrimSpace(meta.DownloadURL)
 		if dlURL == "" {
 			dlURL = strings.TrimSpace(meta.ZipDownloadURL)
+		}
+		if err := validateOfficialDesktopReleaseURL(dlURL, m.allowedTestHost()); err != nil {
+			return m.failUpdate(err)
 		}
 	} else {
 		dlURL = resolveSelfUpdateDownloadURL(cand, meta.DownloadURL)

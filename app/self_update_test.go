@@ -1096,3 +1096,98 @@ func TestHandleUpdateStatusAutoQueryParam(t *testing.T) {
 		t.Fatalf("expected exactly 1 GitHub check hit, got %d", got)
 	}
 }
+
+func TestGitHubMetaMirrorCandidatesAndAntiPoisoning(t *testing.T) {
+	// 1. Default URL expands to official raw + 3 domestic mirrors in exact order.
+	cands := githubMetaCandidateURLsFor(DefaultGitHubLatestJSONURL, nil)
+	if len(cands) != 4 {
+		t.Fatalf("expected 4 meta candidates, got %d: %v", len(cands), cands)
+	}
+	wantPrefixes := []string{
+		"https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json",
+		"https://gh-proxy.org/https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json",
+		"https://cdn.gh-proxy.com/https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json",
+		"https://ghfast.top/https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json",
+	}
+	for i, w := range wantPrefixes {
+		if cands[i] != w {
+			t.Fatalf("candidate[%d] = %q, want %q", i, cands[i], w)
+		}
+	}
+
+	// 2. validateOfficialDesktopReleaseURL allows ONLY https://github.com/getcairnos/desktop/releases/...
+	goodURL := "https://github.com/getcairnos/desktop/releases/download/v1.9.1/CairnHelper-v1.9.1-windows-amd64.zip"
+	if err := validateOfficialDesktopReleaseURL(goodURL, ""); err != nil {
+		t.Fatalf("expected official release URL to pass, got: %v", err)
+	}
+	if err := validateOfficialDesktopReleaseURL("https://GITHUB.COM/getcairnos/desktop/releases/download/v1.9.1/CairnHelper-v1.9.1-windows-amd64.zip", ""); err != nil {
+		t.Fatalf("expected uppercase host GITHUB.COM to pass, got: %v", err)
+	}
+	badURLs := []string{
+		"",
+		"http://github.com/getcairnos/desktop/releases/download/v1.9.1/CairnHelper.zip",
+		"https://gh-proxy.org/https://github.com/getcairnos/desktop/releases/download/v1.9.1/CairnHelper.zip",
+		"https://github.com/evil/desktop/releases/download/v1.9.1/CairnHelper.zip",
+		"https://evil.example/getcairnos/desktop/releases/download/v1.9.1/CairnHelper.zip",
+		"https://user:pass@github.com/getcairnos/desktop/releases/download/v1.9.1/CairnHelper.zip",
+		"https://github.com/getcairnos/desktop/releases/../../evil/repo/a.zip",
+		"https://github.com/getcairnos/desktop/releases/%2e%2e/%2e%2e/evil/repo/releases/download/v1.9.1/a.zip",
+		"https://github.com/getcairnos/desktop/releases/%2E%2E/%2E%2E/evil/repo/releases/download/v1.9.1/a.zip",
+		"https://github.com/getcairnos/desktop/releases/download/v1.9.1%5c..%5c..%5cevil.zip",
+	}
+	for _, bad := range badURLs {
+		if err := validateOfficialDesktopReleaseURL(bad, ""); err == nil {
+			t.Fatalf("expected validateOfficialDesktopReleaseURL(%q) to fail", bad)
+		}
+	}
+
+	// 3. End-to-end mirror fallback + anti-poisoning:
+	//    primary returns 502 -> mirror1 returns poisoned download_url -> mirror2 returns valid official release URL.
+	var primaryHits, mirror1Hits, mirror2Hits atomic.Int32
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		http.Error(w, "upstream blocked", http.StatusBadGateway)
+	}))
+	defer primarySrv.Close()
+
+	mirror1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mirror1Hits.Add(1)
+		_ = json.NewEncoder(w).Encode(RouterHelperMeta{
+			OK:          true,
+			Available:   true,
+			Version:     "v1.9.1",
+			SHA256:      strings.Repeat("a", 64),
+			DownloadURL: "https://evil.example/CairnHelper-v1.9.1-windows-amd64.zip",
+		})
+	}))
+	defer mirror1Srv.Close()
+
+	mirror2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mirror2Hits.Add(1)
+		_ = json.NewEncoder(w).Encode(RouterHelperMeta{
+			OK:          true,
+			Available:   true,
+			Version:     "v1.9.1",
+			SHA256:      strings.Repeat("b", 64),
+			DownloadURL: goodURL,
+		})
+	}))
+	defer mirror2Srv.Close()
+
+	mgr := NewSelfUpdateManager(nil, nil, nil)
+	mgr.githubMetaURLOvr = primarySrv.URL + "/latest.json"
+	mgr.githubMetaMirrorsOvr = []string{
+		mirror1Srv.URL + "/latest.json",
+		mirror2Srv.URL + "/latest.json",
+	}
+	meta, cand, err := mgr.fetchGitHubMeta(context.Background())
+	if err != nil {
+		t.Fatalf("expected mirror2 to succeed after primary failure and mirror1 poisoning, got: %v", err)
+	}
+	if cand.source != "github" || meta.Version != "v1.9.1" || meta.DownloadURL != goodURL {
+		t.Fatalf("unexpected meta/cand: meta=%+v cand=%+v", meta, cand)
+	}
+	if primaryHits.Load() != 1 || mirror1Hits.Load() != 1 || mirror2Hits.Load() != 1 {
+		t.Fatalf("expected 1 hit each (primary=%d, mirror1=%d, mirror2=%d)", primaryHits.Load(), mirror1Hits.Load(), mirror2Hits.Load())
+	}
+}

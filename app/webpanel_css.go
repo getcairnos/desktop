@@ -901,11 +901,8 @@ input[type="text"] {
   outline: none;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
-#rlPairRouterUrlInput,
-#rlPairCodeInput,
 #pairRouterIpInput,
-#pairCodeInput,
-#ucCodeInput {
+#pairCodeInput {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }

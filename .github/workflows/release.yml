@@ -1,9 +1,10 @@
 name: Release
 
+# NOTE: Full Windows installers (48MB, embedding CairnHelper.exe + easytier-core.exe + Packet.dll + wintun.dll)
+# are built deterministically and published via scripts/release_pure_desktop.ps1.
+# Do NOT trigger on `push: tags: ['v*']`, otherwise CI would overwrite published full-engine Release assets
+# with stripped binaries lacking the roaming engine.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       version:

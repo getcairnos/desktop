@@ -109,7 +109,8 @@ func TestWebPanelMinimalistTrayPopoverAndRemoteToolBus(t *testing.T) {
 		`id="popoverRoamingCard"`,
 		`id="popoverPrefsCard"`,
 		`id="pairDrawerCard"`,
-		`id="ucCodeInput"`,
+		`id="pairCodeInput"`,
+		`id="btnPairImportCairnFile"`,
 		`id="chkSettingsRoamingAuto"`,
 		`id="roamingAutoStatusPill"`,
 		`id="btnJumpSettingsRoamingAuto"`,
@@ -122,8 +123,8 @@ func TestWebPanelMinimalistTrayPopoverAndRemoteToolBus(t *testing.T) {
 			t.Fatalf("minimalist tray popover HTML missing required element %s", must)
 		}
 	}
-	if cnt := strings.Count(html, `id="ucCodeInput"`); cnt != 1 {
-		t.Fatalf("expected exactly 1 universal invite input #ucCodeInput, got %d", cnt)
+	if cnt := strings.Count(html, `id="pairCodeInput"`); cnt != 1 {
+		t.Fatalf("expected exactly 1 unified connect input #pairCodeInput, got %d", cnt)
 	}
 	for _, removedLegacy := range []string{
 		`id="tab-overview"`,
@@ -133,9 +134,12 @@ func TestWebPanelMinimalistTrayPopoverAndRemoteToolBus(t *testing.T) {
 		`id="topInviteCode"`,
 		`id="rmInviteCode"`,
 		`id="raCodeInput"`,
+		`id="ucCodeInput"`,
+		`id="ucCodeDrawer"`,
+		`id="rlPairCodeInput"`,
 	} {
 		if strings.Contains(html, removedLegacy) {
-			t.Fatalf("legacy 4-tab or duplicate element %s must be removed in Phase 2 tray popover", removedLegacy)
+			t.Fatalf("legacy 4-tab or duplicate element %s must be removed in unified connect UI", removedLegacy)
 		}
 	}
 
@@ -204,7 +208,8 @@ func TestWebPanelThreeTabLayoutAndStickyFooter(t *testing.T) {
 		`id="paneDevices"`,
 		`id="paneSettings"`,
 		`id="btnToggleUcDrawer"`,
-		`id="ucCodeDrawer"`,
+		`id="pairCodeInput"`,
+		`id="btnPairImportCairnFile"`,
 		`id="brandFaviconLink"`,
 		`/favicon.png?v=cairn2`,
 		`id="headerOnlineDot"`,

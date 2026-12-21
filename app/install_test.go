@@ -50,6 +50,8 @@ func TestInstallAndUninstallUserLevelIsolated(t *testing.T) {
 
 	var regWritten bool
 	var regDeleted bool
+	var assocWrittenExe string
+	var assocDeleted bool
 	var autoStartCleared bool
 	var syncedAutoStartExe string
 	var launchedPath string
@@ -66,6 +68,14 @@ func TestInstallAndUninstallUserLevelIsolated(t *testing.T) {
 			},
 			DeleteUninstall: func() error {
 				regDeleted = true
+				return nil
+			},
+			WriteAssociations: func(exe string) error {
+				assocWrittenExe = exe
+				return nil
+			},
+			DeleteAssociations: func() error {
+				assocDeleted = true
 				return nil
 			},
 			ClearAutoStart: func() error {
@@ -96,8 +106,8 @@ func TestInstallAndUninstallUserLevelIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InstallHelperUserLevel failed: %v", err)
 	}
-	if !regWritten || launchedPath != installExe || stoppedCount != 1 || syncedAutoStartExe != installExe {
-		t.Fatalf("unexpected install state: regWritten=%v launched=%q stopped=%d syncedAutoStartExe=%q", regWritten, launchedPath, stoppedCount, syncedAutoStartExe)
+	if !regWritten || assocWrittenExe != installExe || launchedPath != installExe || stoppedCount != 1 || syncedAutoStartExe != installExe {
+		t.Fatalf("unexpected install state: regWritten=%v assocWrittenExe=%q launched=%q stopped=%d syncedAutoStartExe=%q", regWritten, assocWrittenExe, launchedPath, stoppedCount, syncedAutoStartExe)
 	}
 	for _, mustExist := range []string{installExe, startLnk, deskLnk} {
 		info, err := os.Stat(mustExist)
@@ -110,8 +120,8 @@ func TestInstallAndUninstallUserLevelIsolated(t *testing.T) {
 	if err := UninstallHelperUserLevel(UninstallOptions{Quiet: true}); err != nil {
 		t.Fatalf("UninstallHelperUserLevel failed: %v", err)
 	}
-	if !regDeleted || !autoStartCleared || stoppedCount != 2 {
-		t.Fatalf("unexpected uninstall state: regDeleted=%v autoStartCleared=%v stopped=%d", regDeleted, autoStartCleared, stoppedCount)
+	if !regDeleted || !assocDeleted || !autoStartCleared || stoppedCount != 2 {
+		t.Fatalf("unexpected uninstall state: regDeleted=%v assocDeleted=%v autoStartCleared=%v stopped=%d", regDeleted, assocDeleted, autoStartCleared, stoppedCount)
 	}
 	for _, mustGone := range []string{installDir, startLnk, deskLnk} {
 		if _, err := os.Stat(mustGone); !os.IsNotExist(err) {
@@ -129,6 +139,49 @@ func TestIsSafeUninstallDirRejectsArbitraryPaths(t *testing.T) {
 	}
 	if !isSafeUninstallDir(`C:\Users\demo\AppData\Local\CairnHelper`, `C:\Users\demo\AppData\Local`) {
 		t.Fatal("should allow expected LocalAppData\\CairnHelper")
+	}
+}
+
+func TestBuildConnectAssociationEntriesAndCleanupOrder(t *testing.T) {
+	exe := `C:\Users\demo\AppData\Local\CairnHelper\CairnHelper.exe`
+	entries, err := buildConnectAssociationEntries(exe)
+	if err != nil {
+		t.Fatalf("buildConnectAssociationEntries failed: %v", err)
+	}
+	if entries[cairnExtRegSubkey][""] != cairnProgID {
+		t.Fatalf("unexpected .cairn ProgID: %+v", entries[cairnExtRegSubkey])
+	}
+	if entries[cairnProgIDRegSubkey+`\shell\open\command`][""] != `"`+exe+`" --connect-file "%1"` {
+		t.Fatalf("unexpected .cairn open command: %q", entries[cairnProgIDRegSubkey+`\shell\open\command`][""])
+	}
+	if _, hasURLProto := entries[cairnRoamProtoRegSubkey]["URL Protocol"]; !hasURLProto {
+		t.Fatalf("missing URL Protocol marker on cairn-roam key")
+	}
+	if entries[cairnRoamProtoRegSubkey+`\shell\open\command`][""] != `"`+exe+`" --connect-uri "%1"` {
+		t.Fatalf("unexpected cairn-roam open command: %q", entries[cairnRoamProtoRegSubkey+`\shell\open\command`][""])
+	}
+	// Rejects quotes/newlines to prevent command injection in registry command strings.
+	if _, err := buildConnectAssociationEntries(`C:\bad"path\CairnHelper.exe`); err == nil {
+		t.Fatal("expected quote-containing exe path to be rejected")
+	}
+	if _, err := buildConnectAssociationEntries("C:\\bad\npath\\CairnHelper.exe"); err == nil {
+		t.Fatal("expected newline-containing exe path to be rejected")
+	}
+	// Verify every created subkey is present in connectAssociationDeleteOrder (deepest before parent).
+	delIdx := make(map[string]int, len(connectAssociationDeleteOrder))
+	for i, k := range connectAssociationDeleteOrder {
+		delIdx[k] = i
+	}
+	for subkey := range entries {
+		if _, ok := delIdx[subkey]; !ok {
+			t.Fatalf("created registry subkey %q missing from connectAssociationDeleteOrder", subkey)
+		}
+	}
+	if delIdx[cairnProgIDRegSubkey+`\shell\open\command`] >= delIdx[cairnProgIDRegSubkey] {
+		t.Fatal("child command key must be deleted before parent ProgID key")
+	}
+	if delIdx[cairnRoamProtoRegSubkey+`\shell\open\command`] >= delIdx[cairnRoamProtoRegSubkey] {
+		t.Fatal("child command key must be deleted before parent cairn-roam key")
 	}
 }
 

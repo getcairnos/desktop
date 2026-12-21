@@ -431,9 +431,8 @@ func TestWebPanelRemoteLanHTTPHandlersAndUI(t *testing.T) {
 		`id="btnRlModeLan"`,
 		`id="btnRlModeExit"`,
 		`id="rlQuickServicesList"`,
-		`id="btnToggleRlPair"`,
-		`id="rlPairRouterUrlInput"`,
-		`id="rlPairCodeInput"`,
+		`id="pairCodeInput"`,
+		`id="btnPairImportCairnFile"`,
 		`id="chkRemoteLanAutoConnect"`,
 		`width: 436px`,
 	} {

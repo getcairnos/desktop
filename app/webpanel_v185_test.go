@@ -149,13 +149,18 @@ func TestV185WebPanelSlimmingAndSingleSourceOfTruthInvariants(t *testing.T) {
 	normHTML := strings.ReplaceAll(panelBodyHTML, "\r\n", "\n")
 	normJS := strings.ReplaceAll(panelScriptHTML, "\r\n", "\n")
 
-	// 1. Roaming card must tuck engineering details + manual pairing inside #roamingAdvancedDrawer (hidden by default).
+	// 1. Roaming card must tuck engineering details + quick services inside #roamingAdvancedDrawer (hidden by default),
+	//    and must NOT contain duplicate manual code inputs (#ucCodeDrawer / #ucCodeInput) which are unified into #pairCodeInput.
 	idxAdv := strings.Index(normHTML, `class="roaming-adv-drawer hidden" id="roamingAdvancedDrawer"`)
 	idxWb := strings.Index(normHTML, `id="roamingWhiteboxStatus"`)
-	idxUc := strings.Index(normHTML, `id="ucCodeDrawer"`)
 	idxQuick := strings.Index(normHTML, `id="rlQuickServicesSection"`)
-	if !(idxAdv > 0 && idxAdv < idxWb && idxWb < idxQuick && idxQuick < idxUc) {
-		t.Fatalf("expected whitebox, quick services, and ucCodeDrawer inside hidden #roamingAdvancedDrawer (adv=%d wb=%d quick=%d uc=%d)", idxAdv, idxWb, idxQuick, idxUc)
+	if !(idxAdv > 0 && idxAdv < idxWb && idxWb < idxQuick) {
+		t.Fatalf("expected whitebox and quick services inside hidden #roamingAdvancedDrawer (adv=%d wb=%d quick=%d)", idxAdv, idxWb, idxQuick)
+	}
+	for _, removedDup := range []string{`id="ucCodeDrawer"`, `id="ucCodeInput"`, `id="btnApplyUniversalCode"`, `id="rlPairCodeInput"`} {
+		if strings.Contains(normHTML, removedDup) {
+			t.Fatalf("panelBodyHTML must not contain removed duplicate connect element %s", removedDup)
+		}
 	}
 
 	// 2. Fake green Remote LAN elements must be gone.
@@ -171,11 +176,11 @@ func TestV185WebPanelSlimmingAndSingleSourceOfTruthInvariants(t *testing.T) {
 		"quickBtn.textContent = '立即重连';",
 		"apiJSON('/api/router/reconnect'",
 		"局域网效率工具 · 连上路由器后可用",
-		"$('ucCodeInput').addEventListener('input'",
+		"$('pairCodeInput').addEventListener('input'",
 		"var shouldExpandResult =",
 	} {
 		if !strings.Contains(normJS, mustJS) {
-			t.Fatalf("panelScriptHTML missing expected v1.8.5 behavior %q", mustJS)
+			t.Fatalf("panelScriptHTML missing expected behavior %q", mustJS)
 		}
 	}
 }

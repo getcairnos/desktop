@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -478,21 +479,59 @@ func (wp *WebPanelServer) handleUniversalCodeApply(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
-	var req struct {
-		Code string `json:"code"`
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var req struct {
+		Code     string `json:"code"`
+		RouterIP string `json:"router_ip"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, MaxConnectFileBytes+4096)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 55*time.Second)
 	defer cancel()
-	res := wp.app.ApplyUniversalCode(ctx, req.Code)
+	res := wp.app.ApplyUniversalCodeWithRouter(ctx, req.Code, req.RouterIP)
 	statusCode := http.StatusOK
 	if !res.OK {
 		statusCode = http.StatusBadRequest
 	}
 	writeJSON(w, statusCode, res)
+}
+
+func (wp *WebPanelServer) handleConnectImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
+	}
+	var req struct {
+		Code      string `json:"code"`
+		Source    string `json:"source"`
+		OpenPanel *bool  `json:"open_panel"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, MaxConnectFileBytes+4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效"})
+		return
+	}
+	parsed := ParseUnifiedConnectInput(req.Code)
+	if parsed.Kind == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未识别到有效的 cairn-roam:// 接入码或 8 位配对码"})
+		return
+	}
+	openPanel := true
+	if req.OpenPanel != nil {
+		openPanel = *req.OpenPanel
+	}
+	wp.app.ImportConnectCodeAsync(req.Code, strings.TrimSpace(req.Source), openPanel)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":        true,
+		"code_type": parsed.Kind,
+		"message":   "已接收连接请求并开始自动连接",
+	})
 }
 
 func (wp *WebPanelServer) handleAutoStart(w http.ResponseWriter, r *http.Request) {

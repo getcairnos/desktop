@@ -1531,11 +1531,6 @@ const panelScriptHTML = `<script>
     var chkAutoConn = $('chkRemoteLanAutoConnect');
     if (chkAutoConn) chkAutoConn.checked = !!snap.auto_connect_last;
 
-    var urlInput = $('rlPairRouterUrlInput');
-    if (urlInput && !urlInput.value) {
-      urlInput.value = state.routerUrl || 'http://192.168.101.1';
-    }
-
     updateHeaderConnTooltip();
     updateRoamingCardVisibility();
   }
@@ -1717,55 +1712,6 @@ const panelScriptHTML = `<script>
   }
 
   bindSmartPairInputs($('pairRouterIpInput'), $('pairCodeInput'), $('pairHintText'), false);
-  bindSmartPairInputs($('rlPairRouterUrlInput'), $('rlPairCodeInput'), $('ucHintText'), true);
-
-  $('btnToggleRlPair').addEventListener('click', function () {
-    state.rlPairExpanded = !state.rlPairExpanded;
-    var box = $('rlPairDrawer');
-    if (box) box.className = state.rlPairExpanded ? 'pair-box' : 'pair-box hidden';
-    this.textContent = state.rlPairExpanded ? '收起 6 位配对码 ▴' : '或使用 6 位组网配对码绑定 ▾';
-    setHint($('ucHintText'), '', '');
-    var urlIn = $('rlPairRouterUrlInput');
-    if (state.rlPairExpanded) {
-      if (urlIn && !urlIn.value) {
-        urlIn.value = state.routerUrl || 'http://192.168.101.1';
-      }
-      discoverLanRoutersInto($('rlDiscoverRow'), urlIn, true);
-    }
-  });
-
-  $('btnRlPairSubmit').addEventListener('click', async function () {
-    var btn = this;
-    var rUrl = ($('rlPairRouterUrlInput').value || '').trim() || 'http://192.168.101.1';
-    var code = ($('rlPairCodeInput').value || '').trim();
-    if (!code) {
-      setHint($('ucHintText'), '请输入管理员提供的 6 位配对码', 'err');
-      return;
-    }
-    btn.disabled = true;
-    setHint($('ucHintText'), '正在配对并同步组网配置...', '');
-    try {
-      var res = await apiJSON('/api/remote-lan/pair', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ router_url: rUrl, pair_code: code })
-      });
-      if (res.data && res.data.status) renderRemoteLan(res.data.status);
-      if (res.ok) {
-        $('rlPairCodeInput').value = '';
-        state.rlPairExpanded = false;
-        $('rlPairDrawer').className = 'pair-box hidden';
-        $('btnToggleRlPair').textContent = '或使用 6 位组网配对码绑定 ▾';
-        setHint($('ucHintText'), '绑定成功，已同步随身护航配置', 'ok');
-      } else {
-        setHint($('ucHintText'), (res.data && res.data.error) || '配对失败', 'err');
-      }
-    } catch (e) {
-      setHint($('ucHintText'), '配对失败：' + e.message, 'err');
-    } finally {
-      btn.disabled = false;
-    }
-  });
 
   $('rlTrafficRow').addEventListener('click', async function (ev) {
     var mBtn = ev.target.closest('[data-rl-mode]');
@@ -1798,12 +1744,12 @@ const panelScriptHTML = `<script>
         body: JSON.stringify({ service_id: sid })
       });
       if (res.ok) {
-        setHint($('ucHintText'), (res.data && res.data.message) || '已打开快捷服务', 'ok');
+        setHint($('roamingSyncHint'), (res.data && res.data.message) || '已打开快捷服务', 'ok');
       } else {
-        setHint($('ucHintText'), (res.data && res.data.error) || '打开失败', 'err');
+        setHint($('roamingSyncHint'), (res.data && res.data.error) || '打开失败', 'err');
       }
     } catch (e) {
-      setHint($('ucHintText'), '打开失败：' + e.message, 'err');
+      setHint($('roamingSyncHint'), '打开失败：' + e.message, 'err');
     } finally {
       sBtn.disabled = false;
     }
@@ -1968,37 +1914,54 @@ const panelScriptHTML = `<script>
     }
   });
 
-  $('btnPairCodeClaim').addEventListener('click', async function () {
-    var btn = this;
-    var ip = ($('pairRouterIpInput').value || '').trim();
-    var code = ($('pairCodeInput').value || '').trim();
+  async function submitUnifiedConnectCode(rawOverride) {
+    var btn = $('btnPairCodeClaim');
+    var ip = ($('pairRouterIpInput') ? $('pairRouterIpInput').value : '').trim();
+    var code = (typeof rawOverride === 'string' ? rawOverride : ($('pairCodeInput') ? $('pairCodeInput').value : '')).trim();
     if (!code) {
-      setHint($('pairHintText'), '请输入管理员提供的配对码（如 ABCD-EFGH）', 'err');
+      setHint($('pairHintText'), '请粘贴 8 位配对码、cairn-roam:// 接入码，或导入 .cairn 文件', 'err');
       return;
     }
-    btn.disabled = true;
-    setHint($('pairHintText'), '正在验证配对码...', '');
+    if (btn) btn.disabled = true;
+    var isRoam = code.toLowerCase().indexOf('cairn-roam://') >= 0 || (code.charAt(0) === '{' && code.indexOf('"et"') >= 0);
+    setHint($('pairHintText'), isRoam ? '已识别跨城漫游接入码，正在建立加密通道并自动绑定...' : '正在识别并连接路由器...', '');
     try {
-      var res = await apiJSON('/api/pair/code', {
+      var res = await apiJSON('/api/universal-code/apply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ router_ip: ip, code: code })
       });
       if (res.ok) {
         state.pairExpandedManual = false;
-        $('pairCodeInput').value = '';
-        setHint($('pairHintText'), '配对成功，正在连接路由器！', 'ok');
-        if (res.data.status) renderStatus(res.data.status);
-        refreshLanDevices(true);
+        if ($('pairCodeInput')) $('pairCodeInput').value = '';
+        setHint($('pairHintText'), (res.data && res.data.message) || '连接成功，已自动绑定路由器！', 'ok');
+        if (res.data && res.data.status) renderStatus(res.data.status);
+        refreshAll(true);
       } else {
-        setHint($('pairHintText'), res.data.error || '配对码无效或已过期', 'err');
+        setHint($('pairHintText'), (res.data && res.data.error) || '接入码无效或连接失败', 'err');
       }
     } catch (e) {
-      setHint($('pairHintText'), '配对失败：' + e.message, 'err');
+      setHint($('pairHintText'), '连接失败：' + e.message, 'err');
     } finally {
-      btn.disabled = false;
+      if (btn) btn.disabled = false;
     }
+  }
+
+  $('btnPairCodeClaim').addEventListener('click', function () {
+    submitUnifiedConnectCode();
   });
+
+  if ($('pairCodeInput')) {
+    $('pairCodeInput').addEventListener('input', function () {
+      setHint($('pairHintText'), '', '');
+    });
+    $('pairCodeInput').addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submitUnifiedConnectCode();
+      }
+    });
+  }
 
   function renderRoamingGuard(g) {
     if (!g) return;
@@ -2151,12 +2114,12 @@ const panelScriptHTML = `<script>
           renderRoamingGuard(res.data.guard);
         }
         if (!res.ok) {
-          setHint($('ucHintText'), (res.data && res.data.error) || '切换漫游分流模式失败', 'err');
+          setHint($('roamingSyncHint'), (res.data && res.data.error) || '切换漫游分流模式失败', 'err');
         } else {
-          setHint($('ucHintText'), mode === 'all_overseas' ? '已切换为「全海外回连」模式' : '已切换为「AI 专注护航」模式（保护家宽上行）', 'ok');
+          setHint($('roamingSyncHint'), mode === 'all_overseas' ? '已切换为「全海外回连」模式' : '已切换为「AI 专注护航」模式（保护家宽上行）', 'ok');
         }
       } catch (e) {
-        setHint($('ucHintText'), '切换失败：' + e.message, 'err');
+        setHint($('roamingSyncHint'), '切换失败：' + e.message, 'err');
       }
     });
   }
@@ -2173,7 +2136,7 @@ const panelScriptHTML = `<script>
     var waitHint = action === 'uninstall'
       ? '请在系统管理员授权弹窗中点「是」，正在停用并卸载护航服务...'
       : '请在系统管理员授权弹窗中点「是」，正在自动开启护航服务...';
-    var hintEl = hintElOverride || (state.activeTab === 'settings' ? $('settingsHint') : $('ucHintText'));
+    var hintEl = hintElOverride || (state.activeTab === 'settings' ? $('settingsHint') : $('roamingSyncHint'));
     setHint(hintEl, waitHint, '');
     var scheduledRefresh = false;
     var succeeded = false;
@@ -2556,35 +2519,6 @@ const panelScriptHTML = `<script>
     });
   }
 
-  $('btnApplyUniversalCode').addEventListener('click', async function () {
-    var btn = this;
-    var code = ($('ucCodeInput').value || '').trim();
-    if (!code) {
-      setHint($('ucHintText'), '请粘贴 cairn-roam:// 回家漫游接入码', 'err');
-      return;
-    }
-    btn.disabled = true;
-    setHint($('ucHintText'), '正在解析并建立加密连接...', '');
-    try {
-      var res = await apiJSON('/api/universal-code/apply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: code })
-      });
-      if (res.ok) {
-        $('ucCodeInput').value = '';
-        setHint($('ucHintText'), res.data.message || '接入成功！', 'ok');
-        refreshAll();
-      } else {
-        setHint($('ucHintText'), res.data.error || '接入码无效或连接失败', 'err');
-      }
-    } catch (e) {
-      setHint($('ucHintText'), '接入失败：' + e.message, 'err');
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
   $('btnRefreshLanDevices').addEventListener('click', async function () {
     var btn = this;
     btn.disabled = true;
@@ -2765,17 +2699,22 @@ const panelScriptHTML = `<script>
       setHint(hintEl, '未在画面中识别到有效配对内容', 'warn');
       return false;
     }
+    if (txt.toLowerCase().indexOf('cairn-roam://') >= 0) {
+      if ($('pairCodeInput')) $('pairCodeInput').value = txt;
+      setHint(hintEl, '已识别跨城漫游接入码，点击「一键连接」即可自动建立连接', 'ok');
+      return true;
+    }
     var parsed = parseSmartPairInput(txt);
     if (parsed) {
       if ($('pairRouterIpInput')) $('pairRouterIpInput').value = parsed.ip;
       if ($('pairCodeInput')) $('pairCodeInput').value = parsed.code;
-      setHint(hintEl, '已识码并填入路由器 (' + parsed.ip + ') 与配对码，点击「配对码绑定」即可完成', 'ok');
+      setHint(hintEl, '已识码并填入路由器 (' + parsed.ip + ') 与配对码，点击「一键连接」即可完成', 'ok');
       return true;
     }
     var bareCode = normalizeSmartPairCode(txt);
     if (bareCode) {
       if ($('pairCodeInput')) $('pairCodeInput').value = bareCode;
-      setHint(hintEl, '已识码并填入配对码 (' + bareCode + ')，确认路由器地址后点击「配对码绑定」', 'ok');
+      setHint(hintEl, '已识码并填入配对码 (' + bareCode + ')，点击「一键连接」即可完成', 'ok');
       return true;
     }
     if (isPrivateLanIPv4(txt)) {
@@ -2783,7 +2722,7 @@ const panelScriptHTML = `<script>
       setHint(hintEl, '已识码并填入路由器地址 (' + txt + ')', 'ok');
       return true;
     }
-    setHint(hintEl, '已识别二维码内容，但非标准配对串：' + txt.slice(0, 60), 'warn');
+    setHint(hintEl, '已识别二维码内容，但非标准配对或漫游接入码：' + txt.slice(0, 60), 'warn');
     return false;
   }
 
@@ -2865,6 +2804,33 @@ const panelScriptHTML = `<script>
       if (!f) return;
       setHint($('pairHintText'), '正在本地识别二维码图片...', '');
       await decodePairQRFromBlob(f);
+    });
+  }
+
+  if ($('btnPairImportCairnFile') && $('pairCairnFileInput')) {
+    $('btnPairImportCairnFile').addEventListener('click', function () {
+      $('pairCairnFileInput').click();
+    });
+    $('pairCairnFileInput').addEventListener('change', async function () {
+      var f = this.files && this.files[0];
+      this.value = '';
+      if (!f) return;
+      if (f.size > 65536) {
+        setHint($('pairHintText'), '所选文件过大（超过 64KB），请确认选择的是 1KB .cairn 连接文件', 'err');
+        return;
+      }
+      try {
+        var text = await f.text();
+        var trimmed = String(text || '').trim();
+        if (!trimmed) {
+          setHint($('pairHintText'), '所选 .cairn 文件为空', 'err');
+          return;
+        }
+        if ($('pairCodeInput')) $('pairCodeInput').value = trimmed;
+        await submitUnifiedConnectCode(trimmed);
+      } catch (e) {
+        setHint($('pairHintText'), '读取 .cairn 文件失败：' + e.message, 'err');
+      }
     });
   }
 
@@ -3425,18 +3391,7 @@ const panelScriptHTML = `<script>
         drawer.className = state.ucDrawerExpanded ? 'roaming-adv-drawer' : 'roaming-adv-drawer hidden';
       }
       ucToggleBtn.setAttribute('aria-expanded', state.ucDrawerExpanded ? 'true' : 'false');
-      ucToggleBtn.textContent = state.ucDrawerExpanded ? '收起 ▴' : '高级 / 接入码 ▾';
-      setHint($('ucHintText'), '', '');
-    });
-  }
-  if ($('ucCodeInput')) {
-    $('ucCodeInput').addEventListener('input', function () {
-      setHint($('ucHintText'), '', '');
-    });
-  }
-  if ($('rlPairCodeInput')) {
-    $('rlPairCodeInput').addEventListener('input', function () {
-      setHint($('ucHintText'), '', '');
+      ucToggleBtn.textContent = state.ucDrawerExpanded ? '收起 ▴' : '高级详情 ▾';
     });
   }
 
@@ -3637,20 +3592,13 @@ const panelScriptHTML = `<script>
           await runRoamingServiceAction('install', enableRoamBtn, '开启中...', origErLabel, $('antiRiskHint'));
           await refreshAll(true);
         } else {
-          handleSafeJump('#popoverRoamingCard');
-          var advDrawer = $('roamingAdvancedDrawer');
-          var ucBtn = $('btnToggleUcDrawer');
-          if (advDrawer && advDrawer.classList.contains('hidden')) {
-            state.ucDrawerExpanded = true;
-            advDrawer.className = 'roaming-adv-drawer';
-            if (ucBtn) {
-              ucBtn.setAttribute('aria-expanded', 'true');
-              ucBtn.textContent = '收起 ▴';
-            }
-          }
-          var ucInput = $('ucCodeInput');
-          if (ucInput) ucInput.focus();
-          setHint($('ucHintText'), '请粘贴管理员提供的随身 AI 护航接入码以开启异地护航', '');
+          handleSafeJump('#popoverRouterCard');
+          state.pairExpandedManual = true;
+          var pairBox = $('pairDrawerCard');
+          if (pairBox) pairBox.className = 'pair-box';
+          var pairInput = $('pairCodeInput');
+          if (pairInput) pairInput.focus();
+          setHint($('pairHintText'), '请粘贴管理员提供的 cairn-roam:// 接入码或导入 .cairn 文件以开启异地护航', '');
         }
         return;
       }

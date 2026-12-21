@@ -61,6 +61,6 @@ jobs:
         run: |
           .\scripts\validate_latest_json.ps1 -Path latest.json
 
-      - name: Run pure-white compliance and dry-run release check
+      - name: Run pure-white compliance gate
         run: |
-          .\scripts\release_pure_desktop.ps1 -DryRun -RegenerateRsrc
+          .\scripts\release_pure_desktop.ps1 -ComplianceOnly

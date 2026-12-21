@@ -167,8 +167,12 @@ func GetRoamingProfileCachePath() string {
 	return filepath.Join(base, "Cairn", "roaming_profile.json")
 }
 
+var roamingProfileFileMu sync.RWMutex
+
 func ReadRoamingProfileAt(path string) *RoamingHomeProfile {
+	roamingProfileFileMu.RLock()
 	data, err := os.ReadFile(path)
+	roamingProfileFileMu.RUnlock()
 	if err != nil {
 		return nil
 	}
@@ -183,6 +187,8 @@ func ReadRoamingProfileAt(path string) *RoamingHomeProfile {
 }
 
 func SaveRoamingProfileAt(path string, prof RoamingHomeProfile) error {
+	roamingProfileFileMu.Lock()
+	defer roamingProfileFileMu.Unlock()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err

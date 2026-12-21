@@ -3647,61 +3647,124 @@ func (a *AppController) SyncEnvModeWithRegion(ctx context.Context, mode EnvSyncM
 
 // DetectUniversalCodeType identifies the protocol scheme of a pasted Cairn code.
 func DetectUniversalCodeType(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if strings.HasPrefix(s, "cairn-roam://") {
-		return "roam"
-	}
-	return ""
+	parsed := ParseUnifiedConnectInput(raw)
+	return parsed.Kind
 }
 
-// UniversalCodeResult is returned by POST /api/universal-code/apply for cairn-roam:// codes.
+// UniversalCodeResult is returned by POST /api/universal-code/apply for cairn-roam://, .cairn, and 8-char pair codes.
 type UniversalCodeResult struct {
 	OK            bool                 `json:"ok"`
-	CodeType      string               `json:"code_type"` // "roam" | ""
+	CodeType      string               `json:"code_type"` // "roam" | "pair_code" | ""
 	TypeLabel     string               `json:"type_label,omitempty"`
 	Message       string               `json:"message,omitempty"`
 	Error         string               `json:"error,omitempty"`
 	RoamingResult *RoamingInviteResult `json:"roaming_result,omitempty"`
+	Status        *StatusSnapshot      `json:"status,omitempty"`
 }
 
 func (a *AppController) ApplyUniversalCode(ctx context.Context, rawCode string) UniversalCodeResult {
+	return a.ApplyUniversalCodeWithRouter(ctx, rawCode, "")
+}
+
+func (a *AppController) ApplyUniversalCodeWithRouter(ctx context.Context, rawCode, routerIP string) UniversalCodeResult {
 	code := strings.TrimSpace(rawCode)
 	if code == "" {
 		return UniversalCodeResult{
 			OK:    false,
-			Error: "请粘贴 cairn-roam://（回家漫游）接入码",
+			Error: "请输入 8 位配对码、cairn-roam:// 接入码，或导入 .cairn 连接文件",
 		}
 	}
-	kind := DetectUniversalCodeType(code)
-	switch kind {
+	parsed := ParseUnifiedConnectInput(code)
+	switch parsed.Kind {
 	case "roam":
-		res, err := a.ApplyRoamingInviteCode(ctx, code)
+		res, err := a.ApplyRoamingInviteCode(ctx, parsed.Code)
+		snap := a.StatusSnapshot()
 		if err != nil {
 			return UniversalCodeResult{
 				OK:            false,
 				CodeType:      "roam",
-				TypeLabel:     "回家漫游接入码",
+				TypeLabel:     "跨城漫游接入码",
 				Error:         err.Error(),
 				RoamingResult: res,
+				Status:        &snap,
 			}
 		}
-		msg := "已成功通过回家漫游接入码连接公司路由器"
+		msg := "已成功通过跨城漫游接入码连接路由器"
 		if res != nil && res.Message != "" {
 			msg = res.Message
 		}
 		return UniversalCodeResult{
 			OK:            true,
 			CodeType:      "roam",
-			TypeLabel:     "回家漫游接入码",
+			TypeLabel:     "跨城漫游接入码",
 			Message:       msg,
 			RoamingResult: res,
+			Status:        &snap,
+		}
+	case "pair_code":
+		targetIP := strings.TrimSpace(routerIP)
+		if parsed.RouterIP != "" {
+			targetIP = parsed.RouterIP
+		}
+		snap, err := a.ClaimPairCode(targetIP, parsed.Code)
+		if err != nil {
+			return UniversalCodeResult{
+				OK:        false,
+				CodeType:  "pair_code",
+				TypeLabel: "局域网配对码",
+				Error:     err.Error(),
+				Status:    &snap,
+			}
+		}
+		return UniversalCodeResult{
+			OK:        true,
+			CodeType:  "pair_code",
+			TypeLabel: "局域网配对码",
+			Message:   fmt.Sprintf("已成功通过配对码绑定路由器 (%s)", snap.RouterIP),
+			Status:    &snap,
 		}
 	default:
 		return UniversalCodeResult{
 			OK:    false,
-			Error: "无法识别该接入码格式：请确认以 cairn-roam:// 开头",
+			Error: "无法识别该内容：请粘贴 8 位配对码（如 ABCD-EFGH）、cairn-roam:// 接入码或导入 .cairn 文件",
 		}
 	}
+}
+
+// ImportConnectCodeAsync handles double-clicked .cairn files or cairn-roam:// protocol links.
+// It opens the control panel immediately and runs unified auto-detection connection in the background.
+func (a *AppController) ImportConnectCodeAsync(rawCode, source string, openPanel bool) {
+	a.mu.Lock()
+	a.pairMessage = "正在导入连接配置并自动建立连接..."
+	tray := a.tray
+	a.mu.Unlock()
+
+	if openPanel {
+		go a.OpenPanel()
+	}
+
+	a.bgWG.Add(1)
+	go func() {
+		defer a.bgWG.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
+		defer cancel()
+		res := a.ApplyUniversalCode(ctx, rawCode)
+		if tray != nil {
+			if res.OK {
+				msg := res.Message
+				if msg == "" {
+					msg = "已成功连接到成蹊路由器"
+				}
+				tray.RequestUpdate(AppNameCN+" · 连接成功", msg)
+			} else {
+				errMsg := res.Error
+				if errMsg == "" {
+					errMsg = "自动导入连接失败，请在控制面板重试"
+				}
+				tray.RequestUpdate(AppNameCN+" · 连接未完成", errMsg)
+			}
+		}
+	}()
 }
 
 func (a *AppController) Shutdown() {

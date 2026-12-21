@@ -161,6 +161,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/roaming-service/uninstall", wp.handleRoamingServiceUninstall)
 	mux.HandleFunc("/api/roaming-service/diagnose-rdp", wp.handleRoamingServiceDiagnoseRDP)
 	mux.HandleFunc("/api/universal-code/apply", wp.handleUniversalCodeApply)
+	mux.HandleFunc("/api/connect/import", wp.handleConnectImport)
 	mux.HandleFunc("/api/env/status", wp.handleEnvStatus)
 	mux.HandleFunc("/api/env/region", wp.handleEnvRegion)
 	mux.HandleFunc("/api/env/sync", wp.handleEnvSync)
@@ -373,12 +374,27 @@ func (wp *WebPanelServer) handlePairCode(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
+	if !wp.requireLocalControlOrigin(w, r) {
+		return
+	}
 	var req struct {
 		RouterIP string `json:"router_ip"`
 		Code     string `json:"code"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, MaxConnectFileBytes+4096)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body"})
+		return
+	}
+	// If user pasted a cairn-roam:// code or .cairn JSON payload here, auto-route through ApplyUniversalCodeWithRouter.
+	if parsed := ParseUnifiedConnectInput(req.Code); parsed.Kind == "roam" {
+		ctx, cancel := context.WithTimeout(r.Context(), 55*time.Second)
+		defer cancel()
+		res := wp.app.ApplyUniversalCodeWithRouter(ctx, req.Code, req.RouterIP)
+		statusCode := http.StatusOK
+		if !res.OK {
+			statusCode = http.StatusBadRequest
+		}
+		writeJSON(w, statusCode, res)
 		return
 	}
 	snap, err := wp.app.ClaimPairCode(req.RouterIP, req.Code)

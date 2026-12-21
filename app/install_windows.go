@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -16,11 +17,21 @@ import (
 )
 
 const (
-	uninstallRegSubkey  = `Software\Microsoft\Windows\CurrentVersion\Uninstall\CairnHelper`
-	installDirLeafName  = "CairnHelper"
-	installExeName      = "CairnHelper.exe"
-	shortcutDisplayName = "成蹊电脑助手.lnk"
+	uninstallRegSubkey      = `Software\Microsoft\Windows\CurrentVersion\Uninstall\CairnHelper`
+	cairnExtRegSubkey       = `Software\Classes\.cairn`
+	cairnProgID             = "CairnHelper.ConnectFile"
+	cairnProgIDRegSubkey    = `Software\Classes\CairnHelper.ConnectFile`
+	cairnRoamProtoRegSubkey = `Software\Classes\cairn-roam`
+	installDirLeafName      = "CairnHelper"
+	installExeName          = "CairnHelper.exe"
+	shortcutDisplayName     = "成蹊电脑助手.lnk"
 )
+
+var companionRuntimeFiles = []string{
+	"easytier-core.exe",
+	"Packet.dll",
+	"wintun.dll",
+}
 
 var (
 	procRegCreateKeyExW = modAdvapi32.NewProc("RegCreateKeyExW")
@@ -30,7 +41,81 @@ var (
 	procCoInitializeEx   = modOle32.NewProc("CoInitializeEx")
 	procCoUninitialize   = modOle32.NewProc("CoUninitialize")
 	procCoCreateInstance = modOle32.NewProc("CoCreateInstance")
+
+	procCreateToolhelp32SnapshotInstall = modKernel32.NewProc("CreateToolhelp32Snapshot")
+	procProcess32FirstWInstall          = modKernel32.NewProc("Process32FirstW")
+	procProcess32NextWInstall           = modKernel32.NewProc("Process32NextW")
 )
+
+type installProcessEntry32W struct {
+	Size            uint32
+	CntUsage        uint32
+	ProcessID       uint32
+	DefaultHeapID   uintptr
+	ModuleID        uint32
+	CntThreads      uint32
+	ParentProcessID uint32
+	PriClassBase    int32
+	Flags           uint32
+	ExeFile         [260]uint16
+}
+
+func canAcquireSingleInstanceMutexProbe() bool {
+	namePtr, err := syscall.UTF16PtrFromString(singleMutexName)
+	if err != nil {
+		return true
+	}
+	h, _, lastErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
+	if h == 0 {
+		return false
+	}
+	_, _, _ = procCloseHandle.Call(h)
+	return lastErr != errAlreadyExists
+}
+
+func findOtherCairnHelperPIDs(selfPID uint32) []uint32 {
+	const th32csSnapProcess = 0x00000002
+	invalidHandle := ^uintptr(0)
+	snap, _, _ := procCreateToolhelp32SnapshotInstall.Call(th32csSnapProcess, 0)
+	if snap == 0 || snap == invalidHandle {
+		return nil
+	}
+	defer procCloseHandle.Call(snap)
+
+	var pe installProcessEntry32W
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	r, _, _ := procProcess32FirstWInstall.Call(snap, uintptr(unsafe.Pointer(&pe)))
+	if r == 0 {
+		return nil
+	}
+	var pids []uint32
+	for {
+		exe := syscall.UTF16ToString(pe.ExeFile[:])
+		if strings.EqualFold(exe, installExeName) && pe.ProcessID != selfPID {
+			pids = append(pids, pe.ProcessID)
+		}
+		pe.Size = uint32(unsafe.Sizeof(pe))
+		r, _, _ = procProcess32NextWInstall.Call(snap, uintptr(unsafe.Pointer(&pe)))
+		if r == 0 {
+			break
+		}
+	}
+	return pids
+}
+
+func forceKillPIDsHidden(pids []uint32) {
+	for _, pid := range pids {
+		if pid == 0 {
+			continue
+		}
+		cmd := exec.Command("taskkill", "/F", "/PID", fmt.Sprintf("%d", pid))
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: 0x08000000,
+		}
+		_ = cmd.Run()
+	}
+}
 
 // InstallOptions controls --install behavior.
 type InstallOptions struct {
@@ -55,10 +140,12 @@ type installPaths struct {
 }
 
 type installRegOps struct {
-	WriteUninstall  func(installDir, installExe, version string, estimatedKB uint32) error
-	DeleteUninstall func() error
-	ClearAutoStart  func() error
-	SyncAutoStart   func(targetExe string) (bool, error)
+	WriteUninstall     func(installDir, installExe, version string, estimatedKB uint32) error
+	DeleteUninstall    func() error
+	WriteAssociations  func(installExe string) error
+	DeleteAssociations func() error
+	ClearAutoStart     func() error
+	SyncAutoStart      func(targetExe string) (bool, error)
 }
 
 // Testable hooks so unit tests run 100% isolated in t.TempDir() and NEVER touch
@@ -113,8 +200,10 @@ func defaultInstallPaths() (installPaths, error) {
 
 func defaultInstallRegOps() installRegOps {
 	return installRegOps{
-		WriteUninstall:  writeHKCUUninstallEntry,
-		DeleteUninstall: deleteHKCUUninstallEntry,
+		WriteUninstall:     writeHKCUUninstallEntry,
+		DeleteUninstall:    deleteHKCUUninstallEntry,
+		WriteAssociations:  writeHKCUConnectAssociations,
+		DeleteAssociations: deleteHKCUConnectAssociations,
 		ClearAutoStart: func() error {
 			return SetAutoStart(false)
 		},
@@ -222,40 +311,152 @@ func writeHKCUUninstallEntry(installDir, installExe, version string, estimatedKB
 	return nil
 }
 
-func deleteHKCUUninstallEntry() error {
-	subPtr, err := syscall.UTF16PtrFromString(uninstallRegSubkey)
+func regDeleteKeyIfExists(root uintptr, subkey string) error {
+	subPtr, err := syscall.UTF16PtrFromString(subkey)
 	if err != nil {
 		return err
 	}
-	r0, _, _ := procRegDeleteKeyW.Call(hkeyCurrentUser, uintptr(unsafe.Pointer(subPtr)))
+	r0, _, _ := procRegDeleteKeyW.Call(root, uintptr(unsafe.Pointer(subPtr)))
 	if r0 != 0 && syscall.Errno(r0) != errFileNotFound {
 		return syscall.Errno(r0)
 	}
 	return nil
 }
 
+func regSetKeyString(root uintptr, subkey, name, value string) error {
+	h, err := regCreateKey(root, subkey)
+	if err != nil {
+		return err
+	}
+	defer regCloseKey(h)
+	return regSetStringOnHandle(h, name, value)
+}
+
+func buildConnectAssociationEntries(installExe string) (map[string]map[string]string, error) {
+	exe := strings.TrimSpace(installExe)
+	if exe == "" || strings.ContainsAny(exe, "\"\r\n\x00") {
+		return nil, errors.New("安装程序路径无效，拒绝写入文件与协议关联")
+	}
+	iconVal := fmt.Sprintf(`"%s",0`, exe)
+	fileCmd := fmt.Sprintf(`"%s" --connect-file "%%1"`, exe)
+	uriCmd := fmt.Sprintf(`"%s" --connect-uri "%%1"`, exe)
+	return map[string]map[string]string{
+		cairnExtRegSubkey: {
+			"": cairnProgID,
+		},
+		cairnProgIDRegSubkey: {
+			"": "成蹊 CairnOS 连接配置文件",
+		},
+		cairnProgIDRegSubkey + `\DefaultIcon`: {
+			"": iconVal,
+		},
+		cairnProgIDRegSubkey + `\shell\open\command`: {
+			"": fileCmd,
+		},
+		cairnRoamProtoRegSubkey: {
+			"":             "URL:CairnOS Roaming Protocol",
+			"URL Protocol": "",
+		},
+		cairnRoamProtoRegSubkey + `\DefaultIcon`: {
+			"": iconVal,
+		},
+		cairnRoamProtoRegSubkey + `\shell\open\command`: {
+			"": uriCmd,
+		},
+	}, nil
+}
+
+var connectAssociationDeleteOrder = []string{
+	cairnExtRegSubkey,
+	cairnProgIDRegSubkey + `\shell\open\command`,
+	cairnProgIDRegSubkey + `\shell\open`,
+	cairnProgIDRegSubkey + `\shell`,
+	cairnProgIDRegSubkey + `\DefaultIcon`,
+	cairnProgIDRegSubkey,
+	cairnRoamProtoRegSubkey + `\shell\open\command`,
+	cairnRoamProtoRegSubkey + `\shell\open`,
+	cairnRoamProtoRegSubkey + `\shell`,
+	cairnRoamProtoRegSubkey + `\DefaultIcon`,
+	cairnRoamProtoRegSubkey,
+}
+
+func writeHKCUConnectAssociations(installExe string) error {
+	entries, err := buildConnectAssociationEntries(installExe)
+	if err != nil {
+		return err
+	}
+	for subkey, vals := range entries {
+		for name, val := range vals {
+			if err := regSetKeyString(hkeyCurrentUser, subkey, name, val); err != nil {
+				return fmt.Errorf("写入注册表关联 %s 失败：%w", subkey, err)
+			}
+		}
+	}
+	return nil
+}
+
+func deleteHKCUConnectAssociations() error {
+	var firstErr error
+	for _, subkey := range connectAssociationDeleteOrder {
+		if err := regDeleteKeyIfExists(hkeyCurrentUser, subkey); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func deleteHKCUUninstallEntry() error {
+	_ = deleteHKCUConnectAssociations()
+	return regDeleteKeyIfExists(hkeyCurrentUser, uninstallRegSubkey)
+}
+
 // stopRunningHelperGracefully signals an existing CairnHelper tray window to exit cleanly
-// via wmCairnQuit and waits briefly for the window to disappear.
+// via wmCairnQuit and polls until all other CairnHelper.exe processes exit and the
+// Local\CairnHelper_SingleInstance_v1 mutex is acquirable (with graceful retry + hidden taskkill fallback).
 func stopRunningHelperGracefully(maxWait time.Duration) {
 	if maxWait <= 0 {
-		maxWait = 4 * time.Second
+		maxWait = 5 * time.Second
 	}
-	classPtr, err := syscall.UTF16PtrFromString(trayWndClassName)
-	if err != nil {
+	selfPID := uint32(os.Getpid())
+	postQuit := func() {
+		classPtr, err := syscall.UTF16PtrFromString(trayWndClassName)
+		if err != nil {
+			return
+		}
+		hwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(classPtr)), 0)
+		if hwnd != 0 {
+			_, _, _ = procPostMessageW.Call(hwnd, wmCairnQuit, 0, 0)
+		}
+	}
+	isGone := func() bool {
+		return canAcquireSingleInstanceMutexProbe() && len(findOtherCairnHelperPIDs(selfPID)) == 0
+	}
+
+	if isGone() {
 		return
 	}
-	hwnd, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(classPtr)), 0)
-	if hwnd == 0 {
-		return
-	}
-	_, _, _ = procPostMessageW.Call(hwnd, wmCairnQuit, 0, 0)
+	postQuit()
 	deadline := time.Now().Add(maxWait)
 	for time.Now().Before(deadline) {
-		time.Sleep(120 * time.Millisecond)
-		h, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(classPtr)), 0)
-		if h == 0 {
-			time.Sleep(150 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
+		if isGone() {
 			return
+		}
+	}
+	// Graceful retry before force-killing lingering processes from other directories.
+	postQuit()
+	time.Sleep(500 * time.Millisecond)
+	if isGone() {
+		return
+	}
+	if others := findOtherCairnHelperPIDs(selfPID); len(others) > 0 {
+		forceKillPIDsHidden(others)
+		killDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(killDeadline) {
+			time.Sleep(150 * time.Millisecond)
+			if isGone() {
+				return
+			}
 		}
 	}
 }
@@ -347,6 +548,7 @@ func copyFileAtomicExe(srcPath, dstPath string) (int64, error) {
 	}
 
 	// Retry rename briefly in case an old CairnHelper.exe is still releasing its file handle.
+	CleanupStaleUpdateBackups(dstPath)
 	var lastErr error
 	for i := 0; i < 15; i++ {
 		if err := os.Rename(tmpPath, dstPath); err == nil {
@@ -359,6 +561,18 @@ func copyFileAtomicExe(srcPath, dstPath string) (int64, error) {
 					return n, nil
 				} else {
 					lastErr = err2
+				}
+			} else {
+				// If dstPath is still locked, rename it aside to .old.<ts> (same pattern as self_update.go).
+				oldPath := fmt.Sprintf("%s.old.%d", dstPath, time.Now().UnixNano())
+				if mvErr := os.Rename(dstPath, oldPath); mvErr == nil {
+					if err2 := os.Rename(tmpPath, dstPath); err2 == nil {
+						_ = os.Remove(oldPath)
+						return n, nil
+					} else {
+						_ = os.Rename(oldPath, dstPath)
+						lastErr = err2
+					}
 				}
 			}
 		}
@@ -383,11 +597,23 @@ func InstallHelperUserLevel(opts InstallOptions) error {
 	}
 
 	// Stop any running instance gracefully before overwriting binary.
-	installStopRunningFn(4 * time.Second)
+	installStopRunningFn(5 * time.Second)
 
 	sizeBytes, err := copyFileAtomicExe(srcExe, paths.InstallExe)
 	if err != nil {
 		return err
+	}
+	// Also copy companion roaming engine files if present alongside srcExe (e.g. installing from portable zip).
+	srcDir := filepath.Dir(srcExe)
+	for _, compName := range companionRuntimeFiles {
+		srcComp := filepath.Join(srcDir, compName)
+		if info, statErr := os.Stat(srcComp); statErr == nil && !info.IsDir() {
+			compBytes, cErr := copyFileAtomicExe(srcComp, filepath.Join(paths.InstallDir, compName))
+			if cErr != nil {
+				return fmt.Errorf("复制漫游组件 %s 失败：%w", compName, cErr)
+			}
+			sizeBytes += compBytes
+		}
 	}
 
 	if paths.StartMenuLink != "" {
@@ -407,6 +633,11 @@ func InstallHelperUserLevel(opts InstallOptions) error {
 	}
 	if regOps.WriteUninstall != nil {
 		if err := regOps.WriteUninstall(paths.InstallDir, paths.InstallExe, AppVersion, estKB); err != nil {
+			return err
+		}
+	}
+	if regOps.WriteAssociations != nil {
+		if err := regOps.WriteAssociations(paths.InstallExe); err != nil {
 			return err
 		}
 	}
@@ -441,6 +672,9 @@ func UninstallHelperUserLevel(opts UninstallOptions) error {
 	regOps := installRegOpsFn()
 	if regOps.ClearAutoStart != nil {
 		_ = regOps.ClearAutoStart()
+	}
+	if regOps.DeleteAssociations != nil {
+		_ = regOps.DeleteAssociations()
 	}
 	if regOps.DeleteUninstall != nil {
 		if err := regOps.DeleteUninstall(); err != nil {
@@ -559,6 +793,9 @@ func comVtblMethod(obj *comObject, index uintptr) uintptr {
 }
 
 func createWindowsShortcut(lnkPath, targetPath, args, workDir, description, iconPath string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	hr, _, _ := procCoInitializeEx.Call(0, 2) // COINIT_APARTMENTTHREADED
 	if hr == 0 || hr == 1 {
 		defer procCoUninitialize.Call()
