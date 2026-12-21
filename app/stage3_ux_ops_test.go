@@ -332,12 +332,15 @@ func TestStage3ValueStats(t *testing.T) {
 	tmpDir := t.TempDir()
 	statsPath := filepath.Join(tmpDir, "value_stats.json")
 
-	// Fixed clock in ISO week 2026-W51 (Dec 16, 2026 is Wednesday of 2026-W51).
-	clock := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	// Use current local clock matching NewValueStatsTracker's default time.Now so initial load() stays in the same ISO week.
+	clock := time.Now()
+	curWeek := ISOWeekKey(clock)
+	nextWeekClock := clock.AddDate(0, 0, 7)
+	nextWeek := ISOWeekKey(nextWeekClock)
 
 	tracker := NewValueStatsTracker(statsPath)
 	tracker.nowFn = func() time.Time { return clock }
-	tracker.current.WeekKey = ISOWeekKey(clock)
+	tracker.current.WeekKey = curWeek
 
 	tracker.AddGuardMinutes(45)
 	tracker.AddGuardMinutes(15)
@@ -349,8 +352,8 @@ func TestStage3ValueStats(t *testing.T) {
 	tracker.SyncDLPInterceptions(9)
 
 	snap := tracker.Snapshot()
-	if snap.WeekKey != "2026-W51" {
-		t.Fatalf("expected WeekKey 2026-W51, got %q", snap.WeekKey)
+	if snap.WeekKey != curWeek {
+		t.Fatalf("expected WeekKey %s, got %q", curWeek, snap.WeekKey)
 	}
 	if snap.GuardMinutes != 60 || snap.AutoHeals != 2 || snap.FastFixHits != 1 || snap.SharedCLISavedCalls != 2 || snap.DLPInterceptions != 9 {
 		t.Fatalf("unexpected stats snapshot: %+v", snap)
@@ -364,19 +367,19 @@ func TestStage3ValueStats(t *testing.T) {
 		t.Fatalf("expected persisted stats to survive reload, got %+v", snap2)
 	}
 
-	// Advance clock to next ISO week (2026-W52) -> rollover resets current & archives previous.
-	clock = time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	// Advance clock to next ISO week -> rollover resets current & archives previous.
+	clock = nextWeekClock
 	reloaded.AddGuardMinutes(10)
 	snapNext := reloaded.Snapshot()
-	if snapNext.WeekKey != "2026-W52" {
-		t.Fatalf("expected WeekKey 2026-W52 after rollover, got %q", snapNext.WeekKey)
+	if snapNext.WeekKey != nextWeek {
+		t.Fatalf("expected WeekKey %s after rollover, got %q", nextWeek, snapNext.WeekKey)
 	}
 	if snapNext.GuardMinutes != 10 || snapNext.AutoHeals != 0 || snapNext.DLPInterceptions != 0 {
 		t.Fatalf("expected rolled-over counters reset, got %+v", snapNext)
 	}
 	prev := reloaded.PreviousWeekSnapshot()
-	if prev == nil || prev.WeekKey != "2026-W51" || prev.GuardMinutes != 60 {
-		t.Fatalf("expected previous week 2026-W51 archived with GuardMinutes=60, got %+v", prev)
+	if prev == nil || prev.WeekKey != curWeek || prev.GuardMinutes != 60 {
+		t.Fatalf("expected previous week %s archived with GuardMinutes=60, got %+v", curWeek, prev)
 	}
 }
 
