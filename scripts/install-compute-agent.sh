@@ -1013,6 +1013,242 @@ EOF
   return 0
 }
 
+json_escape_str() {
+  printf '%s' "${1:-}" | tr -d '[:cntrl:]' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+redact_sensitive_lines() {
+  sed -E \
+    -e 's/(--(mesh-secret|pair-code|token)[[:space:]=]+)"[^"]*"/\1"****"/g' \
+    -e "s/(--(mesh-secret|pair-code|token)[[:space:]=]+)'[^']*'/\1'****'/g" \
+    -e 's/(--(mesh-secret|pair-code|token)[[:space:]=]+)[^[:space:]"'\'']+/\1****/g' \
+    -e 's/(cairntransit:\/\/)[^[:space:]"'\'']+/\1****/g' \
+    -e 's/(ET_NETWORK_SECRET=)"[^"]*"/\1"****"/g' \
+    -e "s/(ET_NETWORK_SECRET=)'[^']*'/\1'****'/g" \
+    -e 's/(ET_NETWORK_SECRET=)[^[:space:]]+/\1****/g' \
+    -e 's/(Bearer[[:space:]]+)[^[:space:]"'\'']+/\1****/g'
+}
+
+is_pair_code_expired_output() {
+  local text="${1:-}"
+  if [[ -z "$text" ]]; then
+    return 1
+  fi
+  if printf '%s\n' "$text" | grep -Eiq '(http[[:space:]]*(400|401)|status[[:space:]:=]*(400|401)|"code"[[:space:]]*:[[:space:]]*(400|401)|400[[:space:]]+bad[[:space:]]+request|401[[:space:]]+unauthorized|expired|invalid[[:space:]_-]*(pair|code|token)?|配对码.*(过期|无效)|已过期|无效的配对码)'; then
+    return 0
+  fi
+  return 1
+}
+
+parse_doctor_cli_ready_count() {
+  local text="${1:-}"
+  local cnt=""
+  cnt="$(printf '%s\n' "$text" | awk '
+    /就绪引擎数/ {
+      if (match($0, /[0-9]+/)) {
+        print substr($0, RSTART, RLENGTH)
+        exit
+      }
+    }
+    /ready_engines=/ {
+      s = $0
+      sub(/.*ready_engines=/, "", s)
+      if (match(s, /^[0-9]+/)) {
+        print substr(s, RSTART, RLENGTH)
+        exit
+      }
+    }
+  ' 2>/dev/null || true)"
+  case "$cnt" in
+    ''|*[!0-9]*) printf '%s' "0" ;;
+    *) printf '%s' "$cnt" ;;
+  esac
+}
+
+probe_router_http_status() {
+  local base_url="${1:-}"
+  case "$base_url" in
+    http://*|https://*) ;;
+    *) printf '%s' "0"; return 0 ;;
+  esac
+  local clean_url="${base_url%/}"
+  local code=""
+  code="$(curl -sS --connect-timeout 3 --max-time "${CURL_PROBE_MAX_TIME}" -o /dev/null -w '%{http_code}' "${clean_url}/api/session" 2>/dev/null || true)"
+  case "$code" in
+    [1-9][0-9][0-9]) printf '%s' "$code" ;;
+    *) printf '%s' "0" ;;
+  esac
+}
+
+detect_current_mesh_ip() {
+  if ! command -v ip >/dev/null 2>&1; then
+    printf '%s' ""
+    return 0
+  fi
+  local found=""
+  found="$(ip -4 -o addr show 2>/dev/null | detect_mesh_ip_from_lines || true)"
+  if [[ -n "$found" ]]; then
+    printf '%s' "$found" | awk '{print $2}'
+    return 0
+  fi
+  printf '%s' ""
+}
+
+detect_port_conflicts_from_ss() {
+  local agent_port="${1:-18620}"
+  local ss_out="${2:-}"
+  if [[ -z "$ss_out" ]]; then
+    printf '%s' "false"
+    return 0
+  fi
+  local has_conflict=""
+  has_conflict="$(printf '%s\n' "$ss_out" | awk -v aport="$agent_port" '
+    {
+      line = $0
+      local_addr = $4
+      if (local_addr == "" || local_addr == "Local") next
+      port = local_addr
+      sub(/.*:/, "", port)
+      if (port == "15888") {
+        if (line ~ /users:\(\(/ && line !~ /easytier/) {
+          print "true"
+          exit
+        }
+      }
+      if (port == aport) {
+        if (line ~ /users:\(\(/ && line !~ /cairn-compute/) {
+          print "true"
+          exit
+        }
+      }
+    }
+  ' 2>/dev/null || true)"
+  if [[ "$has_conflict" == "true" ]]; then
+    printf '%s' "true"
+  else
+    printf '%s' "false"
+  fi
+}
+
+detect_compute_port_conflicts() {
+  local agent_port="${1:-18620}"
+  if ! command -v ss >/dev/null 2>&1; then
+    printf '%s' "false"
+    return 0
+  fi
+  local ss_out=""
+  ss_out="$(ss -H -lntp 2>/dev/null || ss -lntp 2>/dev/null || true)"
+  detect_port_conflicts_from_ss "$agent_port" "$ss_out"
+}
+
+emit_compute_json_report() {
+  local network_ok="${1:-false}"
+  local paired="${2:-false}"
+  local mesh_ip="${3:-}"
+  local router_url="${4:-}"
+  local router_http_status="${5:-0}"
+  local port_conflicts="${6:-false}"
+  local cli_ready_count="${7:-0}"
+  local error_code="${8:-}"
+
+  case "$network_ok" in true|false) ;; *) network_ok="false" ;; esac
+  case "$paired" in true|false) ;; *) paired="false" ;; esac
+  case "$port_conflicts" in true|false) ;; *) port_conflicts="false" ;; esac
+  case "$router_http_status" in ''|*[!0-9]*) router_http_status="0" ;; esac
+  case "$cli_ready_count" in ''|*[!0-9]*) cli_ready_count="0" ;; esac
+
+  local cli_note="底座已就绪，按需登录官方 CLI 即可"
+  if [[ "$paired" != "true" ]]; then
+    cli_note="尚未完成路由器配对"
+  elif [[ "$cli_ready_count" -gt 0 ]]; then
+    cli_note="底座与官方 CLI 均已就绪"
+  fi
+
+  local err_frag=""
+  if [[ -n "$error_code" ]]; then
+    err_frag=",\"error_code\":\"$(json_escape_str "$error_code")\""
+  fi
+
+  printf 'JSON_REPORT={"component":"compute","network_ok":%s,"paired":%s,"mesh_ip":"%s","router_url":"%s","router_http_status":%s,"port_conflicts":%s,"cli_ready_count":%s,"cli_note":"%s"%s}\n' \
+    "$network_ok" \
+    "$paired" \
+    "$(json_escape_str "$mesh_ip")" \
+    "$(json_escape_str "$router_url")" \
+    "$router_http_status" \
+    "$port_conflicts" \
+    "$cli_ready_count" \
+    "$(json_escape_str "$cli_note")" \
+    "$err_frag"
+}
+
+run_agent_init_and_verify() {
+  local target_bin="$1"
+  local os_name="$2"
+  local uid_val="$3"
+  shift 3
+  local init_args=("$@")
+
+  local init_log=""
+  init_log="$(mktemp "${TMP_DIR:-/tmp}/cairn-init.XXXXXX")"
+  local init_rc=0
+  "$target_bin" "${init_args[@]}" > "$init_log" 2>&1 || init_rc=$?
+  local init_out=""
+  init_out="$(cat "$init_log" 2>/dev/null || true)"
+  rm -f "$init_log"
+
+  if [[ -n "$init_out" ]]; then
+    printf '%s\n' "$init_out" | redact_sensitive_lines
+  fi
+
+  local cur_mesh_ip=""
+  cur_mesh_ip="$(detect_current_mesh_ip)"
+  local port_conflicts="false"
+  port_conflicts="$(detect_compute_port_conflicts "$PORT")"
+
+  if [[ "$init_rc" -ne 0 ]]; then
+    local http_status="0"
+    http_status="$(probe_router_http_status "$ROUTER")"
+    local net_ok="false"
+    [[ "$http_status" == "200" ]] && net_ok="true"
+    local err_code="ERR_INIT_FAILED"
+    if [[ -n "$PAIR_CODE" ]] && is_pair_code_expired_output "$init_out"; then
+      err_code="ERR_PAIR_CODE_EXPIRED"
+      echo "[ERROR] ERR_PAIR_CODE_EXPIRED: 配对码已过期或无效（5 分钟有效），请回路由器刷新配对码后重试" >&2
+    fi
+    emit_compute_json_report "$net_ok" "false" "$cur_mesh_ip" "$ROUTER" "$http_status" "$port_conflicts" "0" "$err_code"
+    return "$init_rc"
+  fi
+
+  local doc_log=""
+  doc_log="$(mktemp "${TMP_DIR:-/tmp}/cairn-doctor.XXXXXX")"
+  "$target_bin" doctor > "$doc_log" 2>&1 || true
+  local doc_out=""
+  doc_out="$(cat "$doc_log" 2>/dev/null || true)"
+  rm -f "$doc_log"
+
+  if [[ -n "$doc_out" ]]; then
+    printf '%s\n' "$doc_out" | redact_sensitive_lines
+  fi
+
+  if [[ "$NO_SERVICE" != "1" && "$os_name" == "linux" ]] && command -v systemctl >/dev/null 2>&1; then
+    install_and_restart_compute_service "$target_bin" "$uid_val"
+  fi
+
+  local cli_ready="0"
+  cli_ready="$(parse_doctor_cli_ready_count "$doc_out")"
+  local http_status="0"
+  http_status="$(probe_router_http_status "$ROUTER")"
+  if [[ "$http_status" == "0" ]] && printf '%s\n' "$doc_out" | grep -Fq "路由器连通 : [OK]"; then
+    http_status="200"
+  fi
+  local net_ok="false"
+  [[ "$http_status" == "200" ]] && net_ok="true"
+  port_conflicts="$(detect_compute_port_conflicts "$PORT")"
+
+  emit_compute_json_report "$net_ok" "true" "$cur_mesh_ip" "$ROUTER" "$http_status" "$port_conflicts" "$cli_ready" ""
+  return 0
+}
+
 setup_easytier_mesh() {
   local os_name="$1"
   local arch_raw="$2"
@@ -1094,6 +1330,17 @@ setup_easytier_mesh() {
     wait_for_mesh_ip "$CAIRN_MESH_WAIT_SEC"
   else
     echo "[WARN] 未检测到 systemctl，已生成服务单元 ${unit_file}，请手动拉起 easytier-core" >&2
+  fi
+}
+
+install_and_restart_compute_service() {
+  local target_bin="$1"
+  local uid_val="${2:-$(current_uid)}"
+  "$target_bin" install-service
+  if [[ "$uid_val" -eq 0 ]]; then
+    systemctl restart cairn-compute-agent.service
+  else
+    systemctl --user restart cairn-compute-agent.service
   fi
 }
 
@@ -1239,17 +1486,17 @@ main() {
     [[ -n "$BIND_IP" ]] && init_args+=(--bind "$BIND_IP")
 
     echo "[4/4] 初始化配置并执行体检..."
-    "$target_bin" "${init_args[@]}"
-    "$target_bin" doctor || true
-
-    if [[ "$NO_SERVICE" != "1" && "$os_name" == "linux" ]] && command -v systemctl >/dev/null 2>&1; then
-      "$target_bin" install-service
-    fi
+    run_agent_init_and_verify "$target_bin" "$os_name" "$uid_val" "${init_args[@]}"
   else
     echo "[4/4] 二进制已安装就绪。请运行以下命令完成配对初始化："
     echo "  ${target_bin} init --router http://<路由IP> --pair-code <8位配对码>"
     echo "  ${target_bin} doctor"
     echo "  ${target_bin} install-service"
+    local cur_mesh_ip=""
+    cur_mesh_ip="$(detect_current_mesh_ip)"
+    local port_conflicts="false"
+    port_conflicts="$(detect_compute_port_conflicts "$PORT")"
+    emit_compute_json_report "false" "false" "$cur_mesh_ip" "$ROUTER" "0" "$port_conflicts" "0" ""
   fi
 }
 
