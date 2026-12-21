@@ -29,6 +29,8 @@ EASYTIER_VERSION="latest"
 EASYTIER_FALLBACK_VERSION="v2.6.4"
 EASYTIER_REPO="EasyTier/EasyTier"
 CURL_CONNECT_TIMEOUT="${CAIRN_CURL_CONNECT_TIMEOUT:-10}"
+CURL_MAX_TIME="${CAIRN_CURL_MAX_TIME:-60}"
+CURL_PROBE_MAX_TIME="${CAIRN_CURL_PROBE_MAX_TIME:-10}"
 
 TMP_DIR=""
 
@@ -38,6 +40,8 @@ CAIRN_PROC_SWAPS="${CAIRN_PROC_SWAPS:-/proc/swaps}"
 CAIRN_FSTAB_PATH="${CAIRN_FSTAB_PATH:-/etc/fstab}"
 CAIRN_SWAPFILE_PATH="${CAIRN_SWAPFILE_PATH:-/swapfile-cairn}"
 CAIRN_MESH_WAIT_SEC="${CAIRN_MESH_WAIT_SEC:-20}"
+CAIRN_OPT_EASYTIER_DIR="${CAIRN_OPT_EASYTIER_DIR:-/opt/easytier}"
+CAIRN_EASYTIER_CLI_BIN="${CAIRN_EASYTIER_CLI_BIN:-}"
 
 usage() {
   cat <<'EOF'
@@ -328,6 +332,65 @@ is_valid_binary_file() {
   return 0
 }
 
+is_valid_zip_file() {
+  local f="$1"
+  if ! is_valid_binary_file "$f"; then
+    return 1
+  fi
+  # Check ZIP magic header ("PK" = 0x50 0x4b) using POSIX/BusyBox-safe head + od (avoid GNU-only od -N2)
+  if command -v od >/dev/null 2>&1; then
+    local magic=""
+    magic="$(head -c 2 "$f" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \t\r\n' || true)"
+    if [[ "$magic" != "504b" ]]; then
+      return 1
+    fi
+  fi
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -tqq "$f" >/dev/null 2>&1 || return 1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    sys.exit(0 if zf.testzip() is None else 1)' "$f" >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+
+link_or_copy_existing_bin() {
+  local src_path="$1"
+  local dst_path="$2"
+  if [[ ! -f "$src_path" || ! -x "$src_path" ]]; then
+    return 1
+  fi
+  if [[ -f "$dst_path" && -x "$dst_path" ]]; then
+    return 0
+  fi
+  if [[ "$src_path" == "$dst_path" || "$src_path" -ef "$dst_path" ]]; then
+    return 0
+  fi
+  # Resolve relative src_path to absolute before symlinking to prevent self-referential/broken links
+  local abs_src="$src_path"
+  case "$abs_src" in
+    /*) ;;
+    *)
+      local src_dir
+      src_dir="$(cd "$(dirname "$abs_src")" 2>/dev/null && pwd || true)"
+      if [[ -n "$src_dir" ]]; then
+        abs_src="${src_dir}/$(basename "$abs_src")"
+      else
+        abs_src=""
+      fi
+      ;;
+  esac
+  local dst_dir
+  dst_dir="$(dirname "$dst_path")"
+  mkdir -p "$dst_dir"
+  if [[ -n "$abs_src" ]] && ln -sf "$abs_src" "$dst_path" 2>/dev/null && [[ -f "$dst_path" && -x "$dst_path" ]]; then
+    return 0
+  fi
+  install -m 0755 "$src_path" "$dst_path"
+  [[ -f "$dst_path" && -x "$dst_path" ]]
+}
+
 is_mirror_disabled_token() {
   local lower
   lower="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
@@ -423,14 +486,79 @@ extract_zip_archive() {
   return 1
 }
 
+download_easytier_from_urls() {
+  local tmp_dir="$1"
+  shift
+  local u=""
+  for u in "$@"; do
+    local candidate="${tmp_dir}/easytier-download"
+    rm -f "$candidate"
+    if curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_MAX_TIME}" "$u" -o "$candidate" 2>/dev/null; then
+      case "$u" in
+        *.zip)
+          if is_valid_zip_file "$candidate"; then
+            EASYTIER_DOWNLOADED_PATH="$candidate"
+            EASYTIER_DOWNLOADED_IS_ZIP="1"
+            EASYTIER_DOWNLOADED_URL="$u"
+            return 0
+          fi
+          ;;
+        *)
+          if is_valid_binary_file "$candidate"; then
+            EASYTIER_DOWNLOADED_PATH="$candidate"
+            EASYTIER_DOWNLOADED_IS_ZIP="0"
+            EASYTIER_DOWNLOADED_URL="$u"
+            return 0
+          fi
+          ;;
+      esac
+    fi
+  done
+  return 1
+}
+
 install_easytier_binary() {
   local et_arch="$1"
   local target_bin="$2"
   local tmp_dir="$3"
+  local target_dir
+  target_dir="$(dirname "$target_bin")"
+  local target_cli="${target_dir}/easytier-cli"
+  local opt_core="${CAIRN_OPT_EASYTIER_DIR}/easytier-core"
+  local opt_cli="${CAIRN_OPT_EASYTIER_DIR}/easytier-cli"
 
-  if [[ -x "$target_bin" ]]; then
+  if [[ -f "$target_bin" && -x "$target_bin" ]]; then
+    if [[ ! ( -f "$target_cli" && -x "$target_cli" ) && -f "$opt_cli" && -x "$opt_cli" ]]; then
+      link_or_copy_existing_bin "$opt_cli" "$target_cli" || true
+    fi
     echo "  -> 已存在可执行文件 ${target_bin}，跳过重复下载"
     return 0
+  fi
+
+  # Prefer reusing pre-installed /opt/easytier/easytier-core (and easytier-cli) before downloading
+  if [[ -f "$opt_core" && -x "$opt_core" ]]; then
+    if link_or_copy_existing_bin "$opt_core" "$target_bin"; then
+      if [[ -f "$opt_cli" && -x "$opt_cli" && ! ( -f "$target_cli" && -x "$target_cli" ) ]]; then
+        link_or_copy_existing_bin "$opt_cli" "$target_cli" || true
+      fi
+      echo "  -> 检测到本机已安装 ${opt_core}，直接复用至 ${target_bin}（跳过重复下载）"
+      return 0
+    fi
+  fi
+
+  # Next check if easytier-core is already available on PATH
+  local path_core=""
+  path_core="$(command -v easytier-core 2>/dev/null || true)"
+  if [[ -n "$path_core" && -f "$path_core" && -x "$path_core" ]]; then
+    if link_or_copy_existing_bin "$path_core" "$target_bin"; then
+      local path_cli
+      path_cli="$(dirname "$path_core")/easytier-cli"
+      if [[ -f "$path_cli" && -x "$path_cli" && ! ( -f "$target_cli" && -x "$target_cli" ) ]]; then
+        link_or_copy_existing_bin "$path_cli" "$target_cli" || true
+      fi
+      echo "  -> 检测到 PATH 已存在 ${path_core}，直接复用至 ${target_bin}（跳过重复下载）"
+      return 0
+    fi
   fi
 
   local explicit_mirror
@@ -438,70 +566,72 @@ install_easytier_binary() {
   local fallback_mirror
   fallback_mirror="$(resolve_fallback_mirror)"
 
-  local urls=()
+  EASYTIER_DOWNLOADED_PATH=""
+  EASYTIER_DOWNLOADED_IS_ZIP="0"
+  EASYTIER_DOWNLOADED_URL=""
+
   if [[ -n "$explicit_mirror" ]]; then
+    local explicit_urls=()
     if [[ "$EASYTIER_VERSION" != "latest" ]]; then
-      urls+=("${explicit_mirror}/easytier-linux-${et_arch}-${EASYTIER_VERSION}.zip")
+      explicit_urls+=("${explicit_mirror}/easytier-linux-${et_arch}-${EASYTIER_VERSION}.zip")
     fi
-    urls+=("${explicit_mirror}/easytier-linux-${et_arch}-${EASYTIER_FALLBACK_VERSION}.zip")
-    urls+=("${explicit_mirror}/easytier-linux-${et_arch}.zip")
-    urls+=("${explicit_mirror}/easytier-core-linux-${et_arch}")
+    explicit_urls+=("${explicit_mirror}/easytier-linux-${et_arch}-${EASYTIER_FALLBACK_VERSION}.zip")
+    explicit_urls+=("${explicit_mirror}/easytier-linux-${et_arch}.zip")
+    explicit_urls+=("${explicit_mirror}/easytier-core-linux-${et_arch}")
+    download_easytier_from_urls "$tmp_dir" "${explicit_urls[@]}" || true
   else
-    if [[ "$EASYTIER_VERSION" == "latest" ]]; then
-      local resolved_tag=""
-      resolved_tag="$(curl -fsSLI --connect-timeout "${CURL_CONNECT_TIMEOUT}" "https://github.com/${EASYTIER_REPO}/releases/latest" 2>/dev/null \
-        | awk 'tolower($1)=="location:" { print $2 }' | tr -d '\r\n' | sed 's#.*/tag/##' || true)"
-      if [[ -n "$resolved_tag" ]]; then
-        urls+=("https://github.com/${EASYTIER_REPO}/releases/download/${resolved_tag}/easytier-linux-${et_arch}-${resolved_tag}.zip")
-      fi
-      urls+=("https://github.com/${EASYTIER_REPO}/releases/latest/download/easytier-linux-${et_arch}.zip")
-      urls+=("https://github.com/${EASYTIER_REPO}/releases/latest/download/easytier-core-linux-${et_arch}")
-    else
-      urls+=("https://github.com/${EASYTIER_REPO}/releases/download/${EASYTIER_VERSION}/easytier-linux-${et_arch}-${EASYTIER_VERSION}.zip")
-      urls+=("https://github.com/${EASYTIER_REPO}/releases/download/${EASYTIER_VERSION}/easytier-linux-${et_arch}.zip")
-      urls+=("https://github.com/${EASYTIER_REPO}/releases/download/${EASYTIER_VERSION}/easytier-core-linux-${et_arch}")
-    fi
+    # 1. Prefer domestic COS fallback mirror first (fast & reliable in mainland China)
     if [[ -n "$fallback_mirror" ]]; then
+      local cos_urls=()
       if [[ "$EASYTIER_VERSION" != "latest" && "$EASYTIER_VERSION" != "$EASYTIER_FALLBACK_VERSION" ]]; then
-        urls+=("${fallback_mirror}/easytier-linux-${et_arch}-${EASYTIER_VERSION}.zip")
+        cos_urls+=("${fallback_mirror}/easytier-linux-${et_arch}-${EASYTIER_VERSION}.zip")
       fi
-      urls+=("${fallback_mirror}/easytier-linux-${et_arch}-${EASYTIER_FALLBACK_VERSION}.zip")
-      urls+=("${fallback_mirror}/easytier-linux-${et_arch}.zip")
-      urls+=("${fallback_mirror}/easytier-core-linux-${et_arch}")
+      cos_urls+=("${fallback_mirror}/easytier-linux-${et_arch}-${EASYTIER_FALLBACK_VERSION}.zip")
+      cos_urls+=("${fallback_mirror}/easytier-linux-${et_arch}.zip")
+      cos_urls+=("${fallback_mirror}/easytier-core-linux-${et_arch}")
+      if download_easytier_from_urls "$tmp_dir" "${cos_urls[@]}"; then
+        echo "  -> 已从国内备源下载 EasyTier: ${EASYTIER_DOWNLOADED_URL}"
+      fi
+    fi
+
+    # 2. Fallback to GitHub direct -> gh-proxy.org -> cdn.gh-proxy.com
+    if [[ -z "$EASYTIER_DOWNLOADED_PATH" ]]; then
+      local gh_urls=()
+      if [[ "$EASYTIER_VERSION" == "latest" ]]; then
+        local resolved_tag=""
+        resolved_tag="$(curl -fsSLI --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_PROBE_MAX_TIME}" "https://github.com/${EASYTIER_REPO}/releases/latest" 2>/dev/null \
+          | awk 'tolower($1)=="location:" { loc=$2 } END { print loc }' | tr -d '\r\n' | sed 's#.*/tag/##' || true)"
+        if [[ -n "$resolved_tag" ]] && printf '%s\n' "$resolved_tag" | grep -Eq '^v?[0-9A-Za-z._-]+$'; then
+          gh_urls+=("https://github.com/${EASYTIER_REPO}/releases/download/${resolved_tag}/easytier-linux-${et_arch}-${resolved_tag}.zip")
+        fi
+        gh_urls+=("https://github.com/${EASYTIER_REPO}/releases/download/${EASYTIER_FALLBACK_VERSION}/easytier-linux-${et_arch}-${EASYTIER_FALLBACK_VERSION}.zip")
+        gh_urls+=("https://github.com/${EASYTIER_REPO}/releases/latest/download/easytier-linux-${et_arch}.zip")
+        gh_urls+=("https://github.com/${EASYTIER_REPO}/releases/latest/download/easytier-core-linux-${et_arch}")
+      else
+        gh_urls+=("https://github.com/${EASYTIER_REPO}/releases/download/${EASYTIER_VERSION}/easytier-linux-${et_arch}-${EASYTIER_VERSION}.zip")
+        gh_urls+=("https://github.com/${EASYTIER_REPO}/releases/download/${EASYTIER_VERSION}/easytier-linux-${et_arch}.zip")
+        gh_urls+=("https://github.com/${EASYTIER_REPO}/releases/download/${EASYTIER_VERSION}/easytier-core-linux-${et_arch}")
+      fi
+
+      local remote_urls=()
+      local gu=""
+      for gu in "${gh_urls[@]}"; do
+        remote_urls+=("$gu")
+      done
+      for gu in "${gh_urls[@]}"; do
+        remote_urls+=("https://gh-proxy.org/${gu}")
+      done
+      for gu in "${gh_urls[@]}"; do
+        remote_urls+=("https://cdn.gh-proxy.com/${gu}")
+      done
+      if download_easytier_from_urls "$tmp_dir" "${remote_urls[@]}"; then
+        echo "  -> 已下载 EasyTier: ${EASYTIER_DOWNLOADED_URL}"
+      fi
     fi
   fi
 
-  local downloaded=""
-  local dl_is_zip="0"
-  local u=""
-  local tried_primary_fail="0"
-  for u in "${urls[@]}"; do
-    local candidate="${tmp_dir}/easytier-download"
-    rm -f "$candidate"
-    if [[ -n "$fallback_mirror" && "$tried_primary_fail" == "1" ]]; then
-      case "$u" in
-        "${fallback_mirror}"/*)
-          echo "  -> GitHub 主源下载 EasyTier 失败，自动回退国内备源: ${u}"
-          tried_primary_fail="2"
-          ;;
-      esac
-    fi
-    if curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" "$u" -o "$candidate" 2>/dev/null && is_valid_binary_file "$candidate"; then
-      case "$u" in
-        *.zip)
-          dl_is_zip="1"
-          ;;
-        *)
-          dl_is_zip="0"
-          ;;
-      esac
-      downloaded="$candidate"
-      break
-    fi
-    if [[ "$tried_primary_fail" == "0" ]]; then
-      tried_primary_fail="1"
-    fi
-  done
+  local downloaded="$EASYTIER_DOWNLOADED_PATH"
+  local dl_is_zip="$EASYTIER_DOWNLOADED_IS_ZIP"
 
   if [[ -z "$downloaded" ]]; then
     echo "[ERROR] 下载 easytier-core 失败（架构 ${et_arch}），请检查网络或指定 --mirror" >&2
@@ -509,10 +639,12 @@ install_easytier_binary() {
   fi
 
   local extracted_bin=""
+  local extracted_cli=""
   if [[ "$dl_is_zip" == "1" ]]; then
     local unzip_dir="${tmp_dir}/easytier-unzip"
     extract_zip_archive "$downloaded" "$unzip_dir"
     extracted_bin="$(find "$unzip_dir" -type f -name 'easytier-core' | head -n 1 || true)"
+    extracted_cli="$(find "$unzip_dir" -type f -name 'easytier-cli' | head -n 1 || true)"
   else
     extracted_bin="$downloaded"
   fi
@@ -523,9 +655,12 @@ install_easytier_binary() {
   fi
 
   install -m 0755 "$extracted_bin" "$target_bin"
-  if [[ ! -x "$target_bin" ]]; then
+  if [[ ! ( -f "$target_bin" && -x "$target_bin" ) ]]; then
     echo "[ERROR] easytier-core 安装后不可执行: ${target_bin}" >&2
     return 1
+  fi
+  if [[ -n "$extracted_cli" && ! ( -f "$target_cli" && -x "$target_cli" ) ]] && is_valid_binary_file "$extracted_cli"; then
+    install -m 0755 "$extracted_cli" "$target_cli" 2>/dev/null || true
   fi
   echo "  -> easytier-core 已安装至 ${target_bin}"
 }
@@ -548,8 +683,8 @@ download_compute_agent_and_sums() {
       echo "  -> 主源下载失败，自动回退国内备源 (${src})..."
     fi
     rm -f "${tmp_dir}/${bin_name}" "${tmp_dir}/SHA256SUMS.txt"
-    if curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" "${src}/${bin_name}" -o "${tmp_dir}/${bin_name}" \
-      && curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" "${src}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt" \
+    if curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_MAX_TIME}" "${src}/${bin_name}" -o "${tmp_dir}/${bin_name}" \
+      && curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_MAX_TIME}" "${src}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt" \
       && is_valid_binary_file "${tmp_dir}/${bin_name}" \
       && [[ -s "${tmp_dir}/SHA256SUMS.txt" ]]; then
       return 0
@@ -604,6 +739,277 @@ wait_for_mesh_ip() {
     elapsed=$(( elapsed + 1 ))
   done
   echo "[WARN] 等待 ${max_sec}s 仍未检测到异地组网私网 IP (10.x / 100.64.x)，将继续初始化（请稍后检查 cairn-easytier 服务状态）" >&2
+  return 0
+}
+
+find_easytier_cli() {
+  local install_dir="${1:-}"
+  if [[ -n "${CAIRN_EASYTIER_CLI_BIN:-}" && -f "${CAIRN_EASYTIER_CLI_BIN}" && -x "${CAIRN_EASYTIER_CLI_BIN}" ]]; then
+    printf '%s' "${CAIRN_EASYTIER_CLI_BIN}"
+    return 0
+  fi
+  if [[ -n "$install_dir" && -f "${install_dir}/easytier-cli" && -x "${install_dir}/easytier-cli" ]]; then
+    printf '%s' "${install_dir}/easytier-cli"
+    return 0
+  fi
+  local from_path=""
+  from_path="$(command -v easytier-cli 2>/dev/null || true)"
+  if [[ -n "$from_path" && -f "$from_path" && -x "$from_path" ]]; then
+    printf '%s' "$from_path"
+    return 0
+  fi
+  if [[ -f "${CAIRN_OPT_EASYTIER_DIR}/easytier-cli" && -x "${CAIRN_OPT_EASYTIER_DIR}/easytier-cli" ]]; then
+    printf '%s' "${CAIRN_OPT_EASYTIER_DIR}/easytier-cli"
+    return 0
+  fi
+  return 1
+}
+
+extract_url_scheme() {
+  case "$1" in
+    https://*) printf '%s' "https" ;;
+    http://*)  printf '%s' "http" ;;
+    *)         printf '%s' "" ;;
+  esac
+}
+
+extract_url_host() {
+  local url="$1"
+  local rest="${url#http://}"
+  if [[ "$rest" == "$url" ]]; then
+    rest="${url#https://}"
+  fi
+  rest="${rest%%/*}"
+  rest="${rest%%:*}"
+  printf '%s' "$rest"
+}
+
+extract_url_port() {
+  local url="$1"
+  local rest="${url#http://}"
+  if [[ "$rest" == "$url" ]]; then
+    rest="${url#https://}"
+  fi
+  local hostport="${rest%%/*}"
+  case "$hostport" in
+    *:*)
+      local p="${hostport##*:}"
+      if printf '%s\n' "$p" | grep -Eq '^[0-9]{1,5}$'; then
+        printf '%s' "$p"
+        return 0
+      fi
+      ;;
+  esac
+  printf '%s' ""
+}
+
+is_valid_cairnos_session_body() {
+  local body_file="$1"
+  if [[ ! -s "$body_file" ]]; then
+    return 1
+  fi
+  if head -c 128 "$body_file" 2>/dev/null | grep -Eiq '<!doctype|<html'; then
+    return 1
+  fi
+  # Must start with JSON object brace (ignoring leading whitespace)
+  if ! tr -d '\r\n' < "$body_file" 2>/dev/null | grep -Eq '^[[:space:]]*\{'; then
+    return 1
+  fi
+  # Must contain recognizable CairnOS /api/session JSON fields
+  if grep -Eq '"(authenticated|auth_enabled|brand|capabilities|setup_required)"[[:space:]]*:' "$body_file" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+probe_cairnos_router_session() {
+  local base_url="$1"
+  local tmp_dir="${2:-${TMP_DIR:-/tmp}}"
+  case "$base_url" in
+    http://*|https://*) ;;
+    *) return 1 ;;
+  esac
+  local clean_url="${base_url%/}"
+  local body_file=""
+  body_file="$(mktemp "${tmp_dir}/router-session-probe.XXXXXX")" || return 1
+  local http_code=""
+  # Deliberately omit -L (no redirects) and enforce strict connect/max-time bounds
+  http_code="$(curl -sS --connect-timeout 3 --max-time "${CURL_PROBE_MAX_TIME}" -o "$body_file" -w '%{http_code}' "${clean_url}/api/session" 2>/dev/null || true)"
+  local ok="1"
+  if [[ "$http_code" == "200" ]] && is_valid_cairnos_session_body "$body_file"; then
+    ok="0"
+  fi
+  rm -f "$body_file"
+  return "$ok"
+}
+
+# Parse RFC1918 /24 proxy_cidrs from `easytier-cli route` table output and emit canonical `.1` gateway IPs.
+# Strictly filters to RFC1918 /24 network prefixes (x.y.z.0/24) in the `proxy_cidrs` column only.
+# Uses POSIX/mawk-compatible regex (no {m,n} interval quantifiers) and rejects leading-zero octets (octal SSRF).
+parse_rfc1918_slash24_gateways_from_route() {
+  local preferred_ipv4="${1:-}"
+  awk -v pref_ip="$preferred_ipv4" '
+    function trim(s) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+      return s
+    }
+    function is_valid_octet(s) {
+      if (s !~ /^[0-9]+$/) return 0
+      if (length(s) > 3) return 0
+      if (length(s) > 1 && substr(s, 1, 1) == "0") return 0
+      if ((s + 0) > 255) return 0
+      return 1
+    }
+    function parse_rfc1918_slash24_gw(cidr,    parts, octs, o1, o2, o3) {
+      if (cidr !~ /^[0-9]+\.[0-9]+\.[0-9]+\.0\/24$/) return ""
+      split(cidr, parts, "/")
+      split(parts[1], octs, ".")
+      if (!is_valid_octet(octs[1]) || !is_valid_octet(octs[2]) || !is_valid_octet(octs[3])) return ""
+      o1 = octs[1] + 0; o2 = octs[2] + 0; o3 = octs[3] + 0
+      if (o1 == 10 || (o1 == 172 && o2 >= 16 && o2 <= 31) || (o1 == 192 && o2 == 168)) {
+        return sprintf("%d.%d.%d.1", o1, o2, o3)
+      }
+      return ""
+    }
+    BEGIN {
+      FS = "|"
+      ip_col = 0
+      proxy_col = 0
+      pref_n = 0
+      other_n = 0
+    }
+    /^\|/ {
+      if (proxy_col == 0) {
+        for (i = 1; i <= NF; i++) {
+          h = tolower(trim($i))
+          if (h == "ipv4") ip_col = i
+          if (h == "proxy_cidrs") proxy_col = i
+        }
+        next
+      }
+      if (proxy_col > NF) next
+      row_ip = (ip_col > 0 && ip_col <= NF) ? trim($ip_col) : ""
+      sub(/\/.*/, "", row_ip)
+      raw_cidrs = trim($proxy_col)
+      if (raw_cidrs == "" || raw_cidrs == "-" || tolower(raw_cidrs) == "none") next
+      n = split(raw_cidrs, items, /[,[:space:]]+/)
+      for (j = 1; j <= n; j++) {
+        gw = parse_rfc1918_slash24_gw(trim(items[j]))
+        if (gw == "") continue
+        if (pref_ip != "" && row_ip == pref_ip) {
+          if (!(gw in seen_pref)) {
+            seen_pref[gw] = 1
+            pref_list[++pref_n] = gw
+          }
+        } else {
+          if (!(gw in seen_other)) {
+            seen_other[gw] = 1
+            other_list[++other_n] = gw
+          }
+        }
+      }
+    }
+    END {
+      for (i = 1; i <= pref_n; i++) {
+        gw = pref_list[i]
+        if (!(gw in printed)) {
+          printed[gw] = 1
+          print gw
+        }
+      }
+      for (i = 1; i <= other_n; i++) {
+        gw = other_list[i]
+        if (!(gw in printed)) {
+          printed[gw] = 1
+          print gw
+        }
+      }
+    }
+  '
+}
+
+resolve_reachable_router_url() {
+  local orig_router="$1"
+  local install_dir="$2"
+  local tmp_dir="${3:-${TMP_DIR:-/tmp}}"
+
+  if [[ -z "$orig_router" ]]; then
+    return 0
+  fi
+  local orig_scheme=""
+  orig_scheme="$(extract_url_scheme "$orig_router")"
+  if [[ -z "$orig_scheme" ]]; then
+    return 0
+  fi
+
+  if probe_cairnos_router_session "$orig_router" "$tmp_dir"; then
+    return 0
+  fi
+
+  local et_cli=""
+  et_cli="$(find_easytier_cli "$install_dir" || true)"
+  if [[ -z "$et_cli" ]]; then
+    echo "[ROUTER] 提示：当前 --router (${orig_router}) 探测 /api/session 未响应，且未找到 easytier-cli，保持原地址继续" >&2
+    return 0
+  fi
+
+  echo "[ROUTER] 传入地址 ${orig_router} 当前不可达（可能路由器处于 --no-tun 代理子网模式），尝试从 EasyTier 路由表探测 LAN 网关..."
+  local route_out=""
+  route_out="$("$et_cli" -p 127.0.0.1:15888 route 2>/dev/null || true)"
+  if [[ -z "$route_out" ]]; then
+    echo "[ROUTER] 未获取到 EasyTier 路由表（127.0.0.1:15888），保持原地址 ${orig_router}" >&2
+    return 0
+  fi
+
+  local orig_host=""
+  orig_host="$(extract_url_host "$orig_router")"
+  local orig_port=""
+  orig_port="$(extract_url_port "$orig_router")"
+  local gw_ip=""
+  local candidates=""
+  candidates="$(printf '%s\n' "$route_out" | parse_rfc1918_slash24_gateways_from_route "$orig_host" || true)"
+  if [[ -z "$candidates" ]]; then
+    echo "[ROUTER] EasyTier 路由表中未发现 RFC1918 /24 proxy_cidrs，保持原地址 ${orig_router}" >&2
+    return 0
+  fi
+
+  # Preserve original scheme (never downgrade https:// to plaintext http://) and try explicit port first
+  local found_url=""
+  while IFS= read -r gw_ip; do
+    if [[ -z "$gw_ip" ]]; then
+      continue
+    fi
+    local probe_urls=()
+    if [[ -n "$orig_port" ]]; then
+      probe_urls+=("${orig_scheme}://${gw_ip}:${orig_port}")
+      if [[ "$orig_scheme" == "http" && "$orig_port" != "80" ]]; then
+        probe_urls+=("http://${gw_ip}")
+      fi
+    else
+      probe_urls+=("${orig_scheme}://${gw_ip}")
+    fi
+    local cand_url=""
+    for cand_url in "${probe_urls[@]}"; do
+      echo "  -> 探测候选 LAN 网关: ${cand_url}/api/session ..."
+      if probe_cairnos_router_session "$cand_url" "$tmp_dir"; then
+        found_url="$cand_url"
+        break
+      fi
+    done
+    if [[ -n "$found_url" ]]; then
+      break
+    fi
+  done <<EOF
+${candidates}
+EOF
+
+  if [[ -n "$found_url" ]]; then
+    echo "[ROUTER] [OK] 已验证 CairnOS 路由器（GET ${found_url}/api/session HTTP 200），自动回退配对地址：${orig_router} -> ${found_url}"
+    ROUTER="$found_url"
+    return 0
+  fi
+
+  echo "[ROUTER] 所有候选 LAN 网关均未通过 CairnOS /api/session 校验，保持原地址 ${orig_router}（绝不向未验证地址发送配对码）" >&2
   return 0
 }
 
@@ -824,6 +1230,8 @@ main() {
   echo "[3/4] 已安装至 ${target_bin}"
 
   if [[ -n "$ROUTER" && ( -n "$PAIR_CODE" || -n "$TOKEN" ) ]]; then
+    resolve_reachable_router_url "$ROUTER" "$install_dir" "$TMP_DIR"
+
     local init_args=(init --router "$ROUTER" --port "$PORT")
     [[ -n "$PAIR_CODE" ]] && init_args+=(--pair-code "$PAIR_CODE")
     [[ -n "$TOKEN" ]] && init_args+=(--token "$TOKEN")
