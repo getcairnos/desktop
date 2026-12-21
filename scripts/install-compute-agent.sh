@@ -41,31 +41,31 @@ CAIRN_MESH_WAIT_SEC="${CAIRN_MESH_WAIT_SEC:-20}"
 
 usage() {
   cat <<'EOF'
-鐢ㄦ硶:
+用法:
   curl -fsSL https://raw.githubusercontent.com/getcairnos/desktop/main/scripts/install-compute-agent.sh | bash -s -- \
     --router http://10.126.126.1 --pair-code ABCD-EFGH
 
-鍙€夊弬鏁?
-  --router <URL>             鎴愯箠璺敱鍣ㄥ湴鍧€锛堝繀濉紝渚嬪 http://10.126.126.1锛?
-  --pair-code <CODE>         璺敱鍣ㄩ厤瀵圭爜锛堜笌 --token 浜岄€変竴锛?
-  --token <TOKEN>            宸叉湁 HostToken锛堜笌 --pair-code 浜岄€変竴锛?
-  --node-name <NAME>         鑺傜偣鍚嶇О锛堥粯璁や富鏈哄悕锛?
-  --bind <IP>                缃戝叧绉佺綉/缁勭綉鐩戝惉 IP锛堜弗绂?0.0.0.0 鎴栧叕缃?IP锛?
-  --port <PORT>              鏈湴 OpenAI 缃戝叧绔彛锛堥粯璁?18620锛?
-  --mesh-name <NAME>         EasyTier 寮傚湴缁勭綉缃戠粶鍚嶏紙涓?--mesh-secret 鍚屾椂浼犲叆鏃惰嚜鍔ㄨ仈鍔級
-  --mesh-secret <SECRET>     EasyTier 寮傚湴缁勭綉瀵嗛挜锛堜粎鍐欏叆 0600 鏉冮檺 env 鏂囦欢锛屼弗绂佹墦鍗版槑鏂囷級
-  --mesh-peers <PEERS>       EasyTier 瀵圭鑺傜偣鍦板潃锛堟敮鎸侀€楀彿鍒嗛殧鎴栧娆′紶鍏ワ紝濡?tcp://a:11010,udp://b:11010锛?
-  --easytier-version <TAG>   鎸囧畾 EasyTier 鐗堟湰鏍囩锛堥粯璁?latest锛?
-  --mirror <URL>             Release 涓嬭浇闀滃儚鍓嶇紑锛堜紭鍏堜娇鐢ㄨ闀滃儚锛涗紶 off/none 绂佺敤榛樿鍥藉唴澶囨簮锛屼害鍙敤鐜鍙橀噺 CAIRN_COMPUTE_MIRROR_URL 瑕嗙洊榛樿澶囨簮锛?
-  --version <TAG>            鎸囧畾 cairn-compute-agent 鐗堟湰鏍囩锛堥粯璁?latest锛?
-  --no-service               浠呭畨瑁呭苟鍒濆鍖栵紝涓嶈嚜鍔ㄦ敞鍐?systemd 鏈嶅姟
-  --dry-run                  婕旂粌妯″紡锛氭牎楠屽弬鏁板苟鎵撳嵃璁″垝鎿嶄綔锛堣嚜鍔ㄨ劚鏁忥級锛屼笉淇敼绯荤粺
+可选参数:
+  --router <URL>             成蹊路由器地址（必填，例如 http://10.126.126.1）
+  --pair-code <CODE>         路由器配对码（与 --token 二选一）
+  --token <TOKEN>            已有 HostToken（与 --pair-code 二选一）
+  --node-name <NAME>         节点名称（默认主机名）
+  --bind <IP>                网关私网/组网监听 IP（严禁 0.0.0.0 或公网 IP）
+  --port <PORT>              本地 OpenAI 网关端口（默认 18620）
+  --mesh-name <NAME>         EasyTier 异地组网网络名（与 --mesh-secret 同时传入时自动联动）
+  --mesh-secret <SECRET>     EasyTier 异地组网密钥（仅写入 0600 权限 env 文件，严禁打印明文）
+  --mesh-peers <PEERS>       EasyTier 对端节点地址（支持逗号分隔或多次传入，如 tcp://a:11010,udp://b:11010）
+  --easytier-version <TAG>   指定 EasyTier 版本标签（默认 latest）
+  --mirror <URL>             Release 下载镜像前缀（优先使用该镜像；传 off/none 禁用默认国内备源，亦可用环境变量 CAIRN_COMPUTE_MIRROR_URL 覆盖默认备源）
+  --version <TAG>            指定 cairn-compute-agent 版本标签（默认 latest）
+  --no-service               仅安装并初始化，不自动注册 systemd 服务
+  --dry-run                  演练模式：校验参数并打印计划操作（自动脱敏），不修改系统
 EOF
 }
 
 require_arg() {
   if [[ $# -lt 2 || -z "${2:-}" ]]; then
-    echo "[ERROR] 鍙傛暟 $1 缂哄皯鍊? >&2
+    echo "[ERROR] 参数 $1 缺少值" >&2
     exit 1
   fi
 }
@@ -73,7 +73,7 @@ require_arg() {
 redact_secret() {
   local raw="${1:-}"
   if [[ -z "$raw" ]]; then
-    printf '%s' "(鏈厤缃?"
+    printf '%s' "(未配置)"
     return 0
   fi
   printf '%s' "****"
@@ -84,7 +84,7 @@ validate_no_newlines() {
   local val="$2"
   case "$val" in
     *$'\n'*|*$'\r'*)
-      echo "[ERROR] 鍙傛暟 ${label} 鍖呭惈闈炴硶鎹㈣绗? >&2
+      echo "[ERROR] 参数 ${label} 包含非法换行符" >&2
       exit 1
       ;;
   esac
@@ -110,13 +110,13 @@ append_mesh_peers() {
     case "$item" in
       *\"*|*\\*|*%*|*[[:space:]]*|*[[:cntrl:]]*)
         if [[ "$had_noglob" != "1" ]]; then set +f; fi
-        echo "[ERROR] --mesh-peers 鍖呭惈闈炴硶瀛楃: ${item}" >&2
+        echo "[ERROR] --mesh-peers 包含非法字符: ${item}" >&2
         exit 1
         ;;
     esac
     if ! printf '%s\n' "$item" | grep -Eq '^(tcp|udp|wg|ws|wss|quic)://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+,;=-]*)?$'; then
       if [[ "$had_noglob" != "1" ]]; then set +f; fi
-      echo "[ERROR] 鏃犳晥鐨?--mesh-peers 鍦板潃鏍煎紡: ${item}" >&2
+      echo "[ERROR] 无效的 --mesh-peers 地址格式: ${item}" >&2
       exit 1
     fi
     MESH_PEERS+=("$item")
@@ -200,10 +200,10 @@ ensure_low_mem_swap() {
   local mem_kb
   mem_kb="$(parse_mem_total_kb "$CAIRN_PROC_MEMINFO")"
   local mem_mb=$(( mem_kb / 1024 ))
-  echo "[SWAP] 妫€娴嬪埌浣庡唴瀛樹富鏈?(${mem_mb} MiB <= 2048 MiB) 涓旀棤娲昏穬 Swap锛屽噯澶囬厤缃?2 GiB 闃?OOM Swap (${CAIRN_SWAPFILE_PATH})..."
+  echo "[SWAP] 检测到低内存主机 (${mem_mb} MiB <= 2048 MiB) 且无活跃 Swap，准备配置 2 GiB 防 OOM Swap (${CAIRN_SWAPFILE_PATH})..."
 
   if [[ "$DRY_RUN" == "1" ]]; then
-    echo "  -> [DRY-RUN] 灏嗕互 0600 鏉冮檺鍒涘缓 ${CAIRN_SWAPFILE_PATH} (2 GiB)锛屾墽琛?mkswap/swapon 骞跺箓绛夊啓鍏?${CAIRN_FSTAB_PATH}"
+    echo "  -> [DRY-RUN] 将以 0600 权限创建 ${CAIRN_SWAPFILE_PATH} (2 GiB)，执行 mkswap/swapon 并幂等写入 ${CAIRN_FSTAB_PATH}"
     return 0
   fi
 
@@ -213,7 +213,7 @@ ensure_low_mem_swap() {
       swap_ok="1"
     else
       rm -f "$CAIRN_SWAPFILE_PATH"
-      echo "  -> fallocate/swapon 鏈氨缁紝鑷姩娓呯悊骞跺洖閫€ dd 閲嶈瘯鍒涘缓 2 GiB Swap 鏂囦欢..."
+      echo "  -> fallocate/swapon 未就绪，自动清理并回退 dd 重试创建 2 GiB Swap 文件..."
       if ( umask 077 && dd if=/dev/zero of="$CAIRN_SWAPFILE_PATH" bs=1M count=2048 >/dev/null 2>&1 && chmod 0600 "$CAIRN_SWAPFILE_PATH" && mkswap "$CAIRN_SWAPFILE_PATH" >/dev/null 2>&1 && swapon "$CAIRN_SWAPFILE_PATH" 2>/dev/null ); then
         swap_ok="1"
       else
@@ -228,7 +228,7 @@ ensure_low_mem_swap() {
   fi
 
   if [[ "$swap_ok" != "1" ]]; then
-    echo "[WARN] 鏃犳硶鍚敤 Swap锛堝彲鑳藉浜庣己灏?CAP_SYS_ADMIN 鐨勫鍣ㄧ幆澧冩垨鍙楅檺鏂囦欢绯荤粺锛夛紝宸叉竻鐞嗕复鏃舵枃浠跺苟闄嶇骇缁х画瀹夎" >&2
+    echo "[WARN] 无法启用 Swap（可能处于缺少 CAP_SYS_ADMIN 的容器环境或受限文件系统），已清理临时文件并降级继续安装" >&2
     return 0
   fi
 
@@ -239,7 +239,7 @@ ensure_low_mem_swap() {
   else
     printf '%s none swap sw 0 0\n' "$CAIRN_SWAPFILE_PATH" > "$CAIRN_FSTAB_PATH"
   fi
-  echo "  -> [OK] 2 GiB Swap 宸插惎鐢ㄥ苟鎸佷箙鍖栧啓鍏?${CAIRN_FSTAB_PATH}"
+  echo "  -> [OK] 2 GiB Swap 已启用并持久化写入 ${CAIRN_FSTAB_PATH}"
 }
 
 map_easytier_arch() {
@@ -248,7 +248,7 @@ map_easytier_arch() {
     x86_64|amd64)   printf '%s' "x86_64" ;;
     aarch64|arm64)  printf '%s' "aarch64" ;;
     *)
-      echo "[ERROR] EasyTier 涓嶆敮鎸佺殑 CPU 鏋舵瀯: $raw锛堜粎鏀寔 x86_64 / aarch64锛? >&2
+      echo "[ERROR] EasyTier 不支持的 CPU 架构: $raw（仅支持 x86_64 / aarch64）" >&2
       return 1
       ;;
   esac
@@ -375,7 +375,7 @@ install_easytier_binary() {
   local tmp_dir="$3"
 
   if [[ -x "$target_bin" ]]; then
-    echo "  -> 宸插瓨鍦ㄥ彲鎵ц鏂囦欢 ${target_bin}锛岃烦杩囬噸澶嶄笅杞?
+    echo "  -> 已存在可执行文件 ${target_bin}，跳过重复下载"
     return 0
   fi
 
@@ -427,7 +427,7 @@ install_easytier_binary() {
     if [[ -n "$fallback_mirror" && "$tried_primary_fail" == "1" ]]; then
       case "$u" in
         "${fallback_mirror}"/*)
-          echo "  -> GitHub 涓绘簮涓嬭浇 EasyTier 澶辫触锛岃嚜鍔ㄥ洖閫€鍥藉唴澶囨簮: ${u}"
+          echo "  -> GitHub 主源下载 EasyTier 失败，自动回退国内备源: ${u}"
           tried_primary_fail="2"
           ;;
       esac
@@ -450,14 +450,14 @@ install_easytier_binary() {
   done
 
   if [[ -z "$downloaded" ]]; then
-    echo "[ERROR] 涓嬭浇 easytier-core 澶辫触锛堟灦鏋?${et_arch}锛夛紝璇锋鏌ョ綉缁滄垨鎸囧畾 --mirror" >&2
+    echo "[ERROR] 下载 easytier-core 失败（架构 ${et_arch}），请检查网络或指定 --mirror" >&2
     return 1
   fi
 
   local extracted_bin=""
   if [[ "$dl_is_zip" == "1" ]]; then
     if ! command -v unzip >/dev/null 2>&1; then
-      echo "[ERROR] 涓嬭浇浜?zip 鍘嬬缉鍖呬絾绯荤粺缂哄皯 unzip锛岃瀹夎 unzip 鎴栨彁渚涚洿涓嬩簩杩涘埗闀滃儚" >&2
+      echo "[ERROR] 下载了 zip 压缩包但系统缺少 unzip，请安装 unzip 或提供直下二进制镜像" >&2
       return 1
     fi
     local unzip_dir="${tmp_dir}/easytier-unzip"
@@ -469,16 +469,16 @@ install_easytier_binary() {
   fi
 
   if [[ -z "$extracted_bin" ]] || ! is_valid_binary_file "$extracted_bin"; then
-    echo "[ERROR] easytier-core 鏂囦欢涓虹┖鎴栨牸寮忛潪娉? >&2
+    echo "[ERROR] easytier-core 文件为空或格式非法" >&2
     return 1
   fi
 
   install -m 0755 "$extracted_bin" "$target_bin"
   if [[ ! -x "$target_bin" ]]; then
-    echo "[ERROR] easytier-core 瀹夎鍚庝笉鍙墽琛? ${target_bin}" >&2
+    echo "[ERROR] easytier-core 安装后不可执行: ${target_bin}" >&2
     return 1
   fi
-  echo "  -> easytier-core 宸插畨瑁呰嚦 ${target_bin}"
+  echo "  -> easytier-core 已安装至 ${target_bin}"
 }
 
 download_compute_agent_and_sums() {
@@ -496,7 +496,7 @@ download_compute_agent_and_sums() {
   local src=""
   for src in "${sources[@]}"; do
     if [[ "$idx" -gt 0 ]]; then
-      echo "  -> 涓绘簮涓嬭浇澶辫触锛岃嚜鍔ㄥ洖閫€鍥藉唴澶囨簮 (${src})..."
+      echo "  -> 主源下载失败，自动回退国内备源 (${src})..."
     fi
     rm -f "${tmp_dir}/${bin_name}" "${tmp_dir}/SHA256SUMS.txt"
     if curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" "${src}/${bin_name}" -o "${tmp_dir}/${bin_name}" \
@@ -509,7 +509,7 @@ download_compute_agent_and_sums() {
   done
 
   rm -f "${tmp_dir}/${bin_name}" "${tmp_dir}/SHA256SUMS.txt"
-  echo "[ERROR] 涓嬭浇 ${bin_name} 涓?SHA256SUMS.txt 澶辫触锛堝凡灏濊瘯鍏ㄩ儴鍙敤涓嬭浇婧愶級" >&2
+  echo "[ERROR] 下载 ${bin_name} 与 SHA256SUMS.txt 失败（已尝试全部可用下载源）" >&2
   return 1
 }
 
@@ -548,13 +548,13 @@ wait_for_mesh_ip() {
       found="$(ip -4 -o addr show 2>/dev/null | detect_mesh_ip_from_lines || true)"
     fi
     if [[ -n "$found" ]]; then
-      echo "  -> [OK] 寮傚湴缁勭綉铏氭嫙缃戝崱宸插氨缁? ${found}"
+      echo "  -> [OK] 异地组网虚拟网卡已就绪: ${found}"
       return 0
     fi
     sleep 1
     elapsed=$(( elapsed + 1 ))
   done
-  echo "[WARN] 绛夊緟 ${max_sec}s 浠嶆湭妫€娴嬪埌寮傚湴缁勭綉绉佺綉 IP (10.x / 100.64.x)锛屽皢缁х画鍒濆鍖栵紙璇风◢鍚庢鏌?cairn-easytier 鏈嶅姟鐘舵€侊級" >&2
+  echo "[WARN] 等待 ${max_sec}s 仍未检测到异地组网私网 IP (10.x / 100.64.x)，将继续初始化（请稍后检查 cairn-easytier 服务状态）" >&2
   return 0
 }
 
@@ -568,11 +568,11 @@ setup_easytier_mesh() {
     return 0
   fi
   if [[ -z "$MESH_NAME" || -z "$MESH_SECRET" ]]; then
-    echo "[ERROR] --mesh-name 涓?--mesh-secret 蹇呴』鍚屾椂浼犲叆" >&2
+    echo "[ERROR] --mesh-name 与 --mesh-secret 必须同时传入" >&2
     exit 1
   fi
   if [[ "$os_name" != "linux" ]]; then
-    echo "[WARN] EasyTier 鑷姩缁勭綉鑱斿姩浠呮敮鎸?Linux锛堝綋鍓嶇郴缁? ${os_name}锛夛紝璺宠繃" >&2
+    echo "[WARN] EasyTier 自动组网联动仅支持 Linux（当前系统: ${os_name}），跳过" >&2
     return 0
   fi
 
@@ -598,12 +598,12 @@ setup_easytier_mesh() {
     unit_file="${HOME}/.config/systemd/user/cairn-easytier.service"
   fi
 
-  echo "[MESH] 閰嶇疆 EasyTier 寮傚湴缁勭綉 (network=${MESH_NAME}, secret=$(redact_secret "$MESH_SECRET"), arch=${et_arch}, KCP+Zstd)..."
+  echo "[MESH] 配置 EasyTier 异地组网 (network=${MESH_NAME}, secret=$(redact_secret "$MESH_SECRET"), arch=${et_arch}, KCP+Zstd)..."
 
   if [[ "$DRY_RUN" == "1" ]]; then
-    echo "  -> [DRY-RUN] 鐩爣浜岃繘鍒? ${et_bin}"
-    echo "  -> [DRY-RUN] 0600 瀵嗛挜鐜鏂囦欢: ${env_file}"
-    echo "  -> [DRY-RUN] systemd 鍗曞厓: ${unit_file}"
+    echo "  -> [DRY-RUN] 目标二进制: ${et_bin}"
+    echo "  -> [DRY-RUN] 0600 密钥环境文件: ${env_file}"
+    echo "  -> [DRY-RUN] systemd 单元: ${unit_file}"
     if [[ ${#MESH_PEERS[@]} -gt 0 ]]; then
       render_easytier_service "$et_bin" "$env_file" "$is_system" "${MESH_PEERS[@]}"
     else
@@ -633,10 +633,10 @@ setup_easytier_mesh() {
       systemctl --user daemon-reload
       systemctl --user enable --now cairn-easytier.service
     fi
-    echo "  -> [OK] cairn-easytier.service 宸插惎鍔紝绛夊緟铏氭嫙缃戝崱绉佺綉 IP 灏辩华锛堟渶澶?${CAIRN_MESH_WAIT_SEC}s锛?.."
+    echo "  -> [OK] cairn-easytier.service 已启动，等待虚拟网卡私网 IP 就绪（最多 ${CAIRN_MESH_WAIT_SEC}s）..."
     wait_for_mesh_ip "$CAIRN_MESH_WAIT_SEC"
   else
-    echo "[WARN] 鏈娴嬪埌 systemctl锛屽凡鐢熸垚鏈嶅姟鍗曞厓 ${unit_file}锛岃鎵嬪姩鎷夎捣 easytier-core" >&2
+    echo "[WARN] 未检测到 systemctl，已生成服务单元 ${unit_file}，请手动拉起 easytier-core" >&2
   fi
 }
 
@@ -658,7 +658,7 @@ parse_args() {
       --no-service)       NO_SERVICE="1"; shift ;;
       --dry-run)          DRY_RUN="1"; shift ;;
       -h|--help)          usage; exit 0 ;;
-      *)                  echo "[ERROR] 鏈煡鍙傛暟: $1" >&2; usage; exit 1 ;;
+      *)                  echo "[ERROR] 未知参数: $1" >&2; usage; exit 1 ;;
     esac
   done
 }
@@ -669,7 +669,7 @@ main() {
   local os_name
   os_name="${CAIRN_TEST_OS:-$(uname -s | tr '[:upper:]' '[:lower:]')}"
   if [[ "$os_name" != "linux" && "$os_name" != "darwin" ]]; then
-    echo "[ERROR] 涓嶆敮鎸佺殑鎿嶄綔绯荤粺: ${os_name}锛堜粎鏀寔 linux / darwin锛? >&2
+    echo "[ERROR] 不支持的操作系统: ${os_name}（仅支持 linux / darwin）" >&2
     exit 1
   fi
 
@@ -680,7 +680,7 @@ main() {
     x86_64|amd64)   arch="amd64" ;;
     aarch64|arm64)  arch="arm64" ;;
     *)
-      echo "[ERROR] 涓嶆敮鎸佺殑 CPU 鏋舵瀯: ${arch_raw}锛堜粎鏀寔 amd64 / arm64锛? >&2
+      echo "[ERROR] 不支持的 CPU 架构: ${arch_raw}（仅支持 amd64 / arm64）" >&2
       exit 1
       ;;
   esac
@@ -714,12 +714,12 @@ main() {
 
   local tmp_dir=""
   if [[ "$DRY_RUN" == "1" ]]; then
-    local fallback_label="(宸茬鐢?"
+    local fallback_label="(已禁用)"
     if [[ -n "$fallback_mirror" ]]; then
       fallback_label="${fallback_mirror}/${bin_name}"
     fi
-    echo "[DRY-RUN] 骞冲彴: ${os_name}/${arch} | 涓嬭浇婧? ${base_url}/${bin_name} | 澶囨簮: ${fallback_label} | 鐩爣: ${target_bin}"
-    echo "[DRY-RUN] 鍙傛暟鎽樿: router=${ROUTER:-"(鏈厤缃?"} pair_code=$(redact_secret "$PAIR_CODE") token=$(redact_secret "$TOKEN") mesh_name=${MESH_NAME:-"(鏈厤缃?"} mesh_secret=$(redact_secret "$MESH_SECRET")"
+    echo "[DRY-RUN] 平台: ${os_name}/${arch} | 下载源: ${base_url}/${bin_name} | 备源: ${fallback_label} | 目标: ${target_bin}"
+    echo "[DRY-RUN] 参数摘要: router=${ROUTER:-"(未配置)"} pair_code=$(redact_secret "$PAIR_CODE") token=$(redact_secret "$TOKEN") mesh_name=${MESH_NAME:-"(未配置)"} mesh_secret=$(redact_secret "$MESH_SECRET")"
     setup_easytier_mesh "$os_name" "$arch_raw" "$install_dir" ""
     return 0
   fi
@@ -734,18 +734,18 @@ main() {
   # Optional EasyTier mesh setup before agent init so virtual NIC IP is ready
   setup_easytier_mesh "$os_name" "$arch_raw" "$install_dir" "$TMP_DIR"
 
-  echo "[1/4] 涓嬭浇 ${bin_name} 涓?SHA256SUMS.txt ..."
+  echo "[1/4] 下载 ${bin_name} 与 SHA256SUMS.txt ..."
   download_compute_agent_and_sums "$bin_name" "$TMP_DIR" "$base_url" "$fallback_mirror"
 
-  echo "[2/4] 鏍￠獙 SHA-256 瀹屾暣鎬?.."
+  echo "[2/4] 校验 SHA-256 完整性..."
   local expected_hash
   expected_hash="$(tr -d '\r' < "${TMP_DIR}/SHA256SUMS.txt" | grep -E "(^|[[:space:]*/])${bin_name}$" | awk '{print $1}' | head -n 1)"
   if [[ -z "$expected_hash" ]]; then
-    echo "[ERROR] SHA256SUMS.txt 涓湭鎵惧埌 ${bin_name} 鐨勬牎楠岃褰? >&2
+    echo "[ERROR] SHA256SUMS.txt 中未找到 ${bin_name} 的校验记录" >&2
     exit 1
   fi
   if ! printf '%s\n' "$expected_hash" | grep -Eq '^[0-9a-fA-F]{64}$'; then
-    echo "[ERROR] SHA256SUMS.txt 涓殑鏍￠獙鍊兼牸寮忛潪娉? ${expected_hash}" >&2
+    echo "[ERROR] SHA256SUMS.txt 中的校验值格式非法: ${expected_hash}" >&2
     exit 1
   fi
 
@@ -755,7 +755,7 @@ main() {
   elif command -v shasum >/dev/null 2>&1; then
     actual_hash="$(shasum -a 256 "${TMP_DIR}/${bin_name}" | awk '{print $1}')"
   else
-    echo "[ERROR] 缂哄皯 sha256sum / shasum锛屾棤娉曟牎楠屽畬鏁存€? >&2
+    echo "[ERROR] 缺少 sha256sum / shasum，无法校验完整性" >&2
     exit 1
   fi
 
@@ -764,13 +764,13 @@ main() {
   actual_lower="$(printf '%s' "$actual_hash" | tr '[:upper:]' '[:lower:]')"
   expected_lower="$(printf '%s' "$expected_hash" | tr '[:upper:]' '[:lower:]')"
   if [[ "$actual_lower" != "$expected_lower" ]]; then
-    echo "[ERROR] SHA-256 鏍￠獙涓嶅尮閰嶏紒鏈熸湜 ${expected_hash}锛屽疄闄?${actual_hash}" >&2
+    echo "[ERROR] SHA-256 校验不匹配！期望 ${expected_hash}，实际 ${actual_hash}" >&2
     exit 1
   fi
-  echo "  -> SHA-256 鏍￠獙閫氳繃 (${actual_hash})"
+  echo "  -> SHA-256 校验通过 (${actual_hash})"
 
   install -m 0755 "${TMP_DIR}/${bin_name}" "$target_bin"
-  echo "[3/4] 宸插畨瑁呰嚦 ${target_bin}"
+  echo "[3/4] 已安装至 ${target_bin}"
 
   if [[ -n "$ROUTER" && ( -n "$PAIR_CODE" || -n "$TOKEN" ) ]]; then
     local init_args=(init --router "$ROUTER" --port "$PORT")
@@ -779,7 +779,7 @@ main() {
     [[ -n "$NODE_NAME" ]] && init_args+=(--node-name "$NODE_NAME")
     [[ -n "$BIND_IP" ]] && init_args+=(--bind "$BIND_IP")
 
-    echo "[4/4] 鍒濆鍖栭厤缃苟鎵ц浣撴..."
+    echo "[4/4] 初始化配置并执行体检..."
     "$target_bin" "${init_args[@]}"
     "$target_bin" doctor || true
 
@@ -787,8 +787,8 @@ main() {
       "$target_bin" install-service
     fi
   else
-    echo "[4/4] 浜岃繘鍒跺凡瀹夎灏辩华銆傝杩愯浠ヤ笅鍛戒护瀹屾垚閰嶅鍒濆鍖栵細"
-    echo "  ${target_bin} init --router http://<璺敱IP> --pair-code <8浣嶉厤瀵圭爜>"
+    echo "[4/4] 二进制已安装就绪。请运行以下命令完成配对初始化："
+    echo "  ${target_bin} init --router http://<路由IP> --pair-code <8位配对码>"
     echo "  ${target_bin} doctor"
     echo "  ${target_bin} install-service"
   fi
