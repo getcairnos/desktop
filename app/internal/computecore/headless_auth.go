@@ -386,6 +386,7 @@ type HeadlessAuthOptions struct {
 	HomeDir             string
 	Stdout              io.Writer
 	Stderr              io.Writer
+	OnAuthURL           func(target, authURL string)
 	BuildCommandFn      func(ctx context.Context, target string) (*exec.Cmd, error)
 	EndpointsFn         func(port int) []GatewayEndpointCandidate
 }
@@ -524,6 +525,8 @@ func RunHeadlessAuth(ctx context.Context, opts HeadlessAuthOptions) (*HeadlessAu
 	var (
 		mu                   sync.Mutex
 		authURL              string
+		lastReportedURL      string
+		onAuthWG             sync.WaitGroup
 		cbPort               int
 		cbPath               string
 		proxyListenPort      int
@@ -582,6 +585,16 @@ func RunHeadlessAuth(ctx context.Context, opts HeadlessAuthOptions) (*HeadlessAu
 				authURL = u
 				if urlGuidancePrinted && prevURL != authURL {
 					fmt.Fprintf(stdout, "[AUTH] 截获官方授权链接: %s\n", authURL)
+				}
+				if opts.OnAuthURL != nil && authURL != lastReportedURL && strings.HasPrefix(strings.ToLower(authURL), "https://") {
+					lastReportedURL = authURL
+					cb := opts.OnAuthURL
+					uCopy := authURL
+					onAuthWG.Add(1)
+					go func() {
+						defer onAuthWG.Done()
+						cb(target, uCopy)
+					}()
 				}
 			}
 		}
@@ -659,10 +672,12 @@ func RunHeadlessAuth(ctx context.Context, opts HeadlessAuthOptions) (*HeadlessAu
 		}
 	case <-runCtx.Done():
 		<-waitCh
+		waitOnAuthCallbacks(&onAuthWG, 5*time.Second)
 		return nil, fmt.Errorf("授权超时或已取消 (%s): %w", target, runCtx.Err())
 	}
 
 	closeForwarder()
+	waitOnAuthCallbacks(&onAuthWG, 5*time.Second)
 
 	mu.Lock()
 	res := &HeadlessAuthResult{
@@ -685,4 +700,16 @@ func RunHeadlessAuth(ctx context.Context, opts HeadlessAuthOptions) (*HeadlessAu
 		return res, fmt.Errorf("%s 登录进程异常退出: %w", target, cmdErr)
 	}
 	return res, nil
+}
+
+func waitOnAuthCallbacks(wg *sync.WaitGroup, maxWait time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(maxWait):
+	}
 }

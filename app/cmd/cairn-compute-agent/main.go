@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -17,7 +18,7 @@ import (
 )
 
 var (
-	Version = "1.8.8"
+	Version = "1.8.9"
 	Commit  = "dev"
 )
 
@@ -187,10 +188,11 @@ type AgentRunner struct {
 	EndpointsFn func(port int) []computecore.GatewayEndpointCandidate
 	Router      *computecore.RouterClient
 
-	mu      sync.Mutex
-	logMu   sync.Mutex
-	engines []computecore.ComputeEngineInfo
-	gateway *computecore.GatewayServer
+	mu         sync.Mutex
+	logMu      sync.Mutex
+	engines    []computecore.ComputeEngineInfo
+	gateway    *computecore.GatewayServer
+	multiIPMgr *computecore.MultiIPBindManager
 }
 
 func (a *AgentRunner) logOutf(format string, args ...any) {
@@ -271,14 +273,48 @@ func (a *AgentRunner) buildHeartbeatPayload(engines []computecore.ComputeEngineI
 			p.GatewayModels = gwInfo.Models
 		}
 	}
+	a.mu.Lock()
+	mgr := a.multiIPMgr
+	a.mu.Unlock()
+	if mgr != nil {
+		p.MultiIPBinds = mgr.Summaries()
+	}
 	return p
 }
 
 // Run starts the agent until ctx is cancelled, sending a synchronous 0-second offline drain on exit.
 func (a *AgentRunner) Run(ctx context.Context, reloadCh <-chan os.Signal) error {
 	if len(a.Config.MultiIPBinds) > 0 {
-		if err := computecore.ValidateMultiIPBindRules(a.Config.MultiIPBinds, computecore.HostInterfaceIPv4Set()); err != nil {
-			return fmt.Errorf("多 IP 源地址绑定安全校验未通过 (Fail-Closed): %w", err)
+		bindAuthToken := strings.TrimSpace(a.Config.GatewayToken)
+		if bindAuthToken == "" {
+			var gErr error
+			bindAuthToken, gErr = computecore.GenerateStrongGatewayToken()
+			if gErr != nil {
+				return fmt.Errorf("生成多 IP 源地址绑定鉴权令牌失败: %w", gErr)
+			}
+		}
+		mgr, mErr := computecore.StartMultiIPBindManager(computecore.MultiIPBindManagerOptions{
+			Rules:     a.Config.MultiIPBinds,
+			AuthToken: bindAuthToken,
+		})
+		if mErr != nil {
+			return fmt.Errorf("多 IP 源地址绑定安全校验/启动未通过 (Fail-Closed): %w", mErr)
+		}
+		a.mu.Lock()
+		a.multiIPMgr = mgr
+		a.mu.Unlock()
+		a.logOutf("[INFO] 多 IP 源地址绑定服务已启动: %d 条私网监听规则 (token=%s)\n",
+			len(mgr.Summaries()), computecore.RedactSecret(bindAuthToken))
+	}
+	stopMultiIPMgr := func() {
+		a.mu.Lock()
+		mgr := a.multiIPMgr
+		a.multiIPMgr = nil
+		a.mu.Unlock()
+		if mgr != nil {
+			shCtx, shCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = mgr.Shutdown(shCtx)
+			shCancel()
 		}
 	}
 	engines := a.rescanEngines(ctx)
@@ -296,6 +332,7 @@ func (a *AgentRunner) Run(ctx context.Context, reloadCh <-chan os.Signal) error 
 		cands := a.EndpointsFn(a.Config.GatewayPort)
 		bindIP, err := computecore.ResolveSafeHeadlessBindIP(a.Config.BindIP, cands)
 		if err != nil {
+			stopMultiIPMgr()
 			return err
 		}
 		if bindIP == "" {
@@ -306,6 +343,7 @@ func (a *AgentRunner) Run(ctx context.Context, reloadCh <-chan os.Signal) error 
 				var gErr error
 				gwToken, gErr = computecore.GenerateStrongGatewayToken()
 				if gErr != nil {
+					stopMultiIPMgr()
 					return gErr
 				}
 			}
@@ -322,6 +360,7 @@ func (a *AgentRunner) Run(ctx context.Context, reloadCh <-chan os.Signal) error 
 				MaxConcurrent:      computecore.DefaultGatewayMaxConcurrent,
 				QueueWaitTimeout:   computecore.DefaultGatewayQueueWaitTimeout,
 			}); err != nil {
+				stopMultiIPMgr()
 				return fmt.Errorf("启动私网算力网关失败: %w", err)
 			}
 			a.logOutf("[INFO] 私网 OpenAI 兼容网关已监听: %s (mode=%s, token=%s)\n",
@@ -440,10 +479,11 @@ func (a *AgentRunner) Run(ctx context.Context, reloadCh <-chan os.Signal) error 
 	}
 	offlineCancel()
 
+	wg.Wait()
 	if a.gateway != nil {
 		a.gateway.Stop()
 	}
-	wg.Wait()
+	stopMultiIPMgr()
 	return nil
 }
 
@@ -554,6 +594,9 @@ func cmdDoctor(args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "  - %-14s [%s] auth_ready=%v vision=%v | %s\n", e.ID, state, e.AuthReady, e.SupportsVision, e.Detail)
 	}
 	fmt.Fprintf(stdout, "就绪引擎数 : %d\n", readyCnt)
+	if readyCnt == 0 {
+		printBareMetalCLIGuidance(stdout, engines)
+	}
 
 	if cfgErr == nil {
 		rc := computecore.NewRouterClient(cfg.RouterURL, "cairn-compute-agent/"+Version)
@@ -565,6 +608,84 @@ func cmdDoctor(args []string, stdout io.Writer) error {
 		}
 	}
 	return nil
+}
+
+func printBareMetalCLIGuidance(w io.Writer, engines []computecore.ComputeEngineInfo) {
+	printBareMetalCLIGuidanceWithLookPath(w, engines, exec.LookPath)
+}
+
+func printBareMetalCLIGuidanceWithLookPath(w io.Writer, engines []computecore.ComputeEngineInfo, lookPath func(string) (string, error)) {
+	if w == nil {
+		return
+	}
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+
+	fmt.Fprintf(w, "\n=== 裸机 VPS 官方 CLI 体检与接入引导 (纯白 BYOA) ===\n")
+	fmt.Fprintf(w, "当前尚未检测到已登录就绪的官方 CLI 算力引擎，请按以下步骤完成环境准备：\n")
+
+	// 1. Detect Node.js & npm runtime
+	nodePath, nodeErr := lookPath("node")
+	npmPath, npmErr := lookPath("npm")
+	fmt.Fprintf(w, "\n1. 运行时环境检查 (Node.js 20+):\n")
+	if nodeErr == nil && strings.TrimSpace(nodePath) != "" {
+		fmt.Fprintf(w, "   - node : [OK] %s\n", nodePath)
+	} else {
+		fmt.Fprintf(w, "   - node : [未检测到] 请从官方渠道安装 Node.js 20+ (https://nodejs.org/)\n")
+	}
+	if npmErr == nil && strings.TrimSpace(npmPath) != "" {
+		fmt.Fprintf(w, "   - npm  : [OK] %s\n", npmPath)
+	} else {
+		fmt.Fprintf(w, "   - npm  : [未检测到] 随官方 Node.js 20+ 一并安装即可使用\n")
+	}
+
+	// 2. Inspect official CLI engines: distinguish uninstalled vs installed-but-unauthenticated
+	byID := make(map[string]computecore.ComputeEngineInfo, len(engines))
+	for _, e := range engines {
+		byID[e.ID] = e
+	}
+	officialCLIs := []struct {
+		id         string
+		short      string
+		label      string
+		installCmd string
+	}{
+		{id: "claude-cli", short: "claude", label: "Claude Code CLI", installCmd: "npm install -g @anthropic-ai/claude-code"},
+		{id: "gemini-cli", short: "gemini", label: "Gemini CLI", installCmd: "npm install -g @google/gemini-cli"},
+		{id: "codex-cli", short: "codex", label: "Codex CLI", installCmd: "npm install -g @openai/codex"},
+	}
+
+	fmt.Fprintf(w, "\n2. 官方 CLI 状态与安装建议 (claude / gemini / codex):\n")
+	for _, spec := range officialCLIs {
+		info, ok := byID[spec.id]
+		installCmd := spec.installCmd
+		if ok && strings.TrimSpace(info.InstallCmd) != "" {
+			installCmd = strings.TrimSpace(info.InstallCmd)
+		}
+		if ok && info.Installed && !info.AuthReady {
+			fmt.Fprintf(w, "   - %-15s [已安装但未登录] 请直接执行下方无头授权命令登录自有账号\n", spec.label)
+		} else if ok && info.Ready {
+			fmt.Fprintf(w, "   - %-15s [已就绪]\n", spec.label)
+		} else {
+			fmt.Fprintf(w, "   - %-15s [未安装] 官方安装命令: %s\n", spec.label, installCmd)
+		}
+	}
+
+	// 3. Headless OAuth guidance
+	fmt.Fprintf(w, "\n3. 无头 VPS 一键 OAuth 授权命令:\n")
+	fmt.Fprintf(w, "   - Claude : cairn-compute-agent auth claude\n")
+	fmt.Fprintf(w, "   - Gemini : cairn-compute-agent auth gemini\n")
+	fmt.Fprintf(w, "   - Codex  : cairn-compute-agent auth codex\n")
+
+	// 4. Hot reload after install/login
+	fmt.Fprintf(w, "\n4. 安装或登录完成后热重载算力节点（无需重启服务）:\n")
+	fmt.Fprintf(w, "   - systemd : systemctl reload cairn-compute-agent\n")
+	fmt.Fprintf(w, "   - 手动信号 : kill -HUP <cairn-compute-agent PID>\n")
+
+	// 5. Pure-white BYOA neutral disclaimer
+	fmt.Fprintf(w, "\n合规说明 (BYOA): 请由用户自行合法安装官方 CLI 并登录个人或企业自有订阅账号；\n")
+	fmt.Fprintf(w, "成蹊算力节点仅提供纯白中立的本地推理桥接，不内置、不提供、不代管任何第三方账号或密钥。\n")
 }
 
 func cmdInstallService(args []string) error {

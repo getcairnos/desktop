@@ -307,6 +307,53 @@ func (c *RouterClient) SubmitJobResult(ctx context.Context, token string, res Co
 	return err
 }
 
+// ReportPendingOAuth reports a headless CLI OAuth authorize URL to the CairnOS router
+// so the user can click it directly in the router WebUI. Never logs or returns authorizeURL.
+func (c *RouterClient) ReportPendingOAuth(ctx context.Context, hostToken, nodeID, engine, authorizeURL string) error {
+	tok := strings.TrimSpace(hostToken)
+	nID := strings.TrimSpace(nodeID)
+	eng := strings.TrimSpace(engine)
+	u := strings.TrimSpace(authorizeURL)
+	if tok == "" || nID == "" || eng == "" {
+		return errors.New("缺少必要的节点身份或引擎参数")
+	}
+	if !strings.HasPrefix(strings.ToLower(u), "https://") {
+		return errors.New("授权链接格式无效（仅允许 https:// 链接）")
+	}
+	payload := map[string]any{
+		"node_id":       nID,
+		"engine":        eng,
+		"authorize_url": u,
+		"clear":         false,
+	}
+	_, _, _, err := c.doJSON(ctx, http.MethodPost, "/api/ai-butler/compute-node/oauth-pending", tok, payload, 5*time.Second)
+	if err != nil {
+		var he *HTTPStatusError
+		if errors.As(err, &he) {
+			return fmt.Errorf("上报待授权状态失败 (HTTP %d)", he.StatusCode)
+		}
+		return errors.New("上报待授权状态失败（网络或超时错误）")
+	}
+	return nil
+}
+
+// ClearPendingOAuth clears a pending headless CLI OAuth record on the CairnOS router.
+func (c *RouterClient) ClearPendingOAuth(ctx context.Context, hostToken, nodeID, engine string) error {
+	tok := strings.TrimSpace(hostToken)
+	nID := strings.TrimSpace(nodeID)
+	eng := strings.TrimSpace(engine)
+	if tok == "" || nID == "" || eng == "" {
+		return errors.New("缺少必要的节点身份或引擎参数")
+	}
+	payload := map[string]any{
+		"node_id": nID,
+		"engine":  eng,
+		"clear":   true,
+	}
+	_, _, _, err := c.doJSON(ctx, http.MethodPost, "/api/ai-butler/compute-node/oauth-pending", tok, payload, 3*time.Second)
+	return err
+}
+
 // ParseComputeJobFromMap decodes a map payload into ComputeJobPayload.
 func ParseComputeJobFromMap(jm map[string]any) *ComputeJobPayload {
 	if len(jm) == 0 {

@@ -327,6 +327,8 @@ func TestRunHeadlessAuthEndToEnd(t *testing.T) {
 
 func TestRunHeadlessAuthTimeoutCleansUp(t *testing.T) {
 	var outBuf, errBuf bytes.Buffer
+	var callbackMu sync.Mutex
+	var seenURLs []string
 	_, err := RunHeadlessAuth(context.Background(), HeadlessAuthOptions{
 		Target:  "codex",
 		BindIP:  "127.0.0.1",
@@ -334,6 +336,11 @@ func TestRunHeadlessAuthTimeoutCleansUp(t *testing.T) {
 		HomeDir: t.TempDir(),
 		Stdout:  &outBuf,
 		Stderr:  &errBuf,
+		OnAuthURL: func(target, authURL string) {
+			callbackMu.Lock()
+			seenURLs = append(seenURLs, target+"|"+authURL)
+			callbackMu.Unlock()
+		},
 		BuildCommandFn: func(ctx context.Context, target string) (*exec.Cmd, error) {
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHeadlessAuthHelperProcess")
 			cmd.Env = append(os.Environ(), "CAIRN_AUTH_HELPER_MODE=hang")
@@ -342,6 +349,55 @@ func TestRunHeadlessAuthTimeoutCleansUp(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected timeout error from RunHeadlessAuth")
+	}
+	callbackMu.Lock()
+	gotSeen := append([]string(nil), seenURLs...)
+	callbackMu.Unlock()
+	if len(gotSeen) != 1 || gotSeen[0] != "codex|https://claude.ai/oauth/authorize?client_id=test" {
+		t.Fatalf("expected OnAuthURL to fire once with intercepted URL, got: %+v", gotSeen)
+	}
+}
+
+func TestRouterClientPendingOAuthAndNoSecretLeak(t *testing.T) {
+	var lastBody string
+	statusToReturn := http.StatusOK
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/ai-butler/compute-node/oauth-pending" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		lastBody = string(b)
+		w.WriteHeader(statusToReturn)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	rc := NewRouterClient(ts.URL, "cairn-compute-agent/test")
+	secretURL := "https://claude.ai/oauth/authorize?state=top-secret-state-7788&code_challenge=secret-pkce-9900"
+
+	if err := rc.ReportPendingOAuth(context.Background(), "host-tok", "node-1", "claude", secretURL); err != nil {
+		t.Fatalf("ReportPendingOAuth failed: %v", err)
+	}
+	if !strings.Contains(lastBody, `"clear":false`) || !strings.Contains(lastBody, `"engine":"claude"`) {
+		t.Fatalf("unexpected ReportPendingOAuth payload: %s", lastBody)
+	}
+
+	if err := rc.ClearPendingOAuth(context.Background(), "host-tok", "node-1", "claude"); err != nil {
+		t.Fatalf("ClearPendingOAuth failed: %v", err)
+	}
+	if !strings.Contains(lastBody, `"clear":true`) {
+		t.Fatalf("unexpected ClearPendingOAuth payload: %s", lastBody)
+	}
+
+	// Ensure errors never leak authorize_url / state / code_challenge.
+	statusToReturn = http.StatusInternalServerError
+	err := rc.ReportPendingOAuth(context.Background(), "host-tok", "node-1", "claude", secretURL)
+	if err == nil {
+		t.Fatal("expected error on HTTP 500")
+	}
+	if strings.Contains(err.Error(), "top-secret-state-7788") || strings.Contains(err.Error(), "secret-pkce-9900") {
+		t.Fatalf("ReportPendingOAuth error leaked authorize_url secrets: %v", err)
 	}
 }
 

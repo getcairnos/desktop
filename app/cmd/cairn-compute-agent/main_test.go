@@ -192,3 +192,43 @@ func TestAuthSubcommandRejectsInvalidTargetBindAndTimeout(t *testing.T) {
 		t.Fatal("expected auth with excessive --timeout to fail")
 	}
 }
+
+func TestPrintBareMetalCLIGuidancePureWhite(t *testing.T) {
+	engines := []computecore.ComputeEngineInfo{
+		{ID: "claude-cli", Installed: false, AuthReady: false, Ready: false},
+		{ID: "gemini-cli", Installed: true, AuthReady: false, Ready: false},
+		{ID: "codex-cli", Installed: false, AuthReady: false, Ready: false},
+	}
+
+	var buf bytes.Buffer
+	printBareMetalCLIGuidanceWithLookPath(&buf, engines, func(name string) (string, error) {
+		if name == "node" {
+			return "/usr/bin/node", nil
+		}
+		return "", os.ErrNotExist
+	})
+	out := buf.String()
+
+	required := []string{
+		"Node.js 20+",
+		"[OK] /usr/bin/node",
+		"npm  : [未检测到]",
+		"Claude Code CLI",
+		"[未安装]",
+		"Gemini CLI",
+		"[已安装但未登录]",
+		"Codex CLI",
+		"cairn-compute-agent auth claude",
+		"cairn-compute-agent auth gemini",
+		"cairn-compute-agent auth codex",
+		"systemctl reload cairn-compute-agent",
+		"kill -HUP",
+		"BYOA",
+		"不内置",
+	}
+	for _, needle := range required {
+		if !strings.Contains(out, needle) {
+			t.Fatalf("bare-metal CLI guidance missing %q:\n%s", needle, out)
+		}
+	}
+}

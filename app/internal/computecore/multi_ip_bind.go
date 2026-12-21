@@ -20,6 +20,14 @@ type MultiIPBindRule struct {
 	SourceIPv4 string `json:"source_ipv4"`
 }
 
+// MultiIPBindSummary is a read-only, secret-free runtime summary reported in heartbeats.
+type MultiIPBindSummary struct {
+	Name       string `json:"name"`
+	ListenAddr string `json:"listen_addr"`
+	SourceIPv4 string `json:"source_ipv4"`
+	Active     bool   `json:"active"`
+}
+
 // HostInterfaceIPv4Set returns the set of unicast non-loopback IPv4 addresses
 // currently assigned to active (UP) network interfaces on this host.
 func HostInterfaceIPv4Set() map[string]bool {

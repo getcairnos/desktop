@@ -298,9 +298,10 @@ type ComputeNodeHeartbeatPayload struct {
 	GatewayWindow5hCostUSD   float64             `json:"gateway_window_5h_cost_usd,omitempty"`
 	GatewayWindow5hSavedUSD  float64             `json:"gateway_window_5h_saved_usd,omitempty"`
 	GatewayWindow5hRequests  int64               `json:"gateway_window_5h_requests,omitempty"`
-	GatewayTodayCostUSD      float64             `json:"gateway_today_cost_usd,omitempty"`
-	GatewayTodaySavedUSD     float64             `json:"gateway_today_saved_usd,omitempty"`
-	GatewayTodayRequests     int64               `json:"gateway_today_requests,omitempty"`
+	GatewayTodayCostUSD      float64              `json:"gateway_today_cost_usd,omitempty"`
+	GatewayTodaySavedUSD     float64              `json:"gateway_today_saved_usd,omitempty"`
+	GatewayTodayRequests     int64                `json:"gateway_today_requests,omitempty"`
+	MultiIPBinds             []MultiIPBindSummary `json:"multi_ip_binds,omitempty"`
 }
 
 // ClaudeTokenUsage captures official token billing metrics emitted by Claude CLI stream-json.
