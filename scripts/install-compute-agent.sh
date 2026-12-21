@@ -265,7 +265,7 @@ render_easytier_service() {
     wanted_by="multi-user.target"
   fi
 
-  local exec_cmd="\"${bin_path}\" --dhcp --enable-kcp-proxy --compression zstd"
+  local exec_cmd="\"${bin_path}\" --dhcp --no-listener --enable-kcp-proxy --compression zstd"
   local peer=""
   for peer in "$@"; do
     exec_cmd="${exec_cmd} --peers \"${peer}\""
