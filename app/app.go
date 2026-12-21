@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1432,11 +1433,84 @@ func FormatQuickDiagBalloon(rep FullDiagReport) string {
 	return msg
 }
 
+var openRouterAdminURLFn = OpenURLInBrowser
+
+var allowedRouterAdminHashes = map[string]bool{
+	"":                    true,
+	"#ai":                 true,
+	"#plugins/ai-service": true,
+	"#remote/mesh":        true,
+	"#settings":           true,
+	"#devices":            true,
+}
+
+// SanitizeRouterAdminHash enforces a strict internal allowlist for router WebUI hash deep-links
+// so local APIs can never be abused for open redirects or arbitrary path/query injection.
+func SanitizeRouterAdminHash(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", true
+	}
+	if !strings.HasPrefix(s, "#") {
+		s = "#" + s
+	}
+	if strings.ContainsAny(s, " \t\r\n\\@?") || strings.Contains(s, "://") || strings.Contains(s, "//") || strings.Contains(s, "..") {
+		return "", false
+	}
+	if !allowedRouterAdminHashes[s] {
+		return "", false
+	}
+	return s, true
+}
+
+// ResolveRouterAdminURL builds a controlled router WebUI URL for admin-only deep-links (ADR-024).
+// Returns statusCode 401 when unpaired, 403 when member/read-only, 400 when hash is not allowlisted.
+func (a *AppController) ResolveRouterAdminURL(rawHash string) (string, int, error) {
+	cleanHash, ok := SanitizeRouterAdminHash(rawHash)
+	if !ok {
+		return "", http.StatusBadRequest, fmt.Errorf("目标页面地址不在白名单内")
+	}
+	ip, port, c := a.getRouterConnSnapshot()
+	if c == nil || strings.TrimSpace(c.McpToken) == "" {
+		return "", http.StatusUnauthorized, fmt.Errorf("尚未配对路由器，请先完成配对")
+	}
+	if !c.EffectiveCanWrite() {
+		return "", http.StatusForbidden, fmt.Errorf(readOnlyForbiddenMsg)
+	}
+	base := ""
+	if a.roamingTunnel != nil {
+		if entry := strings.TrimRight(strings.TrimSpace(a.roamingTunnel.ActiveUnifiedEntryURL()), "/"); entry != "" {
+			base = entry
+		}
+	}
+	if base == "" {
+		targetIP := strings.TrimSpace(c.RouterIP)
+		if targetIP == "" {
+			targetIP = ip
+		}
+		targetPort := c.RouterPort
+		if targetPort <= 0 {
+			targetPort = port
+		}
+		base = strings.TrimRight(RouterBaseURL(targetIP, targetPort), "/")
+	}
+	parsedBase, parseErr := url.Parse(base)
+	if parseErr != nil || parsedBase == nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") ||
+		parsedBase.User != nil || strings.TrimSpace(parsedBase.Host) == "" ||
+		strings.ContainsAny(base, " \t\r\n\\") || parsedBase.RawQuery != "" || parsedBase.Fragment != "" {
+		return "", http.StatusBadRequest, fmt.Errorf("路由器后台地址格式无效")
+	}
+	if cleanHash != "" {
+		return base + "/" + cleanHash, http.StatusOK, nil
+	}
+	return base, http.StatusOK, nil
+}
+
 func (a *AppController) OpenRouterAdmin() {
 	a.mu.RLock()
 	u := RouterBaseURL(a.routerIP, a.routerPort)
 	a.mu.RUnlock()
-	OpenURLInBrowser(u)
+	openRouterAdminURLFn(u)
 }
 
 func (a *AppController) StartWebApprovalPairing(targetIP string) error {

@@ -233,43 +233,48 @@ func TestAwayAIPromptDismissEndpointAndPersistence(t *testing.T) {
 func TestWebPanelV134NoviceUXAndSingleSourceOfTruth(t *testing.T) {
 	html := panelHeadCSS + panelBodyHTML + panelScriptHTML
 
-	idxConnect := strings.Index(panelBodyHTML, `id="paneConnect"`)
+	idxOverview := strings.Index(panelBodyHTML, `id="paneOverview"`)
+	idxRoaming := strings.Index(panelBodyHTML, `id="paneRoaming"`)
+	idxAI := strings.Index(panelBodyHTML, `id="paneAI"`)
 	idxDevices := strings.Index(panelBodyHTML, `id="paneDevices"`)
 	idxSettings := strings.Index(panelBodyHTML, `id="paneSettings"`)
-	if !(idxConnect > 0 && idxConnect < idxDevices && idxDevices < idxSettings) {
-		t.Fatalf("unexpected tab pane indices: connect=%d devices=%d settings=%d", idxConnect, idxDevices, idxSettings)
+	if !(idxOverview > 0 && idxOverview < idxRoaming && idxRoaming < idxAI && idxAI < idxDevices && idxDevices < idxSettings) {
+		t.Fatalf("unexpected 5-tab pane indices: overview=%d roaming=%d ai=%d devices=%d settings=%d", idxOverview, idxRoaming, idxAI, idxDevices, idxSettings)
 	}
 
-	connectPane := panelBodyHTML[idxConnect:idxDevices]
+	overviewPane := panelBodyHTML[idxOverview:idxRoaming]
+	roamingPane := panelBodyHTML[idxRoaming:idxAI]
 	settingsPane := panelBodyHTML[idxSettings:]
 
-	// Tab 1 (Connect) MUST NOT contain red uninstall button, compute badge, or technical roaming service row.
-	for _, forbiddenInConnect := range []string{
+	// Tab 1 (Overview) & Tab 2 (Roaming) MUST NOT contain red uninstall button, compute badge, or technical roaming service row (ADR-027).
+	for _, forbiddenInFront := range []string{
 		`id="btnUninstallRoamingSvc"`,
 		`id="roamingServiceActionRow"`,
 		`id="rlComputeBadge"`,
 		`btn-ghost-danger`,
 		`算力：检测中`,
 	} {
-		if strings.Contains(connectPane, forbiddenInConnect) {
-			t.Fatalf("Tab 1 (#paneConnect) must NOT contain %q in v1.3.4", forbiddenInConnect)
+		if strings.Contains(overviewPane, forbiddenInFront) || strings.Contains(roamingPane, forbiddenInFront) {
+			t.Fatalf("Overview/Roaming tabs must NOT contain %q (ADR-027)", forbiddenInFront)
 		}
 	}
 
-	// Tab 1 (Connect) MUST contain calm guidance, quick connect CTA, collapsed roaming toggle, and gentle away-AI card.
-	for _, requiredInConnect := range []string{
+	// Tab 1 (Overview) MUST contain calm guidance, quick connect CTA, and gentle away-AI card.
+	for _, requiredInOverview := range []string{
 		`id="awayAIPromptCard"`,
 		`id="btnAwayAIEnable"`,
 		`id="btnAwayAIDismiss"`,
 		`id="btnQuickConnectRouter"`,
 		`一键申请接入（无需输码）`,
-		`id="roamingCollapseToggle"`,
-		`需要出差 / 离家连回本网络？`,
-		`id="popoverRoamingCard"`,
+		`id="routerCalmRow"`,
 	} {
-		if !strings.Contains(connectPane, requiredInConnect) {
-			t.Fatalf("Tab 1 (#paneConnect) missing required v1.3.4 element %q", requiredInConnect)
+		if !strings.Contains(overviewPane, requiredInOverview) {
+			t.Fatalf("Tab 1 (#paneOverview) missing required element %q", requiredInOverview)
 		}
+	}
+	// Tab 2 (Roaming) MUST directly present #popoverRoamingCard (no longer buried under collapse toggle).
+	if !strings.Contains(roamingPane, `id="popoverRoamingCard"`) {
+		t.Fatalf("Tab 2 (#paneRoaming) missing required #popoverRoamingCard")
 	}
 
 	// Tab 3 (Settings) MUST be the Single Source of Truth for CairnRoamingSvc maintenance controls.

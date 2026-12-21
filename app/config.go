@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	AppVersion        = "1.9.3"
+	AppVersion        = "1.9.4"
 	AppNameCN         = "AI 电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"

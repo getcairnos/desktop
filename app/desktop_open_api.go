@@ -231,8 +231,8 @@ func (a *AppController) RollbackDesktopSnapshot(id string) (WhiteBoxActionReceip
 
 // UpdateDesktopGuardConfig updates and persists AI quota guard & local DLP shield settings.
 func (a *AppController) UpdateDesktopGuardConfig(req DesktopGuardConfigUpdate) (DesktopGuardStatusSnapshot, error) {
-	if req.DailyShareSoftLimit != nil && *req.DailyShareSoftLimit < 0 {
-		return a.GetDesktopGuardStatus(), errors.New("每日对外共享软上限不能为负数")
+	if req.DailyShareSoftLimit != nil && (*req.DailyShareSoftLimit < 0 || *req.DailyShareSoftLimit > 99999) {
+		return a.GetDesktopGuardStatus(), errors.New("每日对外共享软上限必须在 0 到 99999 之间")
 	}
 	if a.aiPool != nil {
 		qCfg := a.aiPool.QuotaConfig()

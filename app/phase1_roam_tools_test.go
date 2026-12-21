@@ -506,7 +506,6 @@ func TestPhase1PlainLanguageNoJargonRegression(t *testing.T) {
 		`id="roamingAutoStatusPill"`,
 		`id="btnJumpSettingsRoamingAuto"`,
 		`无感自动漫游`,
-		`id="lanToolsCollapseToggle"`,
 		`id="popoverLanToolsCard"`,
 		`id="memberRouteNoticeBar"`,
 		`防抢跑断网保护`,

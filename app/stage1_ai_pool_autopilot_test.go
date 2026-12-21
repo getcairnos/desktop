@@ -322,7 +322,6 @@ func TestStage1WebPanelEndpointsAndUI(t *testing.T) {
 		`<span class="brand-title">AI 电脑助手</span>`,
 		`id="popoverAutopilotCard"`,
 		`id="btnAutopilotDiagnose"`,
-		`id="aiShareHubToggle"`,
 		`id="popoverAIShareHubCard"`,
 		`id="btnAddCustomApi"`,
 	} {

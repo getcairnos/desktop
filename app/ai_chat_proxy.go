@@ -243,6 +243,9 @@ func (wp *WebPanelServer) handleAIChat(w http.ResponseWriter, r *http.Request) {
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
+		if resp.StatusCode >= 400 {
+			w.Header().Set("X-Cairn-AI-Source", "router_ai")
+		}
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-store")
 		w.Header().Set("Connection", "keep-alive")
@@ -276,6 +279,7 @@ func (wp *WebPanelServer) handleAIChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if resp.StatusCode == http.StatusForbidden {
+		w.Header().Set("X-Cairn-AI-Source", "router_ai")
 		// Ensure clear read-only message if router rejected with 403.
 		var parsed map[string]any
 		if json.Unmarshal(respBytes, &parsed) == nil {
@@ -290,6 +294,9 @@ func (wp *WebPanelServer) handleAIChat(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", respCT)
 	} else {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	}
+	if resp.StatusCode >= 400 {
+		w.Header().Set("X-Cairn-AI-Source", "router_ai")
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(resp.StatusCode)
@@ -386,6 +393,7 @@ func (wp *WebPanelServer) proxyAIWriteAction(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if resp.StatusCode == http.StatusForbidden {
+		w.Header().Set("X-Cairn-AI-Source", "router_ai")
 		var parsed map[string]any
 		if json.Unmarshal(respBytes, &parsed) == nil {
 			if firstString(parsed, "error", "message") == "" {
@@ -402,6 +410,9 @@ func (wp *WebPanelServer) proxyAIWriteAction(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if resp.StatusCode >= 400 {
+		w.Header().Set("X-Cairn-AI-Source", "router_ai")
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBytes)

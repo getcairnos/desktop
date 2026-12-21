@@ -175,7 +175,7 @@ func TestV185WebPanelSlimmingAndSingleSourceOfTruthInvariants(t *testing.T) {
 		"function isRouterReachable()",
 		"quickBtn.textContent = '立即重连';",
 		"apiJSON('/api/router/reconnect'",
-		"局域网效率工具 · 连上路由器后可用",
+		"连上路由器后可用（远程开机 / 桌面 / NAS / 快传）",
 		"$('pairCodeInput').addEventListener('input'",
 		"var shouldExpandResult =",
 	} {

@@ -122,6 +122,7 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/favicon.ico", wp.handleFaviconICO)
 	mux.HandleFunc("/api/status", wp.handleStatus)
 	mux.HandleFunc("/api/router/reconnect", wp.handleRouterReconnect)
+	mux.HandleFunc("/api/router/open-admin", wp.handleRouterOpenAdmin)
 	mux.HandleFunc("/api/pair/start", wp.handlePairStart)
 	mux.HandleFunc("/api/pair/code", wp.handlePairCode)
 	mux.HandleFunc("/api/doctor", wp.handleDoctor)
@@ -397,6 +398,42 @@ func (wp *WebPanelServer) handleRouterReconnect(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"status": snap,
+	})
+}
+
+func (wp *WebPanelServer) handleRouterOpenAdmin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Hash string `json:"hash"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求参数格式无效"})
+			return
+		}
+	}
+	targetURL, statusCode, err := wp.app.ResolveRouterAdminURL(req.Hash)
+	if err != nil {
+		code := "OPEN_ADMIN_FAILED"
+		if statusCode == http.StatusForbidden {
+			code = "FORBIDDEN_READONLY"
+		} else if statusCode == http.StatusBadRequest {
+			code = "INVALID_ADMIN_HASH"
+		}
+		writeJSON(w, statusCode, map[string]any{
+			"ok":    false,
+			"code":  code,
+			"error": err.Error(),
+		})
+		return
+	}
+	openRouterAdminURLFn(targetURL)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":  true,
+		"url": targetURL,
 	})
 }
 

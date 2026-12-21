@@ -46,7 +46,6 @@ const panelScriptHTML = `<script>
     onCairnLan: false,
     roamingAuto: false,
     roamingConnected: false,
-    roamingCardManualExpanded: false,
     awayAIPrompt: null,
     antiBanGuard: null,
     routerProbeMap: {},
@@ -55,18 +54,23 @@ const panelScriptHTML = `<script>
     pluginPushing: false,
     discoveredRouterIP: '',
     unpairedDiscoverDone: false,
-    lanToolsExpanded: false,
     lanToolsLoaded: false,
     lanToolsData: null,
     memberNotifySentAt: 0,
     autoFixBusy: false,
-    aiHubExpanded: false,
     aiHubLastFetchMs: 0,
     aiPoolSnap: null,
     autopilotSnap: null,
     autopilotBusy: false,
     autopilotUserTriggered: false,
     autopilotLastRecActions: []
+  };
+
+  var desktopGuardState = {
+    snap: null,
+    lastFetchMs: 0,
+    busy: false,
+    dirty: false
   };
 
   function isRouterReachable() {
@@ -106,20 +110,26 @@ const panelScriptHTML = `<script>
   function updateDevicesTabBadge() {
     var badge = $('tabDevicesBadge');
     if (!badge) return;
-    var cnt = state.lanDeviceCount > 0 ? state.lanDeviceCount : state.readyEngineCount;
+    var cnt = state.lanDeviceCount > 0 ? state.lanDeviceCount : 0;
     if (cnt > 0) {
       badge.textContent = String(cnt);
       badge.classList.remove('hidden');
-      badge.title = '在线设备 ' + state.lanDeviceCount + ' 台 · 本机就绪引擎 ' + state.readyEngineCount + ' 个';
+      badge.title = '在线设备 ' + state.lanDeviceCount + ' 台';
     } else {
       badge.textContent = '0';
       badge.classList.add('hidden');
     }
   }
 
+  function normalizeTabName(tab) {
+    var raw = String(tab || '').trim().toLowerCase();
+    if (raw === 'connect') return 'overview';
+    var valid = { overview: 1, roaming: 1, ai: 1, devices: 1, settings: 1 };
+    return valid[raw] ? raw : 'overview';
+  }
+
   function setActiveTab(tab, persist) {
-    var valid = { connect: 1, devices: 1, settings: 1 };
-    if (!valid[tab]) tab = 'connect';
+    tab = normalizeTabName(tab);
     state.activeTab = tab;
     document.documentElement.setAttribute('data-active-tab', tab);
     var bodyEl = document.querySelector('.popover-body');
@@ -139,9 +149,19 @@ const panelScriptHTML = `<script>
         }
       } catch (_) {}
     }
-    if (tab === 'devices') {
-      refreshLanDevices(false);
+    if (tab === 'roaming') {
+      updateLanToolsVisibility();
+      if (isRouterReachable() && !state.lanToolsLoaded) {
+        refreshLanTools();
+      }
+    } else if (tab === 'ai') {
+      refreshAIShareHub(false);
       refreshComputeEngines(false);
+      refreshDesktopGuardStatus(false);
+    } else if (tab === 'devices') {
+      refreshLanDevices(false);
+    } else if (tab === 'settings') {
+      refreshDesktopGuardStatus(false);
     }
   }
 
@@ -151,24 +171,40 @@ const panelScriptHTML = `<script>
     return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  function resolveTabForAnchor(anchorId) {
+    if (!anchorId) return 'overview';
+    if (anchorId === 'popoverRoamingCard' || anchorId === 'popoverLanToolsCard' || anchorId === 'popoverRemoteLanCard') {
+      return 'roaming';
+    }
+    if (anchorId === 'popoverAIShareHubCard' || anchorId === 'popoverComputeEnginesCard' || anchorId === 'aiShareGuardCard') {
+      return 'ai';
+    }
+    if (anchorId === 'popoverLanDevicesCard' || anchorId === 'popoverIsolationCard' || anchorId === 'popoverPluginSynergyCard') {
+      return 'devices';
+    }
+    if (anchorId === 'popoverPrefsCard' || anchorId === 'trustedAdaptersCard' || anchorId === 'desktopSafetyGuardCard' || anchorId === 'stage3SettingsCard' || anchorId === 'popoverAdvancedSettingsCard') {
+      return 'settings';
+    }
+    return 'overview';
+  }
+
   function handleSafeJump(url) {
     if (!url) return;
     if (url.charAt(0) === '#') {
       if (state.riskDrawerOpen) closeRiskDrawer();
       if (state.aiOpen) closeAIDrawer();
-      setActiveTab('connect', true);
-      if (url === '#popoverRoamingCard') {
-        state.roamingCardManualExpanded = true;
-        updateRoamingCardVisibility();
-      } else if (url === '#pairDrawerCard') {
+      var anchorId = url.slice(1);
+      setActiveTab(resolveTabForAnchor(anchorId), true);
+      if (url === '#pairDrawerCard') {
         state.pairExpandedManual = true;
+        if (state.statusSnap) renderStatus(state.statusSnap);
         var pBox = $('pairDrawerCard');
         if (pBox) pBox.className = 'pair-box';
         var pToggle = $('btnTogglePairBox');
         if (pToggle) pToggle.textContent = '收起';
         discoverLanRoutersInto($('pairDiscoverRow'), $('pairRouterIpInput'), false);
       }
-      var target = document.getElementById(url.slice(1));
+      var target = document.getElementById(anchorId);
       if (target && target.scrollIntoView) {
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
@@ -330,47 +366,27 @@ const panelScriptHTML = `<script>
   }
 
   function updateLanToolsVisibility() {
-    var toggle = $('lanToolsCollapseToggle');
     var card = $('popoverLanToolsCard');
-    var txt = $('lanToolsCollapseToggleText');
     var devHead = $('lanToolsDevicesSubhead');
-    if (!toggle || !card) return;
-    if (!state.paired) {
-      state.lanToolsExpanded = false;
-      toggle.classList.add('hidden');
-      card.classList.add('hidden');
-      return;
-    }
-    toggle.classList.remove('hidden');
-    var reachable = isRouterReachable();
-    if (!reachable) {
-      state.lanToolsExpanded = false;
-      toggle.disabled = true;
-      toggle.classList.add('is-disabled');
-      toggle.setAttribute('aria-expanded', 'false');
-      if (txt) {
-        txt.textContent = '局域网效率工具 · 连上路由器后可用';
-      }
-      card.classList.add('hidden');
-      return;
-    }
-    toggle.disabled = false;
-    toggle.classList.remove('is-disabled');
-    toggle.setAttribute('aria-expanded', state.lanToolsExpanded ? 'true' : 'false');
-    if (txt) {
-      var collapsedLabel = state.canWrite
-        ? '局域网效率工具（远程开机 / 桌面 / NAS / 快传） ▸'
-        : '局域网效率工具（桌面 / NAS / 快传） ▸';
-      txt.textContent = state.lanToolsExpanded
-        ? '收起局域网效率工具 ▾'
-        : collapsedLabel;
-    }
+    var pill = $('lanToolsSummaryPill');
+    var devList = $('lanToolsDevicesList');
+    if (!card) return;
     if (devHead) {
       devHead.textContent = state.canWrite
         ? '局域网电脑（远程开机 / 远程桌面）'
         : '局域网电脑（远程桌面）';
     }
-    card.classList.toggle('hidden', !state.lanToolsExpanded);
+    var reachable = state.paired && isRouterReachable();
+    if (!reachable) {
+      if (pill) setPill(pill, state.paired ? '离线' : '未连接', '');
+      if (devList && !state.lanToolsLoaded) {
+        devList.innerHTML = '<div class="router-sub">连上路由器后可用（远程开机 / 桌面 / NAS / 快传）</div>';
+      }
+      return;
+    }
+    if (state.activeTab === 'roaming' && !state.lanToolsLoaded) {
+      refreshLanTools();
+    }
   }
 
   function updateMemberRouteNotice(snap) {
@@ -489,7 +505,11 @@ const panelScriptHTML = `<script>
     }
     updateAIRoleBadge();
 
-    $('routerDisplayName').textContent = snap.router_ip ? ('成蹊 CairnOS (' + snap.router_ip + ')') : '成蹊 CairnOS';
+    var routerLabel = snap.router_ip ? ('成蹊 CairnOS (' + snap.router_ip + ')') : '成蹊 CairnOS';
+    $('routerDisplayName').textContent = routerLabel;
+    if ($('routerCalmName')) {
+      $('routerCalmName').textContent = routerLabel;
+    }
     var subText = '';
     var subIsErr = false;
     var snapPairMsg = String(snap.pair_message || '').trim();
@@ -633,7 +653,21 @@ const panelScriptHTML = `<script>
     var toggleBtn = $('btnTogglePairBox');
     if (toggleBtn) {
       toggleBtn.textContent = showPair ? '收起' : '切换/接入';
+      toggleBtn.classList.toggle('hidden', busSt === 'auth_expired');
     }
+    var lanMismatch = Boolean(snap.paired && snap.lan_verified === false && snap.lan_mismatch_reason);
+    var isCalmConnected = (busSt === 'connected') && !tunnelReadyUnpaired && !snap.pairing && !subIsErr && !showPair && !state.pairExpandedManual && !lanMismatch;
+    var routerCardEl = $('popoverRouterCard');
+    if (routerCardEl) {
+      routerCardEl.classList.toggle('is-calm-compact', isCalmConnected);
+    }
+    var calmTipParts = ['已就绪，正常上网即可（关闭窗口会在右下角安静运行）'];
+    if ($('guardianSummaryText') && $('guardianSummaryText').textContent) {
+      calmTipParts.push($('guardianSummaryText').textContent);
+    }
+    var calmFullTip = calmTipParts.join(' · ');
+    if ($('routerCalmLeft')) $('routerCalmLeft').title = calmFullTip;
+    if ($('routerCalmPill')) $('routerCalmPill').title = calmFullTip;
     var pairStartBtn = $('btnPairStart');
     if (pairStartBtn && !pairStartBtn.disabled) {
       pairStartBtn.textContent = snap.pairing ? '等待批准中...' : '请求连接';
@@ -1132,29 +1166,8 @@ const panelScriptHTML = `<script>
 
   function updateRoamingCardVisibility() {
     var card = $('popoverRoamingCard');
-    var toggle = $('roamingCollapseToggle');
-    var toggleText = $('roamingCollapseToggleText');
     if (!card) return;
-    var hasRlNodes = !!(state.rlSnap && Array.isArray(state.rlSnap.routers) && state.rlSnap.routers.length > 0);
-    var shouldCollapse = !!(state.onCairnLan && !state.roamingAuto && !hasRlNodes && !state.roamingConnected);
-    if (shouldCollapse) {
-      if (toggle) {
-        toggle.className = 'roaming-collapse-link';
-        toggle.setAttribute('aria-expanded', state.roamingCardManualExpanded ? 'true' : 'false');
-      }
-      if (toggleText) {
-        toggleText.textContent = state.roamingCardManualExpanded
-          ? '需要出差 / 离家连回本网络？ ▾'
-          : '需要出差 / 离家连回本网络？ ▸';
-      }
-      card.className = state.roamingCardManualExpanded ? 'section-card' : 'section-card hidden';
-    } else {
-      if (toggle) {
-        toggle.className = 'roaming-collapse-link hidden';
-        toggle.setAttribute('aria-expanded', 'true');
-      }
-      card.className = 'section-card';
-    }
+    card.className = 'section-card';
   }
 
   function updateRoamingSyncBtnVisibility() {
@@ -1856,23 +1869,33 @@ const panelScriptHTML = `<script>
     } catch (_) {}
   });
 
-  $('btnTogglePairBox').addEventListener('click', function () {
+  function togglePairDrawerFromCard() {
+    if (state.statusSnap && String(state.statusSnap.bus_state || '') === 'auth_expired') {
+      return;
+    }
     state.pairExpandedManual = !state.pairExpandedManual;
     var box = $('pairDrawerCard');
-    var willShow = box.classList.contains('hidden');
-    box.className = willShow ? 'pair-box' : 'pair-box hidden';
-    this.textContent = willShow ? '收起' : '切换/接入';
-    var ctaRow = $('routerConnectCtaRow');
-    if (ctaRow) {
-      var snap = state.statusSnap || {};
-      var busSt = String(snap.bus_state || 'disconnected');
-      var needCta = (!state.paired || busSt === 'disconnected' || busSt === 'auth_expired') && !snap.pairing && busSt !== 'connecting';
-      ctaRow.className = (needCta && !willShow) ? 'connect-cta-row' : 'connect-cta-row hidden';
+    var willShow = !!state.pairExpandedManual;
+    if (box) box.className = willShow ? 'pair-box' : 'pair-box hidden';
+    if ($('btnTogglePairBox')) $('btnTogglePairBox').textContent = willShow ? '收起' : '切换/接入';
+    if (state.statusSnap) {
+      renderStatus(state.statusSnap);
+    } else {
+      var routerCardEl = $('popoverRouterCard');
+      if (routerCardEl) routerCardEl.classList.remove('is-calm-compact');
     }
     if (willShow) {
       discoverLanRoutersInto($('pairDiscoverRow'), $('pairRouterIpInput'), false);
     }
-  });
+  }
+
+  $('btnTogglePairBox').addEventListener('click', togglePairDrawerFromCard);
+  if ($('btnCalmTogglePairBox')) {
+    $('btnCalmTogglePairBox').addEventListener('click', function () {
+      state.pairExpandedManual = false;
+      togglePairDrawerFromCard();
+    });
+  }
 
   $('savedRoutersList').addEventListener('click', async function (ev) {
     var probeBtn = ev.target.closest('[data-router-probe]');
@@ -2489,7 +2512,6 @@ const panelScriptHTML = `<script>
     var synBox = $('lanToolsSynergyList');
     var hintEl = $('lanToolsHint');
     if (!isRouterReachable()) {
-      state.lanToolsExpanded = false;
       updateLanToolsVisibility();
       return;
     }
@@ -2579,21 +2601,6 @@ const panelScriptHTML = `<script>
     }
   }
 
-  if ($('lanToolsCollapseToggle')) {
-    $('lanToolsCollapseToggle').addEventListener('click', function () {
-      if (!isRouterReachable()) {
-        state.lanToolsExpanded = false;
-        updateLanToolsVisibility();
-        return;
-      }
-      state.lanToolsExpanded = !state.lanToolsExpanded;
-      updateLanToolsVisibility();
-      if (state.lanToolsExpanded && !state.lanToolsLoaded) {
-        refreshLanTools();
-      }
-    });
-  }
-
   if ($('btnRefreshLanTools')) {
     $('btnRefreshLanTools').addEventListener('click', function () {
       refreshLanTools();
@@ -2654,13 +2661,6 @@ const panelScriptHTML = `<script>
       if (urlBtn) {
         handleSafeJump(urlBtn.getAttribute('data-lan-open-url') || '');
       }
-    });
-  }
-
-  if ($('roamingCollapseToggle')) {
-    $('roamingCollapseToggle').addEventListener('click', function () {
-      state.roamingCardManualExpanded = !state.roamingCardManualExpanded;
-      updateRoamingCardVisibility();
     });
   }
 
@@ -3566,7 +3566,7 @@ const panelScriptHTML = `<script>
       setActiveTab(btn.getAttribute('data-tab'), true);
     });
   }
-  setActiveTab(document.documentElement.getAttribute('data-active-tab') || 'connect', false);
+  setActiveTab(document.documentElement.getAttribute('data-active-tab') || 'overview', false);
 
   var syncRoamingBtn = $('btnSyncRoamingFromRouter');
   if (syncRoamingBtn) {
@@ -4387,6 +4387,58 @@ const panelScriptHTML = `<script>
       + '</div>';
   }
 
+  function classifyAIErrorMeta(status, errData, errMsg, headerSource) {
+    var msg = String(errMsg || '');
+    var bodySrc = String((errData && (errData.source || errData.error_source)) || '').trim().toLowerCase();
+    var hdrSrc = String(headerSource || '').trim().toLowerCase();
+    var isLocalEngine = false;
+    if (bodySrc === 'local_engine' || bodySrc === 'local_cli') {
+      isLocalEngine = true;
+    } else if (bodySrc === 'router_ai' || hdrSrc === 'router_ai') {
+      isLocalEngine = false;
+    } else if (hdrSrc === 'local_engine' || hdrSrc === 'local_cli') {
+      isLocalEngine = true;
+    } else {
+      isLocalEngine = /本机算力|本机\s*ai\s*引擎|cli\s*引擎|local_engine|local_cli/i.test(msg);
+    }
+    var source = isLocalEngine ? 'local_engine' : 'router_ai';
+    var sourceLabel = isLocalEngine ? '来源：本机算力引擎' : '来源：路由器 AI 服务';
+    var isRateOrModelErr = status === 429
+      || status === 503
+      || status === 402
+      || /429|限流|频率限制|速率限制|额度|配额|quota|rate[\s_-]?limit|模型不可用|model.*unavailable|overloaded|冷却/i.test(msg);
+    return {
+      source: source,
+      sourceLabel: sourceLabel,
+      status: status || 0,
+      isRateOrModelErr: isRateOrModelErr
+    };
+  }
+
+  function renderAIErrorMetaHTML(meta) {
+    if (!meta || typeof meta !== 'object') return '';
+    var srcLabel = meta.sourceLabel || '来源：路由器 AI 服务';
+    var statusBadge = meta.status === 429 ? '<span class="pill warn">HTTP 429 限流</span>' : '';
+    var actionHTML = '';
+    if (meta.source === 'local_engine') {
+      actionHTML = '<div class="ai-error-actions"><button type="button" class="btn btn-xs btn-primary" data-ai-open-local-engines="1">查看本机 AI 引擎状态</button></div>';
+    } else if (meta.isRateOrModelErr) {
+      var isAdmin = Boolean(state.paired && state.canWrite && state.role !== 'member');
+      if (isAdmin) {
+        actionHTML = '<div class="ai-error-actions"><button type="button" class="btn btn-xs btn-primary" data-ai-open-router-hash="#plugins/ai-service">前往路由器切换模型 / 查算力源 ↗</button></div>';
+      } else {
+        actionHTML = '<div class="ai-error-readonly-tip">请联系管理员在路由器后台切换备用模型</div>';
+      }
+    }
+    return '<div class="ai-error-meta" data-ai-error-source="' + escHTML(meta.source || 'router_ai') + '">'
+      + '<div class="ai-error-source-row">'
+      + '<span class="pill warn">' + escHTML(srcLabel) + '</span>'
+      + statusBadge
+      + '</div>'
+      + actionHTML
+      + '</div>';
+  }
+
   function renderAIMessages() {
     var list = $('aiMessagesList');
     if (!list) return;
@@ -4408,11 +4460,13 @@ const panelScriptHTML = `<script>
       if (Array.isArray(m.receipts) && m.receipts.length > 0) {
         receiptsHTML = m.receipts.map(renderReceiptCardHTML).join('');
       }
+      var errMetaHTML = m.errorMeta ? renderAIErrorMetaHTML(m.errorMeta) : '';
       var contentHTML = m.role === 'user'
         ? '<p>' + escHTML(m.content || '').replace(/\n/g, '<br>') + '</p>'
         : (m.content ? renderSafeMarkdown(m.content) : '<p class="router-sub">正在思考...</p>');
       return '<div class="ai-msg ' + escHTML(m.role) + '">'
         + '<div class="ai-bubble">' + contentHTML + thumbs + '</div>'
+        + errMetaHTML
         + receiptsHTML
         + '</div>';
     }).join('');
@@ -4520,9 +4574,11 @@ const panelScriptHTML = `<script>
       if (!resp.ok) {
         var errData = {};
         try { errData = await resp.json(); } catch (_) {}
-        var errMsg = (errData && errData.error) || (resp.status === 403 ? '当前为普通成员（只读）模式，无权执行该操作' : ('请求失败 HTTP ' + resp.status));
+        var errMsg = (errData && (errData.error || errData.message)) || (resp.status === 403 ? '当前为普通成员（只读）模式，无权执行该操作' : ('请求失败 HTTP ' + resp.status));
+        var headerSrc = resp.headers && resp.headers.get ? resp.headers.get('X-Cairn-AI-Source') : '';
+        assistantMsg.errorMeta = classifyAIErrorMeta(resp.status, errData, errMsg, headerSrc);
         assistantMsg.content = '诊断请求失败：' + errMsg;
-        setHint($('aiDrawerHint'), errMsg, 'err');
+        setHint($('aiDrawerHint'), assistantMsg.errorMeta.sourceLabel + ' · ' + errMsg, 'err');
       } else if (ct.indexOf('text/event-stream') >= 0 && resp.body && resp.body.getReader) {
         setAIStage(true, '正在分析...');
         var reader = resp.body.getReader();
@@ -4540,6 +4596,14 @@ const panelScriptHTML = `<script>
             return;
           }
           var ev = String(evName || parsed.type || parsed.event || '').toLowerCase();
+          if (ev === 'error' || (parsed.ok === false && (parsed.error || parsed.message))) {
+            var sseErrMsg = parsed.error || parsed.message || 'AI 服务调用失败';
+            assistantMsg.errorMeta = classifyAIErrorMeta(Number(parsed.status || parsed.http_status || 0), parsed, sseErrMsg, '');
+            assistantMsg.content = '诊断请求失败：' + sseErrMsg;
+            setHint($('aiDrawerHint'), assistantMsg.errorMeta.sourceLabel + ' · ' + sseErrMsg, 'err');
+            renderAIMessages();
+            return;
+          }
           if (ev === 'stage' || ev === 'status' || ev === 'thinking') {
             setAIStage(true, parsed.message || parsed.stage || parsed.text || '正在分析...');
             return;
@@ -4830,7 +4894,7 @@ const panelScriptHTML = `<script>
         openRiskDrawer();
         return;
       }
-      setActiveTab('devices', true);
+      setActiveTab('overview', true);
       var statusCard = $('popoverLocalStatusCard');
       if (statusCard && statusCard.scrollIntoView) {
         statusCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -4981,6 +5045,38 @@ const panelScriptHTML = `<script>
       var jumpBtn = ev.target.closest('[data-ai-jump]');
       if (jumpBtn) {
         handleSafeJump(jumpBtn.getAttribute('data-ai-jump'));
+        return;
+      }
+      var openLocalEngBtn = ev.target.closest('[data-ai-open-local-engines]');
+      if (openLocalEngBtn) {
+        closeAIDrawer();
+        setActiveTab('ai', true);
+        var hubCard = $('popoverAIShareHubCard');
+        if (hubCard && hubCard.scrollIntoView) {
+          hubCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        return;
+      }
+      var openRouterHashBtn = ev.target.closest('[data-ai-open-router-hash]');
+      if (openRouterHashBtn) {
+        var targetHash = openRouterHashBtn.getAttribute('data-ai-open-router-hash') || '#plugins/ai-service';
+        openRouterHashBtn.disabled = true;
+        try {
+          var openRes = await apiJSON('/api/router/open-admin', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hash: targetHash })
+          });
+          if (openRes.ok && openRes.data && openRes.data.ok) {
+            setHint($('aiDrawerHint'), '已在浏览器中打开路由器 AI 服务配置页', 'ok');
+          } else {
+            setHint($('aiDrawerHint'), (openRes.data && openRes.data.error) || '无法打开路由器管理后台', 'err');
+          }
+        } catch (e) {
+          setHint($('aiDrawerHint'), '打开路由器后台失败：' + e.message, 'err');
+        } finally {
+          openRouterHashBtn.disabled = false;
+        }
         return;
       }
       var confirmBtn = ev.target.closest('[data-ai-confirm-plan]');
@@ -5394,10 +5490,16 @@ const panelScriptHTML = `<script>
   function renderAutopilotStatus(snap) {
     if (!snap) return;
     state.autopilotSnap = snap;
+    var card = $('popoverAutopilotCard');
     var pill = $('autopilotScenePill');
     var sumEl = $('autopilotSceneSummary');
     var fixBtn = $('btnAutopilotFix');
     var hasIssues = Number(snap.issue_count || 0) > 0;
+    var hasRecActions = Boolean(state.autopilotLastRecActions && state.autopilotLastRecActions.length > 0);
+    var shouldShowCard = Boolean(hasIssues || state.autopilotUserTriggered || hasRecActions);
+    if (card) {
+      card.classList.toggle('hidden', !shouldShowCard);
+    }
     if (pill) {
       var cls = hasIssues ? 'warn' : (snap.scene === 'company_cairn_lan' || snap.scene === 'roaming_guard' ? 'ok' : '');
       setPill(pill, snap.scene_label || '本机网络', cls);
@@ -5406,7 +5508,7 @@ const panelScriptHTML = `<script>
       sumEl.textContent = snap.scene_summary || '本机网络环境运行中';
     }
     if (fixBtn) {
-      if (hasIssues || (state.autopilotLastRecActions && state.autopilotLastRecActions.length > 0)) {
+      if (hasIssues || hasRecActions) {
         fixBtn.classList.remove('hidden');
       } else {
         fixBtn.classList.add('hidden');
@@ -5435,11 +5537,9 @@ const panelScriptHTML = `<script>
   function renderAIShareHub(pool) {
     if (!pool) return;
     state.aiPoolSnap = pool;
-    var modePill = $('aiShareHubModePill');
     var detailPill = $('aiHubDetailModePill');
     var pillCls = pool.mode === 'pc_cli_sharing' ? 'ok' : (pool.mode === 'draining_fallback' ? 'warn' : (pool.mode === 'local_ready' ? 'ok' : ''));
     var modeText = pool.mode_label || '检测中';
-    if (modePill) setPill(modePill, modeText, pillCls);
     if (detailPill) setPill(detailPill, modeText, pillCls);
 
     var reqsEl = $('aiHubTodayReqs');
@@ -5456,6 +5556,8 @@ const panelScriptHTML = `<script>
     if (btnTeam) btnTeam.classList.toggle('active', shareScope === 'team_shared');
 
     var engBox = $('aiHubEnginesList');
+    var cooldownNoteEl = $('aiHubCooldownNote');
+    var coolingNotes = [];
     if (engBox) {
       var list = Array.isArray(pool.engines) ? pool.engines : [];
       if (list.length === 0) {
@@ -5465,7 +5567,9 @@ const panelScriptHTML = `<script>
           var tierTag = e.tier === 'strong' ? '强' : '快';
           var stPill = '<span class="pill">未就绪</span>';
           if (e.cooling_down) {
-            stPill = '<span class="pill warn" title="' + escHTML(e.cooldown_reason || '限流冷却中') + '">冷却 ' + (e.cooldown_sec || 60) + 's</span>';
+            var reason = e.cooldown_reason || '触发频率限制，正在冷却避让';
+            coolingNotes.push((e.label || e.id) + '（' + reason + '，剩余 ' + (e.cooldown_sec || 60) + 's）');
+            stPill = '<span class="pill warn" title="来源：本机算力引擎 · ' + escHTML(reason) + '">冷却 ' + (e.cooldown_sec || 60) + 's</span>';
           } else if (e.ready) {
             stPill = '<span class="pill ok">就绪</span>';
           } else if (e.installed) {
@@ -5478,6 +5582,15 @@ const panelScriptHTML = `<script>
             + stPill
             + '</div>';
         }).join('');
+      }
+    }
+    if (cooldownNoteEl) {
+      if (coolingNotes.length > 0) {
+        cooldownNoteEl.textContent = '来源：本机算力引擎 · ' + coolingNotes.join('；');
+        cooldownNoteEl.classList.remove('hidden');
+      } else {
+        cooldownNoteEl.textContent = '';
+        cooldownNoteEl.classList.add('hidden');
       }
     }
 
@@ -5585,21 +5698,6 @@ const panelScriptHTML = `<script>
         state.autopilotBusy = false;
         btnAutopilotFix.disabled = false;
         btnAutopilotFix.textContent = '一键修复';
-      }
-    });
-  }
-
-  var aiHubToggle = $('aiShareHubToggle');
-  if (aiHubToggle) {
-    aiHubToggle.addEventListener('click', function () {
-      state.aiHubExpanded = !state.aiHubExpanded;
-      var card = $('popoverAIShareHubCard');
-      var caret = $('aiShareHubCaret');
-      if (card) card.classList.toggle('hidden', !state.aiHubExpanded);
-      if (caret) caret.textContent = state.aiHubExpanded ? '▾' : '▸';
-      aiHubToggle.setAttribute('aria-expanded', state.aiHubExpanded ? 'true' : 'false');
-      if (state.aiHubExpanded) {
-        refreshAIShareHub(false);
       }
     });
   }
@@ -5727,11 +5825,6 @@ const panelScriptHTML = `<script>
   }
 
   // --- Stage 2: Desktop Safety Guard, Workspaces, Approvals, Rollback & Quota/DLP ---
-  var desktopGuardState = {
-    snap: null,
-    lastFetchMs: 0,
-    busy: false
-  };
 
   function formatShortReceiptTime(ts) {
     if (!ts) return '';
@@ -5908,15 +6001,17 @@ const panelScriptHTML = `<script>
       metricsEl.textContent = '今日共享 ' + sharedCnt + ' 次 · 已拦截脱敏 ' + dlpCnt + ' 次';
     }
     var chkHostFirst = $('chkGuardHostFirst');
-    if (chkHostFirst && !desktopGuardState.busy) {
+    if (chkHostFirst && !desktopGuardState.busy && !desktopGuardState.dirty) {
       chkHostFirst.checked = quota.host_first_enabled !== false;
     }
     var limitInput = $('inputGuardDailyLimit');
-    if (limitInput && !desktopGuardState.busy && document.activeElement !== limitInput) {
-      limitInput.value = String(Number(quota.daily_share_soft_limit || 0));
+    if (limitInput && !desktopGuardState.busy && !desktopGuardState.dirty && document.activeElement !== limitInput) {
+      var limVal = Number(quota.daily_share_soft_limit || 0);
+      limitInput.value = String(limVal);
+      syncGuardLimitPresetActive(limVal);
     }
     var chkDlp = $('chkGuardDLPEnabled');
-    if (chkDlp && !desktopGuardState.busy) {
+    if (chkDlp && !desktopGuardState.busy && !desktopGuardState.dirty) {
       chkDlp.checked = dlp.enabled !== false;
     }
   }
@@ -5950,6 +6045,7 @@ const panelScriptHTML = `<script>
   var btnRefreshGuard = $('btnRefreshDesktopGuard');
   if (btnRefreshGuard) {
     btnRefreshGuard.addEventListener('click', async function () {
+      desktopGuardState.dirty = false;
       btnRefreshGuard.disabled = true;
       setHint($('desktopGuardHint'), '正在刷新安全护栏状态...', '');
       try {
@@ -6112,43 +6208,114 @@ const panelScriptHTML = `<script>
     });
   }
 
+  function syncGuardLimitPresetActive(val) {
+    var box = $('guardLimitPresets');
+    if (!box) return;
+    var num = parseInt(String(val == null ? '' : val), 10);
+    var btns = box.querySelectorAll('[data-limit-preset]');
+    for (var i = 0; i < btns.length; i++) {
+      var p = parseInt(btns[i].getAttribute('data-limit-preset') || '-1', 10);
+      btns[i].classList.toggle('is-active', !isNaN(num) && p === num);
+    }
+  }
+
+  function setGuardPresetsDisabled(disabled) {
+    var box = $('guardLimitPresets');
+    if (!box) return;
+    var btns = box.querySelectorAll('[data-limit-preset]');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].disabled = !!disabled;
+    }
+  }
+
+  async function saveDesktopGuardConfig() {
+    if (desktopGuardState.busy) return;
+    var btnSaveGuardCfg = $('btnSaveDesktopGuardCfg');
+    var hintEl = $('aiGuardHint') || $('desktopGuardHint');
+    var chkHost = $('chkGuardHostFirst');
+    var limitInp = $('inputGuardDailyLimit');
+    var chkDlp = $('chkGuardDLPEnabled');
+    var rawLimit = limitInp ? String(limitInp.value || '').trim() : '0';
+    if (!/^\d+$/.test(rawLimit)) {
+      setHint(hintEl, '每日对外共享软上限必须为 0 至 99999 的整数', 'err');
+      return;
+    }
+    var dailyLimit = Number(rawLimit);
+    if (!isFinite(dailyLimit) || dailyLimit < 0 || dailyLimit > 99999) {
+      setHint(hintEl, '每日对外共享软上限必须在 0 至 99999 之间', 'err');
+      return;
+    }
+    syncGuardLimitPresetActive(dailyLimit);
+    desktopGuardState.busy = true;
+    if (btnSaveGuardCfg) btnSaveGuardCfg.disabled = true;
+    setGuardPresetsDisabled(true);
+    setHint(hintEl, '正在保存护栏配置...', '');
+    try {
+      var res = await apiJSON('/api/desktop/v1/guard/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host_first_enabled: chkHost ? !!chkHost.checked : true,
+          daily_share_soft_limit: dailyLimit,
+          dlp_enabled: chkDlp ? !!chkDlp.checked : true
+        })
+      });
+      if (res.ok && res.data && res.data.guard) {
+        desktopGuardState.busy = false;
+        desktopGuardState.dirty = false;
+        renderDesktopGuardStatus(res.data.guard);
+        setHint(hintEl, '护栏配置已保存并持久化生效', 'ok');
+      } else {
+        setHint(hintEl, (res.data && res.data.error) || '保存失败', 'err');
+      }
+    } catch (e) {
+      setHint(hintEl, '保存失败：' + e.message, 'err');
+    } finally {
+      desktopGuardState.busy = false;
+      if (btnSaveGuardCfg) btnSaveGuardCfg.disabled = false;
+      setGuardPresetsDisabled(false);
+    }
+  }
+
   var btnSaveGuardCfg = $('btnSaveDesktopGuardCfg');
   if (btnSaveGuardCfg) {
-    btnSaveGuardCfg.addEventListener('click', async function () {
-      var chkHost = $('chkGuardHostFirst');
-      var limitInp = $('inputGuardDailyLimit');
-      var chkDlp = $('chkGuardDLPEnabled');
-      var dailyLimit = parseInt(limitInp ? String(limitInp.value || '0') : '0', 10);
-      if (isNaN(dailyLimit) || dailyLimit < 0) {
-        setHint($('desktopGuardHint'), '每日对外共享软上限必须为大于等于 0 的整数', 'err');
-        return;
+    btnSaveGuardCfg.addEventListener('click', saveDesktopGuardConfig);
+  }
+  var chkHostFirstEl = $('chkGuardHostFirst');
+  if (chkHostFirstEl) {
+    chkHostFirstEl.addEventListener('change', function () {
+      desktopGuardState.dirty = true;
+    });
+  }
+  var chkDlpEl = $('chkGuardDLPEnabled');
+  if (chkDlpEl) {
+    chkDlpEl.addEventListener('change', function () {
+      desktopGuardState.dirty = true;
+    });
+  }
+  var limitInputEl = $('inputGuardDailyLimit');
+  if (limitInputEl) {
+    limitInputEl.addEventListener('input', function () {
+      desktopGuardState.dirty = true;
+      syncGuardLimitPresetActive(this.value);
+    });
+    limitInputEl.addEventListener('change', function () {
+      desktopGuardState.dirty = true;
+      syncGuardLimitPresetActive(this.value);
+    });
+  }
+  var limitPresetsBox = $('guardLimitPresets');
+  if (limitPresetsBox) {
+    limitPresetsBox.addEventListener('click', function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('[data-limit-preset]') : null;
+      if (!btn || desktopGuardState.busy) return;
+      var presetVal = btn.getAttribute('data-limit-preset') || '0';
+      if ($('inputGuardDailyLimit')) {
+        $('inputGuardDailyLimit').value = presetVal;
       }
-      desktopGuardState.busy = true;
-      btnSaveGuardCfg.disabled = true;
-      setHint($('desktopGuardHint'), '正在保存护栏配置...', '');
-      try {
-        var res = await apiJSON('/api/desktop/v1/guard/config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            host_first_enabled: chkHost ? !!chkHost.checked : true,
-            daily_share_soft_limit: dailyLimit,
-            dlp_enabled: chkDlp ? !!chkDlp.checked : true
-          })
-        });
-        if (res.ok && res.data && res.data.guard) {
-          desktopGuardState.busy = false;
-          renderDesktopGuardStatus(res.data.guard);
-          setHint($('desktopGuardHint'), '护栏配置已保存并持久化生效', 'ok');
-        } else {
-          setHint($('desktopGuardHint'), (res.data && res.data.error) || '保存失败', 'err');
-        }
-      } catch (e) {
-        setHint($('desktopGuardHint'), '保存失败：' + e.message, 'err');
-      } finally {
-        desktopGuardState.busy = false;
-        btnSaveGuardCfg.disabled = false;
-      }
+      desktopGuardState.dirty = true;
+      syncGuardLimitPresetActive(presetVal);
+      saveDesktopGuardConfig();
     });
   }
 
@@ -6664,7 +6831,7 @@ const panelScriptHTML = `<script>
   try {
     var qs = new URLSearchParams(window.location.search || '');
     if (qs.get('open') === 'ai') {
-      setActiveTab('connect', false);
+      setActiveTab('overview', false);
       openAIDrawer('');
       if (window.history && window.history.replaceState) {
         window.history.replaceState(null, '', window.location.pathname || '/');

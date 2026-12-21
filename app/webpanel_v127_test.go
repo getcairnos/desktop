@@ -200,11 +200,15 @@ func TestWebPanelThreeTabLayoutAndStickyFooter(t *testing.T) {
 
 	for _, must := range []string{
 		`id="popoverTabNav"`,
-		`id="btnTabConnect"`,
+		`id="btnTabOverview"`,
+		`id="btnTabRoaming"`,
+		`id="btnTabAI"`,
 		`id="btnTabDevices"`,
 		`id="btnTabSettings"`,
 		`id="tabDevicesBadge"`,
-		`id="paneConnect"`,
+		`id="paneOverview"`,
+		`id="paneRoaming"`,
+		`id="paneAI"`,
 		`id="paneDevices"`,
 		`id="paneSettings"`,
 		`id="btnToggleUcDrawer"`,
@@ -242,42 +246,54 @@ func TestWebPanelThreeTabLayoutAndStickyFooter(t *testing.T) {
 		`curRole === 'member'`,
 	} {
 		if !strings.Contains(html, must) {
-			t.Fatalf("3-tab webpanel HTML missing required token %s", must)
+			t.Fatalf("5-tab webpanel HTML missing required token %s", must)
 		}
 	}
 
 	if strings.Contains(html, `id="popoverStickyFooter"`) {
-		t.Fatalf("giant #popoverStickyFooter CTA must be removed from Connect tab")
+		t.Fatalf("giant #popoverStickyFooter CTA must be removed from Overview tab")
 	}
 
-	// Verify card placement inside each tab pane: Connect has 2 cards (Current Connection + Roaming/RemoteLAN),
-	// and #btnOpenRouterAdmin is tucked inside Settings tab.
-	idxPaneConnect := strings.Index(html, `id="paneConnect"`)
+	// Verify 5-tab card placement and ordering: Overview -> Roaming -> AI -> Devices -> Settings.
+	idxPaneOverview := strings.Index(html, `id="paneOverview"`)
+	idxPaneRoaming := strings.Index(html, `id="paneRoaming"`)
+	idxPaneAI := strings.Index(html, `id="paneAI"`)
 	idxPaneDevices := strings.Index(html, `id="paneDevices"`)
 	idxPaneSettings := strings.Index(html, `id="paneSettings"`)
-	if !(idxPaneConnect > 0 && idxPaneConnect < idxPaneDevices && idxPaneDevices < idxPaneSettings) {
-		t.Fatalf("unexpected 3-tab section ordering: connect=%d devices=%d settings=%d",
-			idxPaneConnect, idxPaneDevices, idxPaneSettings)
+	if !(idxPaneOverview > 0 && idxPaneOverview < idxPaneRoaming && idxPaneRoaming < idxPaneAI && idxPaneAI < idxPaneDevices && idxPaneDevices < idxPaneSettings) {
+		t.Fatalf("unexpected 5-tab section ordering: overview=%d roaming=%d ai=%d devices=%d settings=%d",
+			idxPaneOverview, idxPaneRoaming, idxPaneAI, idxPaneDevices, idxPaneSettings)
 	}
 
 	idxRouter := strings.Index(html, `id="popoverRouterCard"`)
+	idxLocalStatus := strings.Index(html, `id="popoverLocalStatusCard"`)
 	idxRoaming := strings.Index(html, `id="popoverRoamingCard"`)
 	idxRemoteLan := strings.Index(html, `id="popoverRemoteLanCard"`)
-	idxLanDevices := strings.Index(html, `id="popoverLanDevicesCard"`)
+	idxAIShareHub := strings.Index(html, `id="popoverAIShareHubCard"`)
 	idxCompute := strings.Index(html, `id="popoverComputeEnginesCard"`)
+	idxAIGuard := strings.Index(html, `id="aiShareGuardCard"`)
+	idxLanDevices := strings.Index(html, `id="popoverLanDevicesCard"`)
 	idxPrefs := strings.Index(html, `id="popoverPrefsCard"`)
 	idxOpenAdmin := strings.Index(html, `id="btnOpenRouterAdmin"`)
 	idxCheckUpdate := strings.Index(html, `id="btnCheckUpdate"`)
 
-	if !(idxPaneConnect < idxRouter && idxRouter < idxRoaming && idxRoaming < idxRemoteLan && idxRemoteLan < idxPaneDevices) {
-		t.Fatalf("Tab 1 (connect) cards misplaced: connect=%d router=%d roaming=%d remotelan=%d devices=%d",
-			idxPaneConnect, idxRouter, idxRoaming, idxRemoteLan, idxPaneDevices)
+	if !(idxPaneOverview < idxRouter && idxRouter < idxLocalStatus && idxLocalStatus < idxPaneRoaming) {
+		t.Fatalf("Tab 1 (overview) cards misplaced: overview=%d router=%d localStatus=%d roamingPane=%d",
+			idxPaneOverview, idxRouter, idxLocalStatus, idxPaneRoaming)
 	}
-	if !(idxPaneDevices < idxLanDevices && idxLanDevices < idxCompute && idxCompute < idxPaneSettings) {
-		t.Fatalf("Tab 2 (devices) cards misplaced")
+	if !(idxPaneRoaming < idxRoaming && idxRoaming < idxRemoteLan && idxRemoteLan < idxPaneAI) {
+		t.Fatalf("Tab 2 (roaming) cards misplaced: roamingPane=%d roaming=%d remotelan=%d aiPane=%d",
+			idxPaneRoaming, idxRoaming, idxRemoteLan, idxPaneAI)
+	}
+	if !(idxPaneAI < idxAIShareHub && idxAIShareHub < idxCompute && idxCompute < idxAIGuard && idxAIGuard < idxPaneDevices) {
+		t.Fatalf("Tab 3 (ai) cards misplaced: aiPane=%d hub=%d compute=%d guard=%d devicesPane=%d",
+			idxPaneAI, idxAIShareHub, idxCompute, idxAIGuard, idxPaneDevices)
+	}
+	if !(idxPaneDevices < idxLanDevices && idxLanDevices < idxPaneSettings) {
+		t.Fatalf("Tab 4 (devices) cards misplaced")
 	}
 	if !(idxPaneSettings < idxPrefs && idxPrefs < idxOpenAdmin && idxOpenAdmin < idxCheckUpdate) {
-		t.Fatalf("Tab 3 (settings) cards or secondary #btnOpenRouterAdmin misplaced")
+		t.Fatalf("Tab 5 (settings) cards or secondary #btnOpenRouterAdmin misplaced")
 	}
 
 	// Verify /favicon.png serves PNG (图 2 official icon128.png) and /favicon.ico serves multi-res ICO.
