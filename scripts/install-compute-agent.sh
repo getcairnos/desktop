@@ -628,10 +628,12 @@ setup_easytier_mesh() {
   if command -v systemctl >/dev/null 2>&1; then
     if [[ "$is_system" == "1" ]]; then
       systemctl daemon-reload
-      systemctl enable --now cairn-easytier.service
+      systemctl enable cairn-easytier.service
+      systemctl restart cairn-easytier.service
     else
       systemctl --user daemon-reload
-      systemctl --user enable --now cairn-easytier.service
+      systemctl --user enable cairn-easytier.service
+      systemctl --user restart cairn-easytier.service
     fi
     echo "  -> [OK] cairn-easytier.service 已启动，等待虚拟网卡私网 IP 就绪（最多 ${CAIRN_MESH_WAIT_SEC}s）..."
     wait_for_mesh_ip "$CAIRN_MESH_WAIT_SEC"
