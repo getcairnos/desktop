@@ -11,10 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"cairnhelper/internal/computecore"
 )
 
 const (
@@ -28,33 +31,7 @@ const (
 
 // EngineSupportsVision reports whether the specified engine/model supports multimodal vision input.
 func EngineSupportsVision(engineID, model string) bool {
-	id := strings.ToLower(strings.TrimSpace(engineID))
-	switch id {
-	case "claude-cli", "gemini-cli":
-		return true
-	case "codex-cli":
-		return false
-	}
-	m := strings.ToLower(strings.TrimSpace(model))
-	if m == "" {
-		return false
-	}
-	for _, needle := range []string{
-		"qwen2.5-vl",
-		"minicpm-v",
-		"gpt-4o",
-		"llava",
-		"gemma3",
-		"vision",
-		"claude",
-		"gemini",
-		"vl",
-	} {
-		if strings.Contains(m, needle) {
-			return true
-		}
-	}
-	return false
+	return computecore.EngineSupportsVision(engineID, model)
 }
 
 // ComputeEngineInfo aligns 1:1 with router-side ComputeEngineCapability JSON contract.
@@ -151,6 +128,7 @@ type ComputeGatewayHeartbeatInfo struct {
 type ComputeNodeOfflinePayload struct {
 	NodeID        string `json:"node_id"`
 	DeviceName    string `json:"device_name,omitempty"`
+	OS            string `json:"os,omitempty"`
 	Version       string `json:"version,omitempty"`
 	Reason        string `json:"reason"`
 	OfflineReason string `json:"offline_reason,omitempty"`
@@ -162,6 +140,7 @@ type ComputeNodeOfflinePayload struct {
 type ComputeNodeHeartbeatPayload struct {
 	NodeID                   string              `json:"node_id"`
 	DeviceName               string              `json:"device_name"`
+	OS                       string              `json:"os,omitempty"`
 	Version                  string              `json:"version"`
 	Authorized               bool                `json:"authorized"`
 	ShareScope               string              `json:"share_scope,omitempty"`
@@ -1337,44 +1316,7 @@ func runNonInteractiveCLI(ctx context.Context, binPath string, staticArgs []stri
 }
 
 func runNonInteractiveCLIInDir(ctx context.Context, binPath string, staticArgs []string, stdinPrompt string, workDir string) (string, error) {
-	if strings.TrimSpace(binPath) == "" {
-		return "", fmt.Errorf("CLI 路径为空")
-	}
-	if strings.TrimSpace(workDir) == "" {
-		workDir = os.TempDir()
-	}
-	cmd := exec.CommandContext(ctx, binPath, staticArgs...)
-	cmd.Dir = workDir
-	cmd.Stdin = strings.NewReader(stdinPrompt)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: 0x08000000, // CREATE_NO_WINDOW: zero console flash
-	}
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	outStr := strings.TrimSpace(string(stripUTF8BOM(stdout.Bytes())))
-	errStr := strings.TrimSpace(string(stripUTF8BOM(stderr.Bytes())))
-
-	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return "", fmt.Errorf("本地 CLI 推理超时")
-		}
-		if errStr != "" {
-			return "", fmt.Errorf("%v: %s", err, summarizeSingleLine(errStr, 160))
-		}
-		if outStr != "" {
-			return "", fmt.Errorf("%v: %s", err, summarizeSingleLine(outStr, 160))
-		}
-		return "", err
-	}
-	if outStr == "" && errStr != "" {
-		return errStr, nil
-	}
-	return outStr, nil
+	return computecore.RunNonInteractiveCLIInDir(ctx, binPath, staticArgs, stdinPrompt, workDir)
 }
 
 func runOllamaChat(ctx context.Context, baseURL, model string, msgs []ComputeChatMessage, client *http.Client) (string, error) {
@@ -1655,6 +1597,7 @@ func (m *ComputeBridgeManager) NotifyPowerDraining(ctx context.Context, reason s
 	offlinePayload := ComputeNodeOfflinePayload{
 		NodeID:        m.nodeID,
 		DeviceName:    m.deviceName,
+		OS:            runtime.GOOS,
 		Version:       AppVersion,
 		Reason:        r,
 		OfflineReason: r,
@@ -1920,6 +1863,7 @@ func (m *ComputeBridgeManager) SendHeartbeatOnce(ctx context.Context, creds Pair
 	payload := ComputeNodeHeartbeatPayload{
 		NodeID:          m.nodeID,
 		DeviceName:      m.deviceName,
+		OS:              runtime.GOOS,
 		Version:         AppVersion,
 		Authorized:      auth,
 		ShareScope:      shareScope,

@@ -22,8 +22,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"cairnhelper/internal/computecore"
 )
 
 const (
@@ -2530,31 +2531,12 @@ func (s *ComputeGatewayServer) buildCLICommandWithFallback(
 	cmd := exec.CommandContext(ctx, binPath, args...)
 	cmd.Dir = workDir
 	cmd.Stdin = strings.NewReader(stdinPrompt)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
-	}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			killProcessTree(cmd.Process.Pid)
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.WaitDelay = 2 * time.Second
+	computecore.ConfigureSubprocess(cmd)
 	return cmd, nil
 }
 
 func killProcessTree(pid int) {
-	if pid <= 0 {
-		return
-	}
-	killCmd := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
-	killCmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: 0x08000000,
-	}
-	_ = killCmd.Run()
+	computecore.KillProcessTree(pid)
 }
 
 func (s *ComputeGatewayServer) executeCLINonStreaming(
