@@ -57,6 +57,10 @@ jobs:
           }
           Remove-Item -Path .\CairnHelper.exe -Force
 
+      - name: Validate latest.json schema contract
+        run: |
+          .\scripts\validate_latest_json.ps1 -Path latest.json
+
       - name: Run pure-white compliance and dry-run release check
         run: |
           .\scripts\release_pure_desktop.ps1 -DryRun -RegenerateRsrc

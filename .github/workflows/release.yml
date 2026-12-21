@@ -345,6 +345,10 @@ jobs:
           "zip_sha256=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "setup_sha256=$setupHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      - name: Validate generated dist/latest.json schema contract
+        run: |
+          .\scripts\validate_latest_json.ps1 -Path dist/latest.json
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
