@@ -228,6 +228,27 @@ jobs:
             throw "Signed $setupName signature validation failed: $($sig.Status)"
           }
 
+      - name: Build cairn-compute-agent cross-platform binaries
+        working-directory: app
+        run: |
+          $commit = (git rev-parse --short HEAD).Trim()
+          $verNum = "${{ steps.meta.outputs.ver_tag }}".TrimStart('v')
+          $ldflags = "-s -w -X main.Version=$verNum -X main.Commit=$commit"
+          $targets = @(
+            @{ GOOS = 'linux';  GOARCH = 'amd64'; Out = '..\dist\cairn-compute-agent-linux-amd64' },
+            @{ GOOS = 'linux';  GOARCH = 'arm64'; Out = '..\dist\cairn-compute-agent-linux-arm64' },
+            @{ GOOS = 'darwin'; GOARCH = 'arm64'; Out = '..\dist\cairn-compute-agent-darwin-arm64' }
+          )
+          foreach ($t in $targets) {
+            $env:CGO_ENABLED = '0'
+            $env:GOOS = $t.GOOS
+            $env:GOARCH = $t.GOARCH
+            go build -trimpath -ldflags $ldflags -o $t.Out ./cmd/cairn-compute-agent
+            if ($LASTEXITCODE -ne 0) { throw "Failed building $($t.Out)" }
+          }
+          Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED -ErrorAction SilentlyContinue
+          Copy-Item -Path ..\scripts\install-compute-agent.sh -Destination ..\dist\install-compute-agent.sh -Force
+
       - name: Package release archive, SHA256SUMS.txt and latest.json
         id: package
         run: |
@@ -275,7 +296,12 @@ jobs:
           $setupHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $updatedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 
-          $sumsText = "$zipHash  $zipName`n$setupHash  $setupName`n$exeHash  CairnHelper.exe`n"
+          $agentLinuxAmd64Hash = (Get-FileHash -Path "dist/cairn-compute-agent-linux-amd64" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $agentLinuxArm64Hash = (Get-FileHash -Path "dist/cairn-compute-agent-linux-arm64" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $agentDarwinArm64Hash = (Get-FileHash -Path "dist/cairn-compute-agent-darwin-arm64" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installShHash = (Get-FileHash -Path "dist/install-compute-agent.sh" -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $sumsText = "$zipHash  $zipName`n$setupHash  $setupName`n$exeHash  CairnHelper.exe`n$agentLinuxAmd64Hash  cairn-compute-agent-linux-amd64`n$agentLinuxArm64Hash  cairn-compute-agent-linux-arm64`n$agentDarwinArm64Hash  cairn-compute-agent-darwin-arm64`n$installShHash  install-compute-agent.sh`n"
           [System.IO.File]::WriteAllText($sumsPath, $sumsText, $utf8NoBom)
 
           $manifestObj = [ordered]@{
@@ -321,6 +347,10 @@ jobs:
           files: |
             dist/${{ steps.meta.outputs.zip_name }}
             dist/${{ steps.meta.outputs.setup_name }}
+            dist/cairn-compute-agent-linux-amd64
+            dist/cairn-compute-agent-linux-arm64
+            dist/cairn-compute-agent-darwin-arm64
+            dist/install-compute-agent.sh
             dist/SHA256SUMS.txt
             dist/latest.json
 
