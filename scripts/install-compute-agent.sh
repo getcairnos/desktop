@@ -265,7 +265,7 @@ render_easytier_service() {
     wanted_by="multi-user.target"
   fi
 
-  local exec_cmd="\"${bin_path}\" --dhcp --no-listener --enable-kcp-proxy --compression zstd"
+  local exec_cmd="\"${bin_path}\" --dhcp --no-listener --rpc-portal 127.0.0.1:15888 --rpc-portal-whitelist 127.0.0.1,::1 --enable-kcp-proxy --compression zstd"
   local peer=""
   for peer in "$@"; do
     exec_cmd="${exec_cmd} --peers \"${peer}\""
@@ -369,6 +369,60 @@ resolve_explicit_mirror() {
   printf '%s' ""
 }
 
+try_install_unzip() {
+  local uid_val
+  uid_val="$(current_uid)"
+  if [[ "$uid_val" -ne 0 ]]; then
+    return 1
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "  -> 未检测到 unzip，尝试通过 apt-get 自动补装..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip </dev/null >/dev/null 2>&1 || true
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "  -> 未检测到 unzip，尝试通过 dnf 自动补装..."
+    dnf install -y -q unzip </dev/null >/dev/null 2>&1 || true
+  elif command -v yum >/dev/null 2>&1; then
+    echo "  -> 未检测到 unzip，尝试通过 yum 自动补装..."
+    yum install -y -q unzip </dev/null >/dev/null 2>&1 || true
+  elif command -v apk >/dev/null 2>&1; then
+    echo "  -> 未检测到 unzip，尝试通过 apk 自动补装..."
+    apk add --no-cache -q unzip </dev/null >/dev/null 2>&1 || true
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "  -> 未检测到 unzip，尝试通过 pacman 自动补装..."
+    pacman -Sy --noconfirm --needed unzip </dev/null >/dev/null 2>&1 || true
+  elif command -v zypper >/dev/null 2>&1; then
+    echo "  -> 未检测到 unzip，尝试通过 zypper 自动补装..."
+    zypper --non-interactive install -y unzip </dev/null >/dev/null 2>&1 || true
+  fi
+  command -v unzip >/dev/null 2>&1
+}
+
+extract_zip_archive() {
+  local archive_path="$1"
+  local dest_dir="$2"
+
+  mkdir -p "$dest_dir"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -oq "$archive_path" -d "$dest_dir"
+    return $?
+  fi
+
+  if try_install_unzip; then
+    unzip -oq "$archive_path" -d "$dest_dir"
+    return $?
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    echo "  -> 系统缺少 unzip，自动回退 python3 -m zipfile 解压..."
+    python3 -m zipfile -e "$archive_path" "$dest_dir"
+    return $?
+  fi
+
+  echo "[ERROR] 下载了 zip 压缩包但系统缺少 unzip 且 python3 不可用，请先安装 unzip 或提供直下二进制镜像" >&2
+  return 1
+}
+
 install_easytier_binary() {
   local et_arch="$1"
   local target_bin="$2"
@@ -456,13 +510,8 @@ install_easytier_binary() {
 
   local extracted_bin=""
   if [[ "$dl_is_zip" == "1" ]]; then
-    if ! command -v unzip >/dev/null 2>&1; then
-      echo "[ERROR] 下载了 zip 压缩包但系统缺少 unzip，请安装 unzip 或提供直下二进制镜像" >&2
-      return 1
-    fi
     local unzip_dir="${tmp_dir}/easytier-unzip"
-    mkdir -p "$unzip_dir"
-    unzip -oq "$downloaded" -d "$unzip_dir"
+    extract_zip_archive "$downloaded" "$unzip_dir"
     extracted_bin="$(find "$unzip_dir" -type f -name 'easytier-core' | head -n 1 || true)"
   else
     extracted_bin="$downloaded"
