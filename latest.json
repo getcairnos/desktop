@@ -16,6 +16,12 @@
     "setup_download_url":  "https://github.com/getcairnos/desktop/releases/download/v1.9.12/CairnHelper-Setup-v1.9.12-windows-amd64.exe",
     "setup_latest_filename":  "CairnHelper-Setup-latest-windows-amd64.exe",
     "setup_latest_download_url":  "https://github.com/getcairnos/desktop/releases/latest/download/CairnHelper-Setup-latest-windows-amd64.exe",
+    "setup_zip_filename":  "CairnHelper-Setup-v1.9.12-windows-amd64.zip",
+    "setup_zip_sha256":  "052359c77c5e043e736e7ea360389ce82708ecf56a91286ac8ab82dba2e9e01b",
+    "setup_zip_size_bytes":  23201011,
+    "setup_zip_download_url":  "https://github.com/getcairnos/desktop/releases/download/v1.9.12/CairnHelper-Setup-v1.9.12-windows-amd64.zip",
+    "setup_zip_latest_filename":  "CairnHelper-Setup-latest-windows-amd64.zip",
+    "setup_zip_latest_download_url":  "https://github.com/getcairnos/desktop/releases/latest/download/CairnHelper-Setup-latest-windows-amd64.zip",
     "updated_at":  "2026-12-22T08:12:44Z",
     "download_url":  "https://github.com/getcairnos/desktop/releases/download/v1.9.12/CairnHelper-v1.9.12-windows-amd64.zip"
 }
