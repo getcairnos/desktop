@@ -3,7 +3,7 @@ set -euo pipefail
 
 # CairnOS Headless Linux CLI Compute Agent Installer
 # 100% pure-white official installer: auto-detects arch, verifies SHA-256,
-# provisions low-RAM swap fallback, optionally links EasyTier mesh (KCP+Zstd),
+# provisions low-RAM swap fallback, optionally links EasyTier mesh (KCP, compression=none),
 # initializes pairing, runs doctor check, and registers systemd service.
 # Compatible with Bash 3.2+ (no associative arrays, no Bash 4+ case-modification expansions).
 
@@ -269,7 +269,7 @@ render_easytier_service() {
     wanted_by="multi-user.target"
   fi
 
-  local exec_cmd="\"${bin_path}\" --dhcp --no-listener --rpc-portal 127.0.0.1:15888 --rpc-portal-whitelist 127.0.0.1,::1 --enable-kcp-proxy --compression zstd"
+  local exec_cmd="\"${bin_path}\" --dhcp --no-listener --rpc-portal 127.0.0.1:15888 --rpc-portal-whitelist 127.0.0.1,::1 --enable-kcp-proxy --compression none"
   local peer=""
   for peer in "$@"; do
     exec_cmd="${exec_cmd} --peers \"${peer}\""
@@ -1289,7 +1289,7 @@ setup_easytier_mesh() {
     unit_file="${HOME}/.config/systemd/user/cairn-easytier.service"
   fi
 
-  echo "[MESH] 配置 EasyTier 异地组网 (network=${MESH_NAME}, secret=$(redact_secret "$MESH_SECRET"), arch=${et_arch}, KCP+Zstd)..."
+  echo "[MESH] 配置 EasyTier 异地组网 (network=${MESH_NAME}, secret=$(redact_secret "$MESH_SECRET"), arch=${et_arch}, KCP, compression=none)..."
 
   if [[ "$DRY_RUN" == "1" ]]; then
     echo "  -> [DRY-RUN] 目标二进制: ${et_bin}"

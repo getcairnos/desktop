@@ -116,9 +116,9 @@ mesh_out="$(printf '1: lo    inet 127.0.0.1/8 scope host lo\n2: eth0    inet 203
 mesh_out2="$(printf '5: easytier0    inet 100.64.0.9/24 scope global easytier0\n' | detect_mesh_ip_from_lines)"
 [[ "$mesh_out2" == "easytier0 100.64.0.9" ]]
 
-# EasyTier unit rendering (KCP + Zstd + EnvironmentFile + peers)
+# EasyTier unit rendering (KCP + compression=none + localhost-only RPC portal + EnvironmentFile + peers)
 unit="$(render_easytier_service /usr/local/bin/easytier-core /etc/cairn-compute-agent/easytier.env 1 tcp://1.2.3.4:11010 udp://5.6.7.8:11010)"
-printf '%s\n' "$unit" | grep -Fq -- '--dhcp --no-listener --enable-kcp-proxy --compression zstd'
+printf '%s\n' "$unit" | grep -Fq -- '--dhcp --no-listener --rpc-portal 127.0.0.1:15888 --rpc-portal-whitelist 127.0.0.1,::1 --enable-kcp-proxy --compression none'
 printf '%s\n' "$unit" | grep -Fq -- 'EnvironmentFile=/etc/cairn-compute-agent/easytier.env'
 printf '%s\n' "$unit" | grep -Fq -- '--peers "tcp://1.2.3.4:11010" --peers "udp://5.6.7.8:11010"'
 printf '%s\n' "$unit" | grep -Fq -- 'WantedBy=multi-user.target'
@@ -163,7 +163,7 @@ printf '%s\n' "$unit" | grep -Fq -- 'WantedBy=multi-user.target'
 	for _, expected := range []string{
 		"[SWAP]",
 		"[MESH]",
-		"--dhcp --no-listener --enable-kcp-proxy --compression zstd",
+		"--dhcp --no-listener --rpc-portal 127.0.0.1:15888 --rpc-portal-whitelist 127.0.0.1,::1 --enable-kcp-proxy --compression none",
 		"EnvironmentFile=/etc/cairn-compute-agent/easytier.env",
 		`--peers "tcp://peer1.example.com:11010"`,
 		`--peers "udp://peer2.example.com:11010"`,
