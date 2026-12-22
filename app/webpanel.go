@@ -355,6 +355,9 @@ func (wp *WebPanelServer) IsRecentlyActive(window time.Duration) bool {
 }
 
 func (wp *WebPanelServer) Close() {
+	if wp == nil {
+		return
+	}
 	if wp.runtimePath != "" {
 		RemovePanelRuntimeInfoIfOwned(wp.runtimePath, os.Getpid(), wp.ipcToken)
 	}
@@ -362,6 +365,15 @@ func (wp *WebPanelServer) Close() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = wp.server.Shutdown(ctx)
+	}
+	if wp.listener != nil {
+		_ = wp.listener.Close()
+	}
+	if isRunningUnderGoTest() {
+		// Evict pooled keep-alive connections (e.g. targeting fixed port 18618) so
+		// subsequent tests sending non-idempotent POST requests via http.DefaultClient
+		// cannot reuse a stale half-closed socket from this closed server and get EOF.
+		http.DefaultClient.CloseIdleConnections()
 	}
 }
 

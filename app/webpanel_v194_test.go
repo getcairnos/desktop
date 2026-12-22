@@ -160,12 +160,17 @@ func TestV194RouterOpenAdminRBACAndHashValidation(t *testing.T) {
 	}
 	defer wp.Close()
 
+	client := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	defer client.CloseIdleConnections()
+
 	postOpen := func(hash string) (*http.Response, map[string]any) {
 		b, _ := json.Marshal(map[string]string{"hash": hash})
 		req, _ := http.NewRequest(http.MethodPost, wp.URL()+"/api/router/open-admin", bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Origin", wp.URL())
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("POST /api/router/open-admin failed: %v", err)
 		}
@@ -230,7 +235,7 @@ func TestV194RouterOpenAdminRBACAndHashValidation(t *testing.T) {
 	crossReq, _ := http.NewRequest(http.MethodPost, wp.URL()+"/api/router/open-admin", strings.NewReader(`{"hash":"#ai"}`))
 	crossReq.Header.Set("Content-Type", "application/json")
 	crossReq.Header.Set("Origin", "https://evil.example.com")
-	crossResp, err := http.DefaultClient.Do(crossReq)
+	crossResp, err := client.Do(crossReq)
 	if err != nil {
 		t.Fatalf("cross-origin POST failed: %v", err)
 	}
@@ -304,10 +309,15 @@ func TestV194AIChat429SourceHeader(t *testing.T) {
 	}
 	defer wp.Close()
 
+	client := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	defer client.CloseIdleConnections()
+
 	req, _ := http.NewRequest(http.MethodPost, wp.URL()+"/api/ai/chat", strings.NewReader(`{"message":"hi","stream":false}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", wp.URL())
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("POST /api/ai/chat failed: %v", err)
 	}
