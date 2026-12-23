@@ -145,10 +145,8 @@ func (a *AppController) resolveRouterEndpointForAI() (string, PairingCache, erro
 	if cp.RouterPort <= 0 {
 		cp.RouterPort = port
 	}
-	if a.roamingTunnel != nil {
-		if entry := strings.TrimRight(strings.TrimSpace(a.roamingTunnel.ActiveUnifiedEntryURL()), "/"); entry != "" {
-			return entry, cp, nil
-		}
+	if entry := a.activeTunnelEntryForCurrentRouter(); entry != "" {
+		return entry, cp, nil
 	}
 	rc := NewRouterClientForCreds(cp)
 	return rc.baseURL(), cp, nil

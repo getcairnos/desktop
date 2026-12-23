@@ -542,6 +542,7 @@ func (s *ToolBusSentinel) runLoop(ctx context.Context, creds PairingCache, clien
 	const maxBackoff = 30 * time.Second
 	registered := false
 	activeBusBase := ""
+	bypassTunnelOnAuthErr := false
 
 	s.emitState(BusStateConnecting, "正在连接路由器协同总线...")
 
@@ -550,7 +551,11 @@ func (s *ToolBusSentinel) runLoop(ctx context.Context, creds PairingCache, clien
 			return
 		}
 
-		busBase := resolveBusBase()
+		busBase := defaultBusBase
+		if !bypassTunnelOnAuthErr {
+			busBase = resolveBusBase()
+		}
+		usingTunnelOverride := !strings.EqualFold(busBase, defaultBusBase)
 		if busBase != activeBusBase {
 			activeBusBase = busBase
 			registered = false
@@ -567,10 +572,19 @@ func (s *ToolBusSentinel) runLoop(ctx context.Context, creds PairingCache, clien
 				}
 				if aborted {
 					backoff = 2 * time.Second
+					bypassTunnelOnAuthErr = false
 					drainReconnectCh()
 					continue
 				}
 				if IsHTTPStatus(err, http.StatusUnauthorized) {
+					if usingTunnelOverride {
+						// Tunnel override may point to a different router; fall back to direct LAN URL before declaring auth_expired.
+						bypassTunnelOnAuthErr = true
+						registered = false
+						activeBusBase = ""
+						backoff = 2 * time.Second
+						continue
+					}
 					s.emitState(BusStateAuthExpired, "路由器凭证已失效（HTTP 401），请点击「一键连接路由器」重新配对")
 					return
 				}
@@ -581,6 +595,7 @@ func (s *ToolBusSentinel) runLoop(ctx context.Context, creds PairingCache, clien
 				}
 				if woken {
 					backoff = 2 * time.Second
+					bypassTunnelOnAuthErr = false
 				} else {
 					backoff = minDuration(backoff*2, maxBackoff)
 				}
@@ -600,10 +615,18 @@ func (s *ToolBusSentinel) runLoop(ctx context.Context, creds PairingCache, clien
 			registered = false
 			if aborted {
 				backoff = 2 * time.Second
+				bypassTunnelOnAuthErr = false
 				drainReconnectCh()
 				continue
 			}
 			if IsHTTPStatus(err, http.StatusUnauthorized) {
+				if usingTunnelOverride {
+					// Tunnel override may point to a different router; fall back to direct LAN URL before declaring auth_expired.
+					bypassTunnelOnAuthErr = true
+					activeBusBase = ""
+					backoff = 2 * time.Second
+					continue
+				}
 				s.emitState(BusStateAuthExpired, "路由器凭证已失效（HTTP 401），请点击「一键连接路由器」重新配对")
 				return
 			}

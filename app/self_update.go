@@ -31,13 +31,16 @@ const (
 	defaultSelfUpdateMaxBytes          = int64(128 << 20)
 	defaultSelfUpdateZipPath           = "/api/client-downloads/CairnHelper-Windows-%E5%AE%8C%E6%95%B4%E7%BB%BF%E8%89%B2%E5%8C%85.zip"
 	DefaultGitHubLatestJSONURL         = "https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json"
+	DefaultCOSLatestJSONURL            = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/latest.json"
+	DefaultCOSDesktopBaseURL           = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/"
+	officialCOSHost                    = "cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com"
+	officialCOSPathPrefix              = "/desktop/"
 	officialDesktopReleasePathPrefix   = "/getcairnos/desktop/releases/"
 )
 
 var defaultGitHubRawMirrorPrefixes = []string{
 	"https://gh-proxy.org/",
 	"https://cdn.gh-proxy.com/",
-	"https://ghfast.top/",
 }
 
 // RouterHelperMeta mirrors GET /api/client-downloads/helper-meta on the router
@@ -458,16 +461,24 @@ func isTrustedGitHubMetaMirrorHost(host string) bool {
 		h = h[:idx]
 	}
 	switch h {
-	case "gh-proxy.org", "cdn.gh-proxy.com", "ghfast.top":
+	case "gh-proxy.org", "cdn.gh-proxy.com":
 		return true
 	default:
 		return false
 	}
 }
 
+func isTrustedCOSHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if idx := strings.LastIndex(h, ":"); idx > 0 && !strings.Contains(h, "]") {
+		h = h[:idx]
+	}
+	return h == officialCOSHost
+}
+
 // validateOfficialDesktopReleaseURL strictly ensures that download URLs returned by latest.json
-// (including via domestic GitHub Raw mirrors) point ONLY to official getcairnos/desktop releases
-// to prevent mirror poisoning / supply-chain hijacking.
+// (including via domestic GitHub Raw mirrors or Tencent Cloud COS official mirror) point ONLY to
+// official getcairnos/desktop releases or official COS /desktop/ paths to prevent mirror poisoning.
 func validateOfficialDesktopReleaseURL(dlURL string, allowedTestHost string) error {
 	raw := strings.TrimSpace(dlURL)
 	if raw == "" {
@@ -492,18 +503,24 @@ func validateOfficialDesktopReleaseURL(dlURL string, allowedTestHost string) err
 	if !strings.EqualFold(u.Scheme, "https") {
 		return errors.New("官方更新源仅允许 HTTPS 下载")
 	}
-	if hostLower != "github.com" {
-		return fmt.Errorf("拒绝非官方 GitHub 下载地址（防镜像投毒）: %s", u.Host)
-	}
 	if strings.Contains(u.Path, "\\") || strings.Contains(u.Path, "..") ||
 		strings.Contains(u.RawPath, "\\") || strings.Contains(u.RawPath, "..") {
 		return fmt.Errorf("拒绝包含路径穿越的下载地址: %s", u.Path)
 	}
 	cleaned := path.Clean(u.Path)
-	if cleaned != u.Path || !strings.HasPrefix(cleaned, officialDesktopReleasePathPrefix) {
-		return fmt.Errorf("拒绝非官方发布仓库路径（防镜像投毒）: %s", u.Path)
+	if hostLower == "github.com" {
+		if cleaned != u.Path || !strings.HasPrefix(cleaned, officialDesktopReleasePathPrefix) {
+			return fmt.Errorf("拒绝非官方发布仓库路径（防镜像投毒）: %s", u.Path)
+		}
+		return nil
 	}
-	return nil
+	if isTrustedCOSHost(hostLower) {
+		if cleaned != u.Path || !strings.HasPrefix(cleaned, officialCOSPathPrefix) {
+			return fmt.Errorf("拒绝非官方 COS 更新路径（防镜像投毒）: %s", u.Path)
+		}
+		return nil
+	}
+	return fmt.Errorf("拒绝非官方 GitHub/COS 下载地址（防镜像投毒）: %s", u.Host)
 }
 
 func githubMetaCandidateURLsFor(primaryURL string, mirrorsOvr []string) []string {
@@ -524,11 +541,12 @@ func githubMetaCandidateURLsFor(primaryURL string, mirrorsOvr []string) []string
 	if primary != DefaultGitHubLatestJSONURL {
 		return []string{primary}
 	}
-	out := make([]string, 0, 1+len(defaultGitHubRawMirrorPrefixes))
+	out := make([]string, 0, 2+len(defaultGitHubRawMirrorPrefixes))
 	out = append(out, primary)
 	for _, prefix := range defaultGitHubRawMirrorPrefixes {
 		out = append(out, prefix+primary)
 	}
+	out = append(out, DefaultCOSLatestJSONURL)
 	return out
 }
 
@@ -575,8 +593,20 @@ func validateUpdateDownloadURL(dlURL string, cand updateEndpointCandidate, allow
 		if scheme != "https" {
 			return errors.New("官方更新源仅允许 HTTPS 下载")
 		}
-		if !isTrustedGitHubHost(hostLower) {
+		if !isTrustedGitHubHost(hostLower) && !isTrustedCOSHost(hostLower) {
 			return fmt.Errorf("拒绝从非受信任主机下载更新: %s", u.Host)
+		}
+		if isTrustedCOSHost(hostLower) {
+			rawLower := strings.ToLower(strings.TrimSpace(dlURL))
+			if strings.Contains(dlURL, "\\") || strings.Contains(dlURL, "..") ||
+				strings.Contains(rawLower, "%2e") || strings.Contains(rawLower, "%5c") || strings.Contains(rawLower, "%2f") ||
+				strings.Contains(u.RawPath, "\\") || strings.Contains(u.RawPath, "..") {
+				return fmt.Errorf("拒绝包含非法路径字符的 COS 下载地址: %s", u.Path)
+			}
+			cleaned := path.Clean(u.Path)
+			if cleaned != u.Path || !strings.HasPrefix(cleaned, officialCOSPathPrefix) {
+				return fmt.Errorf("拒绝非官方 COS 下载路径: %s", u.Path)
+			}
 		}
 		return nil
 	}
@@ -1041,7 +1071,11 @@ func (m *SelfUpdateManager) fetchBestUpdateMeta(ctx context.Context) (RouterHelp
 	case routerReady:
 		return routerMeta, routerCand, nil
 	case routerErr == nil:
-		// Router responded OK with Available=false and GitHub failed/disabled.
+		// Router responded OK with Available=false. Never swallow a real official-source error
+		// behind routerMeta{Available:false}, which caused misleading "更新源尚未提供" errors.
+		if ghEnabled && ghErr != nil {
+			return RouterHelperMeta{}, updateEndpointCandidate{}, ghErr
+		}
 		return routerMeta, routerCand, nil
 	default:
 		if ghEnabled && ghErr != nil {
@@ -1252,32 +1286,61 @@ func (m *SelfUpdateManager) ApplySelfUpdate(ctx context.Context) error {
 	usedZipBundle := false
 
 	if cand.source == "github" {
-		if isZipDownloadURL(dlURL) {
-			zipSize, zipSHA, zErr := m.downloadUpdateBinary(ctx, cand, dlURL, "", zipTmpPath)
-			if zErr != nil {
-				return m.failUpdate(zErr)
+		// Build ordered download candidates: primary official URL + Tencent Cloud COS fallback (same filename)
+		// so domestic users upgrade reliably even when GitHub release-assets are throttled/blocked.
+		dlCandidates := []string{dlURL}
+		if m.allowedTestHost() == "" {
+			if u, parseErr := url.Parse(dlURL); parseErr == nil && u != nil && !isTrustedCOSHost(u.Host) {
+				if baseFile := path.Base(u.Path); baseFile != "" && baseFile != "." && baseFile != "/" &&
+					(strings.HasSuffix(strings.ToLower(baseFile), ".zip") || strings.HasSuffix(strings.ToLower(baseFile), ".exe")) {
+					cosFallback := DefaultCOSDesktopBaseURL + baseFile
+					if validateOfficialDesktopReleaseURL(cosFallback, "") == nil {
+						dlCandidates = append(dlCandidates, cosFallback)
+					}
+				}
 			}
-			if zipSize <= 0 {
-				return m.failUpdate(errors.New("下载的更新压缩包为空"))
+		}
+		var lastOfficialErr error
+		for _, tryURL := range dlCandidates {
+			if isZipDownloadURL(tryURL) {
+				zipSize, zipSHA, zErr := m.downloadUpdateBinary(ctx, cand, tryURL, "", zipTmpPath)
+				if zErr != nil {
+					lastOfficialErr = zErr
+					continue
+				}
+				if zipSize <= 0 {
+					lastOfficialErr = errors.New("下载的更新压缩包为空")
+					continue
+				}
+				if wantZipSHA := strings.TrimSpace(meta.ZipSHA256); wantZipSHA != "" && !strings.EqualFold(zipSHA, wantZipSHA) {
+					lastOfficialErr = fmt.Errorf("更新压缩包 SHA-256 校验不匹配（期望 %s，实际 %s），已中止替换", wantZipSHA, zipSHA)
+					continue
+				}
+				exeSz, exeSHA, exErr := extractExeFromBundleZip(zipTmpPath, newPath)
+				if exErr != nil {
+					_ = os.Remove(newPath)
+					lastOfficialErr = fmt.Errorf("解压更新包失败: %w", exErr)
+					continue
+				}
+				downloadedSize = exeSz
+				downloadedSHA = exeSHA
+				usedZipBundle = true
+				lastOfficialErr = nil
+				break
 			}
-			if wantZipSHA := strings.TrimSpace(meta.ZipSHA256); wantZipSHA != "" && !strings.EqualFold(zipSHA, wantZipSHA) {
-				return m.failUpdate(fmt.Errorf("更新压缩包 SHA-256 校验不匹配（期望 %s，实际 %s），已中止替换", wantZipSHA, zipSHA))
-			}
-			exeSz, exeSHA, exErr := extractExeFromBundleZip(zipTmpPath, newPath)
-			if exErr != nil {
-				_ = os.Remove(newPath)
-				return m.failUpdate(fmt.Errorf("解压更新包失败: %w", exErr))
-			}
-			downloadedSize = exeSz
-			downloadedSHA = exeSHA
-			usedZipBundle = true
-		} else {
-			var dlErr error
-			downloadedSize, downloadedSHA, dlErr = m.downloadUpdateBinary(ctx, cand, dlURL, "", newPath)
+			sz, sum, dlErr := m.downloadUpdateBinary(ctx, cand, tryURL, "", newPath)
 			if dlErr != nil {
 				_ = os.Remove(newPath)
-				return m.failUpdate(dlErr)
+				lastOfficialErr = dlErr
+				continue
 			}
+			downloadedSize = sz
+			downloadedSHA = sum
+			lastOfficialErr = nil
+			break
+		}
+		if lastOfficialErr != nil {
+			return m.failUpdate(lastOfficialErr)
 		}
 	} else {
 		zipURL := cand.baseURL + defaultSelfUpdateZipPath
@@ -1353,6 +1416,7 @@ func (m *SelfUpdateManager) ApplySelfUpdate(ctx context.Context) error {
 		_ = os.Remove(newPath)
 		return m.failUpdate(fmt.Errorf("原地替换程序失败: %w", err))
 	}
+	refreshInstalledShortcutsAfterSelfUpdate(exePath)
 
 	// Best-effort hot-reload CairnRoamingSvc so Windows SCM restarts it on the new CairnHelper.exe
 	// without UAC and releases any file handle held on old .old* backups.

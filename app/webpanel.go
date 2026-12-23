@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -78,6 +79,12 @@ type WebPanelServer struct {
 	ipcToken         string
 	runtimePath      string
 	lastActivityUnix atomic.Int64
+	onboardEnvFn     func() PathsEnv
+	onboardExePath   string
+	wizardOnce       sync.Once
+	wizard           *OnboardWizardEngine
+	vpsWizardOnce    sync.Once
+	vpsWizard        *OnboardVPSWizardEngine
 }
 
 func resolveWebPanelRuntimePath(app *AppController) string {
@@ -265,6 +272,8 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/ext/inherit-trust", wp.handleExtInheritTrust)
 	mux.HandleFunc("/api/ext/trust/pending", wp.handleExtTrustPending)
 	mux.HandleFunc("/api/ext/trust/decide", wp.handleExtTrustDecide)
+	mux.HandleFunc("/api/local/status", wp.handleLocalStatus)
+	mux.HandleFunc("/api/local/pairing/inherit-ext", wp.handleLocalPairingInheritExt)
 	mux.HandleFunc("/api/handoff/local", wp.handleHandoffLocal)
 	mux.HandleFunc("/api/handoff/status", wp.handleHandoffStatus)
 	mux.HandleFunc("/api/capabilities/recipes", wp.handleCapabilitiesRecipes)
@@ -277,10 +286,43 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/onboarding/scan", wp.handleOnboardingScan)
 	mux.HandleFunc("/api/onboarding/align", wp.handleOnboardingAlign)
 	mux.HandleFunc("/api/onboarding/dismiss", wp.handleOnboardingDismiss)
+	mux.HandleFunc("/api/onboard/status", wp.handleOnboardStatus)
+	mux.HandleFunc("/api/onboard/bootstrap-workbuddy", wp.handleOnboardBootstrapWorkBuddy)
+	mux.HandleFunc("/api/onboard/relaunch-workbuddy", wp.handleOnboardRelaunchWorkBuddy)
+	mux.HandleFunc("/api/onboard/notice", wp.handleOnboardNotice)
+	mux.HandleFunc("/api/onboard/notice/dismiss", wp.handleOnboardNoticeDismiss)
+	mux.HandleFunc("/api/onboard/progress", wp.handleOnboardProgress)
+	mux.HandleFunc("/api/onboard/offline/probe", wp.handleOnboardOfflineProbe)
+	mux.HandleFunc("/api/onboard/offline/static-ip", wp.handleOnboardOfflineStaticIP)
+	mux.HandleFunc("/api/onboard/offline/restore-dhcp", wp.handleOnboardOfflineRestoreDHCP)
+	mux.HandleFunc("/api/onboard/env-audit", wp.handleOnboardEnvAudit)
+	mux.HandleFunc("/api/onboard/env-audit/clean", wp.handleOnboardEnvAuditClean)
+	mux.HandleFunc("/api/onboard/diag-summary", wp.handleOnboardDiagSummary)
+	mux.HandleFunc("/api/onboard/cudy-flash", wp.handleOnboardCudyFlash)
+	mux.HandleFunc("/api/onboard/wizard/start", wp.handleOnboardWizardStart)
+	mux.HandleFunc("/api/onboard/wizard/status", wp.handleOnboardWizardStatus)
+	mux.HandleFunc("/api/onboard/wizard/cancel", wp.handleOnboardWizardCancel)
+	mux.HandleFunc("/api/onboard/vps/start", wp.handleOnboardVPSStart)
+	mux.HandleFunc("/api/onboard/vps/status", wp.handleOnboardVPSStatus)
+	mux.HandleFunc("/api/onboard/vps/cancel", wp.handleOnboardVPSCancel)
+	mux.HandleFunc("/api/onboard/vps/recommend", wp.handleOnboardVPSRecommend)
+	mux.HandleFunc("/api/onboard/vps/existing-lines", wp.handleOnboardVPSExistingLines)
+	mux.HandleFunc("/api/onboard/vps/rebind-existing", wp.handleOnboardVPSRebindExisting)
+	mux.HandleFunc("/api/wifi/random-mac", wp.handleWiFiRandomMACStatus)
+	mux.HandleFunc("/api/wifi/disable-random-mac", wp.handleWiFiDisableRandomMAC)
 	mux.HandleFunc("/api/value-stats", wp.handleValueStats)
 	mux.HandleFunc("/api/profile/roam/export", wp.handleProfileRoamExport)
 	mux.HandleFunc("/api/profile/roam/backup", wp.handleProfileRoamBackup)
 	mux.HandleFunc("/api/profile/roam/restore", wp.handleProfileRoamRestore)
+	mux.HandleFunc("/api/vaults/status", wp.handleVaultsStatus)
+	mux.HandleFunc("/api/vaults/create", wp.handleVaultsCreate)
+	mux.HandleFunc("/api/vaults/update", wp.handleVaultsUpdate)
+	mux.HandleFunc("/api/vaults/delete", wp.handleVaultsDelete)
+	mux.HandleFunc("/api/vaults/rebuild-shortcut", wp.handleVaultsRebuildShortcut)
+	mux.HandleFunc("/api/vaults/launch", wp.handleVaultsLaunch)
+	mux.HandleFunc("/api/vaults/open-additional-clocks", wp.handleVaultsOpenAdditionalClocks)
+	mux.HandleFunc("/api/vaults/self-heal-tz", wp.handleVaultsSelfHealTZ)
+	mux.HandleFunc("/api/vaults/prepare-extension", wp.handleVaultsPrepareExtension)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Global write-request guard: enforce loopback RemoteAddr, loopback Host (anti-DNS-rebinding),
@@ -288,9 +330,21 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 		// For /api/desktop/v1/* and /mcp/local, also allow local loopback clients carrying a valid Bearer token
 		// while strictly rejecting non-loopback or cross-site malicious Origin.
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			if r.URL.Path == "/api/ext/inherit-trust" || r.URL.Path == "/api/handoff/local" {
+			if r.URL.Path == "/api/ext/inherit-trust" || r.URL.Path == "/api/local/pairing/inherit-ext" || r.URL.Path == "/api/handoff/local" {
 				// Delegated to strict loopback + official browser extension Origin / Bearer Token
-				// guards inside handleExtInheritTrust / handleHandoffLocal.
+				// guards inside handleExtInheritTrust / handleLocalPairingInheritExt / handleHandoffLocal.
+			} else if r.URL.Path == "/api/onboard/bootstrap-workbuddy" ||
+				r.URL.Path == "/api/onboard/offline/static-ip" ||
+				r.URL.Path == "/api/onboard/offline/restore-dhcp" ||
+				r.URL.Path == "/api/onboard/env-audit/clean" ||
+				r.URL.Path == "/api/onboard/cudy-flash" ||
+				r.URL.Path == "/api/onboard/wizard/start" ||
+				r.URL.Path == "/api/onboard/wizard/cancel" ||
+				r.URL.Path == "/api/onboard/vps/start" ||
+				r.URL.Path == "/api/onboard/vps/cancel" ||
+				r.URL.Path == "/api/onboard/vps/rebind-existing" ||
+				r.URL.Path == "/api/wifi/disable-random-mac" {
+				// Delegated to stricter loopback + Origin/Referer + Sec-Fetch-Site + JSON Content-Type guard inside onboard handlers.
 			} else if isDesktopOpenAPIPath(r.URL.Path) {
 				if !wp.requireDesktopAPIAuth(w, r) {
 					return
@@ -355,9 +409,6 @@ func (wp *WebPanelServer) IsRecentlyActive(window time.Duration) bool {
 }
 
 func (wp *WebPanelServer) Close() {
-	if wp == nil {
-		return
-	}
 	if wp.runtimePath != "" {
 		RemovePanelRuntimeInfoIfOwned(wp.runtimePath, os.Getpid(), wp.ipcToken)
 	}
@@ -366,27 +417,18 @@ func (wp *WebPanelServer) Close() {
 		defer cancel()
 		_ = wp.server.Shutdown(ctx)
 	}
-	if wp.listener != nil {
-		_ = wp.listener.Close()
-	}
-	if isRunningUnderGoTest() {
-		// Evict pooled keep-alive connections (e.g. targeting fixed port 18618) so
-		// subsequent tests sending non-idempotent POST requests via http.DefaultClient
-		// cannot reuse a stale half-closed socket from this closed server and get EOF.
-		http.DefaultClient.CloseIdleConnections()
-	}
 }
 
 func (wp *WebPanelServer) handleFaviconPNG(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(embeddedBrandLogoPNG)
 }
 
 func (wp *WebPanelServer) handleFaviconICO(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/x-icon")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(embeddedBrandIconICO)
 }
@@ -419,14 +461,35 @@ func (wp *WebPanelServer) handleRouterOpenAdmin(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
 	var req struct {
-		Hash string `json:"hash"`
+		Hash string  `json:"hash"`
+		URL  *string `json:"url"`
 	}
 	if r.Body != nil {
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求参数格式无效"})
 			return
 		}
+	}
+	if req.URL != nil {
+		targetURL, statusCode, err := wp.app.ResolveExternalOrRouterURL(*req.URL, wp.port)
+		if err != nil {
+			writeJSON(w, statusCode, map[string]any{
+				"ok":    false,
+				"code":  "INVALID_BROWSER_URL",
+				"error": err.Error(),
+			})
+			return
+		}
+		openRouterAdminURLFn(targetURL)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":  true,
+			"url": targetURL,
+		})
+		return
 	}
 	targetURL, statusCode, err := wp.app.ResolveRouterAdminURL(req.Hash)
 	if err != nil {

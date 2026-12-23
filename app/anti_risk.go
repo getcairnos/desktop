@@ -60,6 +60,7 @@ type AntiRiskEvalInput struct {
 	LANVerified       bool
 	LANMismatchReason string
 	HasRepairBackup   bool
+	WiFiRandomMAC     WiFiRandomMACStatus
 }
 
 // AntiRiskGuardManager aggregates 5-class OS conflicts, router residential_risk / PinTripped alerts,
@@ -208,9 +209,9 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 			if len(trustedHijackNames) > 0 {
 				riskExp = fmt.Sprintf("已信任的虚拟网卡（%s）当前正在接管公网默认路由，且检测到未信任虚拟网卡（%s），可能绕过路由器固定出口 IP 触发账号异地风控。", strings.Join(trustedHijackNames, "、"), strings.Join(untrustedNames, "、"))
 			} else if untrustedHasPublicHijack {
-				riskExp = fmt.Sprintf("本机虚拟网卡（%s）当前正在接管公网默认路由，可能绕过路由器固定住宅出口，触发账号异地风控。", firstNonEmptyStr(strings.Join(untrustedNames, "、"), "VPN/TUN"))
+				riskExp = fmt.Sprintf("本机虚拟网卡（%s）当前正在接管公网默认路由，可能绕过路由器固定出口，触发账号异地风控。", firstNonEmptyStr(strings.Join(untrustedNames, "、"), "VPN/TUN"))
 			} else {
-				riskExp = fmt.Sprintf("本机存在活跃虚拟网卡（%s），可能劫持路由并绕过路由器固定住宅出口，触发账号异地风控。", firstNonEmptyStr(strings.Join(untrustedNames, "、"), "VPN/TUN"))
+				riskExp = fmt.Sprintf("本机存在活跃虚拟网卡（%s），可能劫持路由并绕过路由器固定出口，触发账号异地风控。", firstNonEmptyStr(strings.Join(untrustedNames, "、"), "VPN/TUN"))
 			}
 			guidance = "请打开 Windows 网络连接面板手动停用冲突的第三方 VPN 网卡或退出对应客户端；如确认仅用于内网/NAS 同步且不接管公网出口，可点击「信任此网卡」（助手绝不强杀第三方进程）。"
 			if len(untrustedNames) > 0 {
@@ -431,6 +432,32 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 					Label:   "前往路由器 AI 防护设置",
 					Kind:    "jump",
 					JumpURL: BuildRouterJumpURL(routerBase, DesktopJumpTarget{Tab: "ai"}),
+				},
+			},
+			CreatedAt: nowStr,
+		})
+	}
+
+	// 5.5 Wi-Fi randomized hardware MAC address detection (may break router device slot binding)
+	if in.WiFiRandomMAC.Connected && in.WiFiRandomMAC.IsRandomMAC {
+		ssidLabel := firstNonEmptyStr(strings.TrimSpace(in.WiFiRandomMAC.SSID), "当前 Wi-Fi")
+		macLabel := firstNonEmptyStr(strings.TrimSpace(in.WiFiRandomMAC.MACAddress), "随机地址")
+		rawCards = append(rawCards, AntiRiskAlertCard{
+			ID:              "local:wifi_random_mac",
+			Category:        "wifi_random_mac",
+			Severity:        "warn",
+			Title:           "检测到 Wi-Fi 随机硬件地址",
+			RiskExplanation: fmt.Sprintf("当前 Wi-Fi「%s」使用随机 MAC（%s），重连后可能变更设备标识并导致专属云出口绑定失效。", ssidLabel, macLabel),
+			Guidance:        "建议一键关闭当前 Wi-Fi 的随机硬件地址，确保本机长期稳定锁定同一固定云出口。",
+			ActiveRiskApps:  riskApps,
+			Ecosystems:      ecosystems,
+			Actions: []AntiRiskCardAction{
+				{
+					ID:       "disable_wifi_random_mac",
+					Label:    "一键关闭随机 Wi-Fi 地址",
+					Kind:     "repair",
+					Style:    "primary",
+					Endpoint: "/api/wifi/disable-random-mac",
 				},
 			},
 			CreatedAt: nowStr,

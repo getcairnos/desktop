@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 type AppController struct {
@@ -104,6 +105,7 @@ type AppController struct {
 	purity     *SlotPurityManager
 	roaming       *RoamingGuardManager
 	roamingTunnel *RoamingTunnelManager
+	resumeHeal    *ResumeAutoHealCoordinator
 	rdpBridge     *RDPSocks5BridgeManager
 	aiGuard                *RoamingAIGuardEngine
 	roamingIngress         *RoamingIngressClient
@@ -123,6 +125,7 @@ type AppController struct {
 	clientSync        *ClientConfigSyncManager
 	tray              *TrayManager
 	panel             *WebPanelServer
+	vaultMgr          *VaultManager
 	releaseSingle     func()
 
 	// Optional test hooks for ApplyRoamingInviteCode / finishPairing / shutdown / pairing
@@ -381,9 +384,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		if a.deviceEnv != nil {
 			a.deviceEnv.TriggerReport()
 		}
-		if a.sentinel != nil {
-			a.sentinel.TriggerReconnect()
-		}
+		a.reconnectOrRestartSentinel()
 		if a.remoteLan != nil {
 			a.remoteLan.ReconnectLastAsync()
 		}
@@ -403,9 +404,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		})
 	}
 	a.roaming.onNetChange = func() {
-		if a.sentinel != nil {
-			a.sentinel.TriggerReconnect()
-		}
+		a.reconnectOrRestartSentinel()
 		if a.remoteLan != nil {
 			a.remoteLan.ReconnectLastAsync()
 		}
@@ -420,7 +419,17 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 				a.autopilot.OnEnvironmentChanged("network_change")
 			})
 		}
+		if a.resumeHeal != nil {
+			a.resumeHeal.Notify("network_change")
+		}
 	}
+	a.resumeHeal = NewResumeAutoHealCoordinator(DefaultResumeHealDebounce, DefaultResumeHealCooldown, a.executeResumeAutoHeal)
+	a.resumeHeal.SetOnDone(func(ev ResumeHealEvent) {
+		if ev.TunnelReconnected && a.valueStats != nil {
+			a.valueStats.RecordAutoHeal(true)
+		}
+		a.requestTrayRefresh()
+	})
 	a.roaming.localTunnelCheckFn = a.roamingTunnel.TunnelReachability
 	a.roamingTunnel.SetOnTunnelConnected(func(endpoint string, latencyMs int64) {
 		a.roaming.NotifyZeroDriverTunnelConnected(endpoint, latencyMs)
@@ -430,9 +439,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		}
 		a.startRoamingIngressAndPolicySync()
 		a.requestTrayRefresh()
-		if a.sentinel != nil {
-			a.sentinel.TriggerReconnect()
-		}
+		a.reconnectOrRestartSentinel()
 		if a.remoteLan != nil {
 			a.remoteLan.ReconnectLastAsync()
 		}
@@ -456,19 +463,16 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.scheduleTunnelExitProbe(2 * time.Second)
 	})
 	a.roamingTunnel.SetOnStateChanged(a.requestTrayRefresh)
-	a.feed.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
+	a.feed.SetActiveEntryResolver(a.activeTunnelEntryForCurrentRouter)
 	a.feed.SetForegroundProvider(a.IsPanelForeground)
 	if a.handshakeMgr != nil {
-		a.handshakeMgr.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
+		a.handshakeMgr.SetActiveEntryResolver(a.activeTunnelEntryForCurrentRouter)
 	}
 	if a.sseClient != nil {
-		a.sseClient.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
+		a.sseClient.SetActiveEntryResolver(a.activeTunnelEntryForCurrentRouter)
 	}
 	a.sentinel.SetBusBaseResolver(func() string {
-		if a.roamingTunnel == nil {
-			return ""
-		}
-		if entry := a.roamingTunnel.ActiveUnifiedEntryURL(); entry != "" {
+		if entry := a.activeTunnelEntryForCurrentRouter(); entry != "" {
 			return entry + "/api/ai-butler/bus"
 		}
 		return ""
@@ -512,7 +516,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		}
 	})
 	a.deviceEnv.SetTrustedAdaptersProvider(a.GetTrustedVirtualAdapters)
-	a.deviceEnv.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
+	a.deviceEnv.SetActiveEntryResolver(a.activeTunnelEntryForCurrentRouter)
 	a.deviceEnv.SetPhase1Providers(
 		func() string { return a.clientName },
 		func() (string, *DeviceEnvRoamingInfo) {
@@ -591,7 +595,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.getRoamingProxyPort,
 		a.onFeedBalloon,
 	)
-	a.selfUpdate.SetActiveEntryResolver(a.roamingTunnel.ActiveUnifiedEntryURL)
+	a.selfUpdate.SetActiveEntryResolver(a.activeTunnelEntryForCurrentRouter)
 	a.selfUpdate.SetLifecycleHooks(a.releaseSingleInstance, a.RequestSelfUpdateExit)
 	a.selfUpdate.SetHandoffStateHook(a.SetSelfUpdateHandoff)
 	a.clientSync = NewClientConfigSyncManager(
@@ -934,6 +938,9 @@ func (a *AppController) LoadCacheAndConnect() bool {
 		if exePath, err := os.Executable(); err == nil && strings.TrimSpace(exePath) != "" {
 			CleanupStaleUpdateBackups(exePath)
 		}
+		healCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		_ = a.VaultManager().SelfHealTimezoneOnStartup(healCtx)
+		cancel()
 	})
 	if a.selfUpdate != nil {
 		a.selfUpdate.Start()
@@ -1123,6 +1130,9 @@ func (a *AppController) VisualState() TrayVisualState {
 		in.RoamingServiceInstalled = scm.Installed
 		in.RoamingServiceRunning = scm.Installed && (scm.State == "running" || scm.State == "start_pending") && scm.BinaryMatches
 	}
+	if a.vaultMgr != nil {
+		in.VaultTZLabel = a.vaultMgr.QuickTZSummary().DisplayLabel
+	}
 
 	return ComputeTrayVisualState(in)
 }
@@ -1165,6 +1175,7 @@ type StatusSnapshot struct {
 	RouterHandshake   ClientHandshakeSnapshot `json:"router_handshake,omitempty"`
 	GuardianStats     GuardianStatsSnapshot   `json:"guardian_stats,omitempty"`
 	SSEStatus         RouterSSEStatus         `json:"sse_status,omitempty"`
+	ResumeHeal        *ResumeHealStatus       `json:"resume_heal,omitempty"`
 	LastToolCall      string                  `json:"last_tool_call"`
 	LastSync          []McpClientSyncResult `json:"last_sync"`
 }
@@ -1265,6 +1276,10 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 	if a.sseClient != nil {
 		snap.SSEStatus = a.sseClient.Status()
 	}
+	if a.resumeHeal != nil {
+		rh := a.resumeHeal.Status()
+		snap.ResumeHeal = &rh
+	}
 	return snap
 }
 
@@ -1351,6 +1366,8 @@ func (a *AppController) SwitchSavedRouter(id string) (StatusSnapshot, error) {
 		_ = SaveHelperSettingsAt(sPath, settings)
 	}
 
+	a.reconcileRoamingProfileForRouterChange(creds.RouterIP)
+
 	a.sentinel.Start(creds, nil)
 	a.feed.Start(creds, nil)
 	if a.handshakeMgr != nil {
@@ -1423,6 +1440,30 @@ func (a *AppController) OpenAIDrawer() {
 	}
 }
 
+func (a *AppController) OpenPanelToTab(tab string) {
+	a.mu.RLock()
+	u := strings.TrimSpace(a.panelURL)
+	a.mu.RUnlock()
+	if u == "" {
+		return
+	}
+	cleanTab := strings.TrimSpace(tab)
+	if cleanTab == "" {
+		OpenPanelWindow(strings.TrimRight(u, "/") + "/")
+		return
+	}
+	OpenPanelWindow(strings.TrimRight(u, "/") + "/?tab=" + url.QueryEscape(cleanTab))
+}
+
+func (a *AppController) VaultManager() *VaultManager {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.vaultMgr == nil {
+		a.vaultMgr = NewVaultManager(a)
+	}
+	return a.vaultMgr
+}
+
 // FormatQuickDiagBalloon produces a concise notification summary for tray quick-diag.
 func FormatQuickDiagBalloon(rep FullDiagReport) string {
 	statusLabel := "正常"
@@ -1447,6 +1488,11 @@ var openRouterAdminURLFn = OpenURLInBrowser
 
 var allowedRouterAdminHashes = map[string]bool{
 	"":                    true,
+	"#overview":           true,
+	"#routes":             true,
+	"#plugins":            true,
+	"#network":            true,
+	"#security":           true,
 	"#ai":                 true,
 	"#plugins/ai-service": true,
 	"#remote/mesh":        true,
@@ -1487,12 +1533,7 @@ func (a *AppController) ResolveRouterAdminURL(rawHash string) (string, int, erro
 	if !c.EffectiveCanWrite() {
 		return "", http.StatusForbidden, fmt.Errorf(readOnlyForbiddenMsg)
 	}
-	base := ""
-	if a.roamingTunnel != nil {
-		if entry := strings.TrimRight(strings.TrimSpace(a.roamingTunnel.ActiveUnifiedEntryURL()), "/"); entry != "" {
-			base = entry
-		}
-	}
+	base := a.activeTunnelEntryForCurrentRouter()
 	if base == "" {
 		targetIP := strings.TrimSpace(c.RouterIP)
 		if targetIP == "" {
@@ -1514,6 +1555,132 @@ func (a *AppController) ResolveRouterAdminURL(rawHash string) (string, int, erro
 		return base + "/" + cleanHash, http.StatusOK, nil
 	}
 	return base, http.StatusOK, nil
+}
+
+// ValidateExternalBrowserURL strictly validates an http/https URL before passing it to
+// ShellExecuteW (OpenURLInBrowser), blocking protocol injection (file://, javascript:,
+// ms-settings:, etc.), control characters, userinfo spoofing, and ADR-028 self-loop opens.
+func ValidateExternalBrowserURL(rawURL string, selfPanelPort int) (string, error) {
+	s := strings.TrimSpace(rawURL)
+	if s == "" {
+		return "", fmt.Errorf("目标链接不能为空")
+	}
+	if len(s) > 2048 {
+		return "", fmt.Errorf("目标链接过长")
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || r == '\\' || r == '"' || r == '\'' {
+			return "", fmt.Errorf("目标链接包含非法字符")
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u == nil {
+		return "", fmt.Errorf("目标链接格式无效")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("仅允许打开 http:// 或 https:// 链接")
+	}
+	if u.Opaque != "" || u.User != nil {
+		return "", fmt.Errorf("目标链接格式不受支持")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("目标链接缺少有效主机名")
+	}
+	portNum := 80
+	if scheme == "https" {
+		portNum = 443
+	}
+	if p := u.Port(); p != "" {
+		n, convErr := strconv.Atoi(p)
+		if convErr != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("目标链接端口无效")
+		}
+		portNum = n
+	}
+	// ADR-028: Never reopen the local CairnHelper WebPanel itself in an external browser.
+	normHost := strings.TrimSuffix(strings.ToLower(host), ".")
+	isLoopbackHost := normHost == "localhost" || strings.HasSuffix(normHost, ".localhost")
+	if !isLoopbackHost {
+		if parsedIP := net.ParseIP(host); parsedIP != nil && parsedIP.IsLoopback() {
+			isLoopbackHost = true
+		}
+	}
+	if isLoopbackHost && ((selfPanelPort > 0 && portNum == selfPanelPort) || portNum == DefaultWebPanelPort) {
+		return "", fmt.Errorf("不能通过外部浏览器重复打开本机控制面板")
+	}
+	return u.String(), nil
+}
+
+// ResolveRouterBaseURLForBrowser returns the validated base URL of the paired (or configured) router
+// for resolving relative router hashes/paths such as "#overview" or "#routes".
+func (a *AppController) ResolveRouterBaseURLForBrowser() (string, int, error) {
+	base := a.activeTunnelEntryForCurrentRouter()
+	if base == "" {
+		ip, port, c := a.getRouterConnSnapshot()
+		targetIP := ip
+		targetPort := port
+		if c != nil && strings.TrimSpace(c.McpToken) != "" {
+			if strings.TrimSpace(c.RouterIP) != "" {
+				targetIP = strings.TrimSpace(c.RouterIP)
+			}
+			if c.RouterPort > 0 {
+				targetPort = c.RouterPort
+			}
+		}
+		if strings.TrimSpace(targetIP) == "" {
+			return "", http.StatusBadRequest, fmt.Errorf("尚未配置有效的路由器地址")
+		}
+		base = strings.TrimRight(RouterBaseURL(targetIP, targetPort), "/")
+	}
+	parsedBase, parseErr := url.Parse(base)
+	if parseErr != nil || parsedBase == nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") ||
+		parsedBase.User != nil || strings.TrimSpace(parsedBase.Host) == "" ||
+		strings.ContainsAny(base, " \t\r\n\\") || parsedBase.RawQuery != "" || parsedBase.Fragment != "" {
+		return "", http.StatusBadRequest, fmt.Errorf("路由器后台地址格式无效")
+	}
+	return base, http.StatusOK, nil
+}
+
+// ResolveExternalOrRouterURL validates a full http/https URL or resolves a relative router
+// hash/path (e.g. "#overview", "#routes", "/#routes") against the current router base URL.
+func (a *AppController) ResolveExternalOrRouterURL(rawURL string, selfPanelPort int) (string, int, error) {
+	s := strings.TrimSpace(rawURL)
+	if s == "" {
+		return "", http.StatusBadRequest, fmt.Errorf("目标链接不能为空")
+	}
+	if len(s) > 2048 {
+		return "", http.StatusBadRequest, fmt.Errorf("目标链接过长")
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || r == '\\' || r == '"' || r == '\'' {
+			return "", http.StatusBadRequest, fmt.Errorf("目标链接包含非法字符")
+		}
+	}
+	if strings.HasPrefix(s, "#") || strings.HasPrefix(s, "/") {
+		if strings.HasPrefix(s, "//") || strings.Contains(s, "://") || strings.Contains(s, "..") || strings.Contains(s, "@") {
+			return "", http.StatusBadRequest, fmt.Errorf("目标路由路径格式无效")
+		}
+		base, statusCode, err := a.ResolveRouterBaseURLForBrowser()
+		if err != nil {
+			return "", statusCode, err
+		}
+		joined := base + s
+		if strings.HasPrefix(s, "#") {
+			joined = base + "/" + s
+		}
+		cleanURL, valErr := ValidateExternalBrowserURL(joined, selfPanelPort)
+		if valErr != nil {
+			return "", http.StatusBadRequest, valErr
+		}
+		return cleanURL, http.StatusOK, nil
+	}
+	cleanURL, valErr := ValidateExternalBrowserURL(s, selfPanelPort)
+	if valErr != nil {
+		return "", http.StatusBadRequest, valErr
+	}
+	return cleanURL, http.StatusOK, nil
 }
 
 func (a *AppController) OpenRouterAdmin() {
@@ -1813,6 +1980,8 @@ func (a *AppController) finishPairing(creds PairingCache) {
 	a.pairPendingReqID = ""
 	a.pairPendingRouter = ""
 	a.pairPendingExpires = time.Time{}
+	a.busState = BusStateConnecting
+	a.busDetail = fmt.Sprintf("正在连接路由器 (%s)...", creds.RouterIP)
 	a.lastSync = syncResults
 	a.savedRouters = UpsertSavedRouter(a.savedRouters, SavedRouterProfile{
 		RouterIP:   creds.RouterIP,
@@ -1836,6 +2005,8 @@ func (a *AppController) finishPairing(creds PairingCache) {
 	}
 
 	_ = a.maybeAutoEnableComputeShareAfterPairing()
+
+	a.reconcileRoamingProfileForRouterChange(creds.RouterIP)
 
 	a.sentinel.Start(creds, nil)
 	a.feed.Start(creds, nil)
@@ -2717,7 +2888,84 @@ func (a *AppController) OnPowerResume() {
 			a.autopilot.OnEnvironmentChanged("power_resume")
 		})
 	}
+	if a.resumeHeal != nil {
+		a.resumeHeal.Notify("power_resume")
+	}
 	a.requestTrayRefresh()
+}
+
+// GetResumeHealStatus returns the latest sleep/wake and network-change auto-heal snapshot.
+func (a *AppController) GetResumeHealStatus() ResumeHealStatus {
+	if a == nil || a.resumeHeal == nil {
+		return ResumeHealStatus{}
+	}
+	return a.resumeHeal.Status()
+}
+
+// executeResumeAutoHeal performs a silent, debounced post-wake / post-network-switch probe & heal:
+// 1) Re-evaluate LAN vs away roaming state
+// 2) If away roaming is active and EasyTier tunnel is stale/disconnected, silently restart & reconnect
+// 3) Probe router connectivity and exit-profile readiness
+// 4) Refresh frontend feeds & tray state
+func (a *AppController) executeResumeAutoHeal(ctx context.Context, trigger string) ResumeHealEvent {
+	ev := ResumeHealEvent{
+		Trigger:     trigger,
+		TriggeredAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	var roamSt RoamingStatus
+	var prof *RoamingHomeProfile
+	if a.roaming != nil {
+		roamSt = a.roaming.CheckOnce(ctx)
+		prof = a.roaming.HomeProfileWithSecret()
+	}
+
+	tunnelReconnected := false
+	tunnelNote := ""
+	if a.roamingTunnel != nil && roamSt.State != RoamingStateAtHomeLAN {
+		tunnelReconnected, tunnelNote = a.roamingTunnel.ForceReconnectAfterResume(ctx, roamSt, prof)
+	}
+	ev.TunnelReconnected = tunnelReconnected
+
+	epRes := a.VaultManager().fetchExitProfileFn(ctx)
+	routerReachable := epRes.OK || epRes.UpgradeRequired || (a.StatusSnapshot().BusState == BusStateConnected)
+	exitReady := epRes.OK && epRes.Profile != nil && epRes.Profile.Online && !epRes.Profile.DriftDetected && epRes.Profile.Ready
+	ev.RouterReachable = routerReachable
+	ev.ExitProfileReady = exitReady
+
+	if a.feed != nil {
+		a.feed.TriggerRefresh()
+	}
+	if a.handshakeMgr != nil {
+		a.handshakeMgr.TriggerRefresh()
+	}
+	if a.sentinel != nil {
+		a.sentinel.TriggerReconnect()
+	}
+
+	switch {
+	case tunnelReconnected:
+		ev.Outcome = "reconnected"
+		ev.ActionTaken = firstNonEmptyStr(tunnelNote, "已静默拉起随身护航隧道重连")
+		ev.Summary = "唤醒/切网后已静默重连随身护航"
+	case roamSt.State == RoamingStateAtHomeLAN && routerReachable:
+		ev.Outcome = "skipped_lan"
+		ev.ActionTaken = "当前在路由器局域网内，直连探活正常"
+		ev.Summary = "局域网直连正常"
+	case routerReachable && exitReady:
+		ev.Outcome = "healthy"
+		ev.ActionTaken = firstNonEmptyStr(tunnelNote, "路由器与固定出口探活正常")
+		ev.Summary = "链路与固定出口探活正常"
+	case routerReachable:
+		ev.Outcome = "degraded"
+		ev.ActionTaken = "路由器已连通，但固定出口尚未就绪"
+		ev.Summary = "路由器已通，固定出口待恢复"
+	default:
+		ev.Outcome = "degraded"
+		ev.ActionTaken = firstNonEmptyStr(tunnelNote, "暂未探测到路由器连通，待网络稳定后重试")
+		ev.Summary = "暂未连上路由器，网络稳定后将自动重连"
+	}
+	ev.CompletedAt = time.Now().UTC().Format(time.RFC3339)
+	return ev
 }
 
 // GetLocalAIPoolStatus returns the unified white-box status of the local AI pool,
@@ -3716,6 +3964,9 @@ func (a *AppController) GetAntiRiskAlerts() AntiRiskAlertsResponse {
 		lanVerified = rst.LANVerified
 		lanMismatch = rst.LANMismatchReason
 	}
+	wifiCtx, wifiCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	wifiRandMAC := detectWiFiRandomMAC(wifiCtx)
+	wifiCancel()
 	return a.antiRisk.EvaluateAlerts(AntiRiskEvalInput{
 		RouterBaseURL:     RouterBaseURL(ip, port),
 		LocalConflicts:    repSt.Conflicts,
@@ -3726,6 +3977,7 @@ func (a *AppController) GetAntiRiskAlerts() AntiRiskAlertsResponse {
 		LANVerified:       lanVerified,
 		LANMismatchReason: lanMismatch,
 		HasRepairBackup:   repSt.HasBackup,
+		WiFiRandomMAC:     wifiRandMAC,
 	})
 }
 
@@ -4164,6 +4416,9 @@ func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
 	a.mu.Unlock()
 
 	a.stopTunnelExitProbeTimer()
+	if a.resumeHeal != nil {
+		a.resumeHeal.Stop()
+	}
 	if a.rdpBridge != nil {
 		a.rdpBridge.CloseAll()
 	}
@@ -4257,10 +4512,99 @@ func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
 	a.stopStage3Services()
 }
 
-func (a *AppController) TriggerRouterReconnect() StatusSnapshot {
-	if a.sentinel != nil {
-		a.sentinel.TriggerReconnect()
+// activeTunnelEntryForCurrentRouter returns the active roaming tunnel unified entry URL
+// ONLY when the active roaming profile belongs to the currently paired router (preventing
+// Router B's token from ever being routed through Router A's stale EasyTier tunnel).
+func (a *AppController) activeTunnelEntryForCurrentRouter() string {
+	if a.roamingTunnel == nil {
+		return ""
 	}
+	entry := strings.TrimRight(strings.TrimSpace(a.roamingTunnel.ActiveUnifiedEntryURL()), "/")
+	if entry == "" {
+		return ""
+	}
+	a.mu.RLock()
+	curIP := strings.TrimSpace(a.routerIP)
+	hasCreds := a.creds != nil && strings.TrimSpace(a.creds.McpToken) != ""
+	if a.creds != nil && strings.TrimSpace(a.creds.RouterIP) != "" {
+		curIP = strings.TrimSpace(a.creds.RouterIP)
+	}
+	a.mu.RUnlock()
+
+	if !hasCreds || curIP == "" {
+		return entry
+	}
+	if a.roaming == nil {
+		return entry
+	}
+	prof := a.roaming.HomeProfileWithSecret()
+	if prof == nil {
+		return ""
+	}
+	homeIP := strings.TrimSpace(prof.HomeLANIP)
+	meshIP := ""
+	if prof.EasyTierRoaming != nil {
+		meshIP = strings.TrimSpace(prof.EasyTierRoaming.RouterMeshIP)
+	}
+	if (homeIP != "" && strings.EqualFold(curIP, homeIP)) || (meshIP != "" && strings.EqualFold(curIP, meshIP)) {
+		return entry
+	}
+	return ""
+}
+
+// reconcileRoamingProfileForRouterChange stops any active EasyTier tunnel and clears
+// cached roaming_profile.json whenever the newly paired or switched router differs
+// from the cached HomeLANIP, preventing stale MAC (gateway_mac_mismatch) and stale
+// tunnel hijacking even when the new router has remote_lan.enabled == false.
+func (a *AppController) reconcileRoamingProfileForRouterChange(targetIP string) {
+	newIP := strings.TrimSpace(targetIP)
+	if newIP == "" || a.roaming == nil {
+		return
+	}
+	prof := a.roaming.HomeProfileWithSecret()
+	if prof == nil {
+		return
+	}
+	oldIP := strings.TrimSpace(prof.HomeLANIP)
+	meshIP := ""
+	if prof.EasyTierRoaming != nil {
+		meshIP = strings.TrimSpace(prof.EasyTierRoaming.RouterMeshIP)
+	}
+	if oldIP != "" && (strings.EqualFold(oldIP, newIP) || (meshIP != "" && strings.EqualFold(meshIP, newIP))) {
+		return
+	}
+	if a.roamingTunnel != nil {
+		a.roamingTunnel.ResetForRouterSwitch()
+	}
+	_ = a.roaming.ClearHomeProfile()
+}
+
+// reconnectOrRestartSentinel wakes an active ToolBusSentinel or restarts it when it has
+// previously exited on BusStateAuthExpired while valid credentials are present.
+func (a *AppController) reconnectOrRestartSentinel() {
+	if a.sentinel == nil {
+		return
+	}
+	a.mu.Lock()
+	st := a.busState
+	var credsCopy *PairingCache
+	if a.creds != nil && strings.TrimSpace(a.creds.McpToken) != "" {
+		cp := *a.creds
+		credsCopy = &cp
+	}
+	if st == BusStateAuthExpired && credsCopy != nil {
+		a.busState = BusStateConnecting
+		a.busDetail = fmt.Sprintf("正在重连路由器 (%s)...", credsCopy.RouterIP)
+		a.mu.Unlock()
+		a.sentinel.Start(*credsCopy, nil)
+		return
+	}
+	a.mu.Unlock()
+	a.sentinel.TriggerReconnect()
+}
+
+func (a *AppController) TriggerRouterReconnect() StatusSnapshot {
+	a.reconnectOrRestartSentinel()
 	if a.roaming != nil {
 		a.roaming.ProbeNow()
 	}

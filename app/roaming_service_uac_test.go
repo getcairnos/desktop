@@ -264,7 +264,7 @@ func TestWebPanelZeroCLIRoamingServiceUIElements(t *testing.T) {
 	html := panelHeadCSS + panelBodyHTML + panelScriptHTML
 	mustContain := []string{
 		`id="popoverTopbar"`,
-		`/favicon.png?v=cairn2`,
+		`/favicon.png?v=cairn3`,
 		`id="roamingServiceActionRow"`,
 		`roaming-svc-block`,
 		`id="roamingSvcStatusBadge"`,
@@ -317,8 +317,8 @@ func TestStartupZeroDisturbanceAndConsistentPanelWindow(t *testing.T) {
 	if !strings.Contains(joined, "--app=http://127.0.0.1:18618/") {
 		t.Fatalf("expected --app flag in panel browser args, got %v", args)
 	}
-	if !strings.Contains(joined, "--window-size=436,580") {
-		t.Fatalf("expected consistent --window-size=436,580 in panel browser args, got %v", args)
+	if !strings.Contains(joined, PanelWindowSizeFlag) {
+		t.Fatalf("expected consistent %s in panel browser args, got %v", PanelWindowSizeFlag, args)
 	}
 	if !strings.Contains(joined, "--window-position=") {
 		t.Fatalf("expected centered --window-position flag in panel browser args, got %v", args)

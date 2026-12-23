@@ -19,6 +19,7 @@ var (
 	procGetAdaptersInfo  = modIphlpapi.NewProc("GetAdaptersInfo")
 	procGetNetworkParams = modIphlpapi.NewProc("GetNetworkParams")
 	procGetIpNetTable    = modIphlpapi.NewProc("GetIpNetTable")
+	procGetIpForwardTable = modIphlpapi.NewProc("GetIpForwardTable")
 	procSendARP          = modIphlpapi.NewProc("SendARP")
 )
 
@@ -230,8 +231,43 @@ func NormalizeMAC(raw string) string {
 	return formatMACBytes(hw)
 }
 
+// findDirectSubnetInterfaceIndices returns active non-loopback interface indices whose IPv4 subnet contains ip.
+func findDirectSubnetInterfaceIndices(ip net.IP) map[uint32]bool {
+	res := map[uint32]bool{}
+	v4 := ip.To4()
+	if v4 == nil {
+		return res
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return res
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok || ipNet == nil || ipNet.IP.To4() == nil {
+				continue
+			}
+			if ipNet.Contains(v4) {
+				res[uint32(iface.Index)] = true
+				break
+			}
+		}
+	}
+	return res
+}
+
 // LookupARPMACForIP queries the local Windows IPv4 ARP table via iphlpapi!GetIpNetTable
 // and returns the normalized MAC address (aa:bb:cc:dd:ee:ff) for the target IPv4 address.
+// In dual-NIC environments (e.g. Wi-Fi primary router + wired new router), it strictly prefers
+// ARP entries belonging to the active interface directly connected to ipStr's subnet.
 // Performs zero network requests and spawns zero subprocesses.
 func LookupARPMACForIP(ipStr string) string {
 	ip := net.ParseIP(strings.TrimSpace(ipStr)).To4()
@@ -239,6 +275,7 @@ func LookupARPMACForIP(ipStr string) string {
 		return ""
 	}
 	targetAddr := uint32(ip[0]) | uint32(ip[1])<<8 | uint32(ip[2])<<16 | uint32(ip[3])<<24
+	preferredIfIndices := findDirectSubnetInterfaceIndices(ip)
 
 	var bufLen uint32 = 16 * 1024
 	buf := make([]byte, bufLen)
@@ -262,6 +299,7 @@ func LookupARPMACForIP(ipStr string) string {
 	numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
 	rowSize := unsafe.Sizeof(mibIPNetRow{})
 	offset := uintptr(4)
+	fallbackMAC := ""
 	for i := uint32(0); i < numEntries; i++ {
 		if int(offset+rowSize) > len(buf) {
 			break
@@ -276,11 +314,90 @@ func LookupARPMACForIP(ipStr string) string {
 		}
 		if row.PhysAddrLen >= 6 {
 			if mac := formatMACBytes(row.PhysAddr[:6]); mac != "" {
-				return mac
+				if preferredIfIndices[row.Index] {
+					return mac
+				}
+				if fallbackMAC == "" {
+					fallbackMAC = mac
+				}
 			}
 		}
 	}
-	return ""
+	return fallbackMAC
+}
+
+type mibIPForwardRow struct {
+	ForwardDest      uint32
+	ForwardMask      uint32
+	ForwardPolicy    uint32
+	ForwardNextHop   uint32
+	ForwardIfIndex   uint32
+	ForwardType      uint32
+	ForwardProto     uint32
+	ForwardAge       uint32
+	ForwardNextHopAS uint32
+	ForwardMetric1   uint32
+	ForwardMetric2   uint32
+	ForwardMetric3   uint32
+	ForwardMetric4   uint32
+	ForwardMetric5   uint32
+}
+
+// LookupPrimaryDefaultGatewayIP queries Windows IPv4 routing table via iphlpapi!GetIpForwardTable
+// and returns the next-hop IPv4 address of the lowest-metric 0.0.0.0/0 default route.
+// Used by AI Vault preflight to gently warn on dual-NIC setups where default egress points to a different router.
+func LookupPrimaryDefaultGatewayIP() string {
+	var bufLen uint32 = 16 * 1024
+	buf := make([]byte, bufLen)
+	r0, _, _ := procGetIpForwardTable.Call(
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&bufLen)),
+		0,
+	)
+	const errInsufficientBuffer = 122
+	if (r0 == errInsufficientBuffer || r0 == errBufferOverflow) && bufLen > 0 && bufLen <= 4*1024*1024 {
+		buf = make([]byte, bufLen)
+		r0, _, _ = procGetIpForwardTable.Call(
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&bufLen)),
+			0,
+		)
+	}
+	if r0 != 0 || len(buf) < 4 {
+		return ""
+	}
+	numEntries := *(*uint32)(unsafe.Pointer(&buf[0]))
+	rowSize := unsafe.Sizeof(mibIPForwardRow{})
+	offset := uintptr(4)
+	bestMetric := ^uint32(0)
+	bestGW := ""
+	for i := uint32(0); i < numEntries; i++ {
+		if int(offset+rowSize) > len(buf) {
+			break
+		}
+		row := (*mibIPForwardRow)(unsafe.Pointer(&buf[offset]))
+		offset += rowSize
+		if row.ForwardDest != 0 || row.ForwardMask != 0 {
+			continue
+		}
+		if row.ForwardNextHop == 0 {
+			continue
+		}
+		gw := net.IPv4(
+			byte(row.ForwardNextHop),
+			byte(row.ForwardNextHop>>8),
+			byte(row.ForwardNextHop>>16),
+			byte(row.ForwardNextHop>>24),
+		).String()
+		if gw == "0.0.0.0" {
+			continue
+		}
+		if row.ForwardMetric1 < bestMetric {
+			bestMetric = row.ForwardMetric1
+			bestGW = gw
+		}
+	}
+	return bestGW
 }
 
 // WarmARPMACForIP sends a single lightweight native Windows ARP resolution via iphlpapi!SendARP

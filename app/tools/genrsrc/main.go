@@ -18,7 +18,7 @@ import (
 const appManifestXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="1.0.0.0"
+    version="1.11.0.0"
     processorArchitecture="amd64"
     name="Cairn.CairnHelper"
     type="win32"/>
@@ -55,9 +55,34 @@ const appManifestXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 func main() {
 	outSyso := flag.String("out", "rsrc_windows_amd64.syso", "output .syso path")
 	outIco := flag.String("ico", "assets/cairn.ico", "optional output .ico path")
+	outVaultIco := flag.String("vault-ico", "", "optional output deep-emerald AI Vault .ico path")
+	outVaultPreview := flag.String("vault-preview", "", "optional output 256px preview PNG for vault.ico")
 	outManifest := flag.String("manifest", "assets/CairnHelper.manifest", "optional output .manifest path")
 	pngDir := flag.String("png-dir", "assets", "directory containing official icon128.png")
+	goldrimSrc := flag.String("goldrim-src", "", "optional high-res gold-rimmed PNG source to regenerate 6-layer assets/icon*.png")
 	flag.Parse()
+
+	if *goldrimSrc != "" {
+		regenerateGoldRimmedPNGSet(*goldrimSrc, *pngDir)
+	}
+
+	if *outVaultIco != "" {
+		vSizes, vPNGs := buildVaultEmeraldPNGIcons(*pngDir)
+		icoBytes := buildICOFile(vSizes, vPNGs)
+		if err := writeFileCreatingDirs(*outVaultIco, icoBytes); err != nil {
+			fatal("write vault ico: %v", err)
+		}
+		fmt.Printf("Generated %s (%d layers, %d bytes)\n", *outVaultIco, len(vSizes), len(icoBytes))
+		if *outVaultPreview != "" && len(vPNGs) > 0 {
+			if err := writeFileCreatingDirs(*outVaultPreview, vPNGs[len(vPNGs)-1]); err != nil {
+				fatal("write vault preview png: %v", err)
+			}
+			fmt.Printf("Generated %s\n", *outVaultPreview)
+		}
+		if *outSyso == "" && *outIco == "" && *outManifest == "" {
+			return
+		}
+	}
 
 	sizes, pngIcons := loadOfficialPNGIcons(*pngDir)
 	if len(pngIcons) == 0 {
@@ -170,6 +195,14 @@ func loadOfficialPNGIcons(dir string) ([]int, [][]byte) {
 	sizes := make([]int, 0, len(targetSizes))
 	icons := make([][]byte, 0, len(targetSizes))
 	for _, sz := range targetSizes {
+		nativePath := filepath.Join(dir, fmt.Sprintf("icon%d.png", sz))
+		if rawNative, err := os.ReadFile(nativePath); err == nil && len(rawNative) > 0 {
+			if cfg, err := png.DecodeConfig(bytes.NewReader(rawNative)); err == nil && cfg.Width == sz && cfg.Height == sz {
+				sizes = append(sizes, sz)
+				icons = append(icons, rawNative)
+				continue
+			}
+		}
 		if sz == 128 {
 			sizes = append(sizes, sz)
 			icons = append(icons, raw128)
@@ -189,6 +222,167 @@ func loadOfficialPNGIcons(dir string) ([]int, [][]byte) {
 		icons = append(icons, buf.Bytes())
 	}
 	return sizes, icons
+}
+
+// buildVaultEmeraldPNGIcons transforms the official 6-layer Cairn A2 PNGs (16..256)
+// into a distinct deep-emerald AI Vault icon set (#0A362A -> #135B46 gradient + #2AD6A3 rim).
+func buildVaultEmeraldPNGIcons(dir string) ([]int, [][]byte) {
+	sizes, basePNGs := loadOfficialPNGIcons(dir)
+	if len(basePNGs) == 0 {
+		fatal("no official icon*.png found in %s", dir)
+	}
+	outPNGs := make([][]byte, 0, len(sizes))
+	for i, sz := range sizes {
+		srcImg, err := png.Decode(bytes.NewReader(basePNGs[i]))
+		if err != nil {
+			fatal("decode official icon%d.png: %v", sz, err)
+		}
+		vaultImg := renderVaultEmeraldIconFromBase(srcImg, sz)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, vaultImg); err != nil {
+			fatal("encode vault %dpx png: %v", sz, err)
+		}
+		outPNGs = append(outPNGs, buf.Bytes())
+	}
+	return sizes, outPNGs
+}
+
+// regenerateGoldRimmedPNGSet reads a high-res gold-rimmed Cairn square PNG,
+// applies a crisp anti-aliased rounded-square alpha mask (matching the outer gold rim)
+// to strip opaque dark corner pixels, and writes 6 area-downsampled PNG layers
+// (icon16..icon256.png) into outDir.
+func regenerateGoldRimmedPNGSet(srcPath, outDir string) {
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		fatal("read goldrim-src %s: %v", srcPath, err)
+	}
+	srcImg, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		fatal("decode goldrim-src %s: %v", srcPath, err)
+	}
+	sb := srcImg.Bounds()
+	w, h := sb.Dx(), sb.Dy()
+	masked := image.NewNRGBA(image.Rect(0, 0, w, h))
+	aa := math.Max(2.2/float64(w), 0.004)
+	const cornerR = 0.22
+	for y := 0; y < h; y++ {
+		py := (float64(y)+0.5)/float64(h)*2.0 - 1.0
+		for x := 0; x < w; x++ {
+			px := (float64(x)+0.5)/float64(w)*2.0 - 1.0
+			d := sdRoundedBox(px, py, 0.992, 0.992, cornerR)
+			alphaMask := 1.0 - smoothStep(-aa, aa, d)
+			if alphaMask <= 0.001 {
+				continue
+			}
+			c := color.NRGBAModel.Convert(srcImg.At(sb.Min.X+x, sb.Min.Y+y)).(color.NRGBA)
+			c.A = clampU8(float64(c.A) * alphaMask)
+			masked.SetNRGBA(x, y, c)
+		}
+	}
+	for _, sz := range []int{16, 32, 48, 64, 128, 256} {
+		scaled := resizeImageArea(masked, sz, sz)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, scaled); err != nil {
+			fatal("encode goldrim icon%d.png: %v", sz, err)
+		}
+		dst := filepath.Join(outDir, fmt.Sprintf("icon%d.png", sz))
+		if err := writeFileCreatingDirs(dst, buf.Bytes()); err != nil {
+			fatal("write %s: %v", dst, err)
+		}
+		fmt.Printf("Generated %s (%d bytes)\n", dst, buf.Len())
+	}
+}
+
+func renderVaultEmeraldIconFromBase(src image.Image, size int) *image.NRGBA {
+	sb := src.Bounds()
+	dst := image.NewNRGBA(image.Rect(0, 0, size, size))
+
+	// Rim geometry in normalized [-1, 1] space: matches full-bleed gold-rimmed rounded-square (r ≈ 0.22).
+	const cornerR = 0.22
+	rimStart := 0.0
+	rimWidth := 0.068
+	if size <= 16 {
+		rimWidth = 0.14
+	} else if size <= 32 {
+		rimWidth = 0.10
+	} else if size <= 48 {
+		rimWidth = 0.082
+	}
+	aa := math.Max(2.2/float64(size), 0.008)
+
+	for y := 0; y < size; y++ {
+		v := (float64(y) + 0.5) / float64(size)
+		py := v*2.0 - 1.0
+		for x := 0; x < size; x++ {
+			u := (float64(x) + 0.5) / float64(size)
+			px := u*2.0 - 1.0
+
+			c := color.NRGBAModel.Convert(src.At(sb.Min.X+x, sb.Min.Y+y)).(color.NRGBA)
+			if c.A == 0 {
+				continue
+			}
+
+			// 1. Deep emerald diagonal gradient (#135B46 top-left -> #0A362A bottom-right)
+			// plus a subtle upper-left radial emerald glow for depth.
+			diag := clamp01((u + v) * 0.5)
+			bgR := lerp(19.0, 10.0, diag) // #13 -> #0A
+			bgG := lerp(91.0, 54.0, diag) // #5B -> #36
+			bgB := lerp(70.0, 42.0, diag) // #46 -> #2A
+
+			// Subtle upper-left specular sheen so the emerald surface feels rich, not flat.
+			glowDist := math.Hypot(px+0.35, py+0.35)
+			sheen := math.Exp(-glowDist*glowDist*1.6) * 0.24
+			bgR, bgG, bgB = blendOver(bgR, bgG, bgB, 42.0, 214.0, 163.0, sheen)
+
+			// 2. Refined emerald-gold metallic rim matching the full-bleed Cairn icon border.
+			inwardDist := -sdRoundedBox(px, py, 0.992, 0.992, cornerR)
+			outerEdge := smoothStep(rimStart-aa, rimStart+aa, inwardDist)
+			innerEdge := 1.0 - smoothStep(rimStart+rimWidth-aa, rimStart+rimWidth+aa, inwardDist)
+			rimMask := clamp01(outerEdge * innerEdge)
+			if rimMask > 0 {
+				// Blend champagne-gold metallic sheen with bright emerald tint for unmistakable Vault identity.
+				rimShade := clamp01((u*0.6 + v*0.4))
+				rimR := lerp(168.0, 112.0, rimShade)
+				rimG := lerp(236.0, 198.0, rimShade)
+				rimB := lerp(164.0, 134.0, rimShade)
+				rimAlpha := lerp(0.94, 0.72, rimShade) * rimMask
+				bgR, bgG, bgB = blendOver(bgR, bgG, bgB, rimR, rimG, rimB, rimAlpha)
+			}
+
+			// 3. Extract inner Cairn A2 foreground logo cleanly (excluding outer gold rim band) and composite over emerald.
+			outR, outG, outB := bgR, bgG, bgB
+			if inwardDist > rimWidth+0.025 {
+				origBgR := lerp(30.0, 14.0, diag)
+				origBgG := lerp(29.0, 13.0, diag)
+				origBgB := lerp(26.0, 12.0, diag)
+				origBgMax := origBgR
+
+				maxCh := math.Max(float64(c.R), math.Max(float64(c.G), float64(c.B)))
+				delta := maxCh - origBgMax
+				fgAlpha := smoothStep(14.0, 56.0, delta)
+				if fgAlpha > 0 {
+					fgR := float64(c.R)
+					fgG := float64(c.G)
+					fgB := float64(c.B)
+					if fgAlpha < 0.99 {
+						inv := 1.0 / math.Max(fgAlpha, 0.15)
+						fgR = clamp255((fgR - (1.0-fgAlpha)*origBgR) * inv)
+						fgG = clamp255((fgG - (1.0-fgAlpha)*origBgG) * inv)
+						fgB = clamp255((fgB - (1.0-fgAlpha)*origBgB) * inv)
+					}
+					outR, outG, outB = blendOver(bgR, bgG, bgB, fgR, fgG, fgB, fgAlpha)
+				}
+			}
+
+			dst.SetNRGBA(x, y, color.NRGBA{
+				R: clampU8(outR),
+				G: clampU8(outG),
+				B: clampU8(outB),
+				A: c.A,
+			})
+		}
+	}
+	return dst
 }
 
 func resizeImageArea(src image.Image, dstW, dstH int) *image.NRGBA {
@@ -544,9 +738,9 @@ func buildVersionInfo() []byte {
 	var fixed bytes.Buffer
 	_ = binary.Write(&fixed, binary.LittleEndian, uint32(0xFEEF04BD)) // dwSignature
 	_ = binary.Write(&fixed, binary.LittleEndian, uint32(0x00010000)) // dwStrucVersion
-	_ = binary.Write(&fixed, binary.LittleEndian, uint32(1<<16|0))    // dwFileVersionMS (1.0)
+	_ = binary.Write(&fixed, binary.LittleEndian, uint32(1<<16|11))   // dwFileVersionMS (1.11)
 	_ = binary.Write(&fixed, binary.LittleEndian, uint32(0<<16|0))    // dwFileVersionLS (0.0)
-	_ = binary.Write(&fixed, binary.LittleEndian, uint32(1<<16|0))    // dwProductVersionMS (1.0)
+	_ = binary.Write(&fixed, binary.LittleEndian, uint32(1<<16|11))   // dwProductVersionMS (1.11)
 	_ = binary.Write(&fixed, binary.LittleEndian, uint32(0<<16|0))    // dwProductVersionLS (0.0)
 	_ = binary.Write(&fixed, binary.LittleEndian, uint32(0x0000003F)) // dwFileFlagsMask
 	_ = binary.Write(&fixed, binary.LittleEndian, uint32(0x00000000)) // dwFileFlags
@@ -557,14 +751,14 @@ func buildVersionInfo() []byte {
 	_ = binary.Write(&fixed, binary.LittleEndian, uint32(0x00000000)) // dwFileDateLS
 
 	stringsKV := []kv{
-		{"CompanyName", "Cairn AI Router"},
+		{"CompanyName", "成蹊 CairnOS"},
 		{"FileDescription", "成蹊电脑助手 (Cairn Desktop Helper)"},
-		{"FileVersion", "1.0.0.0"},
+		{"FileVersion", "1.11.0.0"},
 		{"InternalName", "CairnHelper"},
-		{"LegalCopyright", "Copyright (C) 2026 Cairn AI Router"},
+		{"LegalCopyright", "Copyright (C) 2026 成蹊 CairnOS"},
 		{"OriginalFilename", "CairnHelper.exe"},
 		{"ProductName", "成蹊电脑助手 (CairnHelper)"},
-		{"ProductVersion", "1.0.0.0"},
+		{"ProductVersion", "1.11.0.0"},
 	}
 
 	var stringEntries [][]byte

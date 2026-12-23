@@ -5,10 +5,11 @@ package main
 import "errors"
 
 type InstallOptions struct {
-	SourceExePath   string
-	DesktopShortcut bool
-	LaunchAfter     bool
-	FromSetup       bool
+	SourceExePath          string
+	DesktopShortcut        bool
+	LaunchAfter            bool
+	FromSetup              bool
+	AutoBootstrapWorkBuddy bool
 }
 
 type UninstallOptions struct {
@@ -27,3 +28,11 @@ func UninstallHelperUserLevel(opts UninstallOptions) error {
 func SyncInstalledDisplayVersionIfPresent() (bool, error) {
 	return false, nil
 }
+
+func SyncInstalledShortcutsAndIconsIfPresent() (bool, error) {
+	return false, nil
+}
+
+func refreshInstalledShortcutsAfterSelfUpdate(exePath string) {}
+
+func notifyShellIconCacheChanged() {}

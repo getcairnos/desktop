@@ -179,6 +179,7 @@ type ComputeEngineInfo struct {
 	AuthReady      bool     `json:"auth_ready"`             // True iff official auth credentials / local models exist
 	CommandPath    string   `json:"command_path,omitempty"` // Resolved CLI path or local HTTP endpoint
 	BinaryPath     string   `json:"binary_path,omitempty"`  // Resolved absolute CLI binary path for direct exec
+	Version        string   `json:"version,omitempty"`      // Probed CLI version string (e.g. "2.1.45")
 	APIKey         string   `json:"-"`                      // Optional Bearer key for custom local OpenAI endpoints (never serialized)
 	InstallCmd     string   `json:"install_cmd,omitempty"`  // Official CLI install command
 	LoginCmd       string   `json:"login_cmd,omitempty"`    // Official CLI interactive login command
@@ -301,7 +302,8 @@ type ComputeNodeHeartbeatPayload struct {
 	GatewayTodayCostUSD      float64              `json:"gateway_today_cost_usd,omitempty"`
 	GatewayTodaySavedUSD     float64              `json:"gateway_today_saved_usd,omitempty"`
 	GatewayTodayRequests     int64                `json:"gateway_today_requests,omitempty"`
-	MultiIPBinds             []MultiIPBindSummary `json:"multi_ip_binds,omitempty"`
+	MultiIPBinds        []MultiIPBindSummary `json:"multi_ip_binds,omitempty"`
+	CLIAutoUpdate       *CLIAutoUpdateStatus `json:"cli_auto_update,omitempty"`
 }
 
 // ClaudeTokenUsage captures official token billing metrics emitted by Claude CLI stream-json.

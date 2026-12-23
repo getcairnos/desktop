@@ -277,6 +277,9 @@ type RoamingServiceServer struct {
 	healthDone       chan struct{}
 	powerResumeCount int
 	lastPowerEvent   string
+
+	// ADR-061 AI Vault native timezone test hook override
+	vaultTZOpsOvr *vaultTZOps
 }
 
 func NewRoamingServiceServer(listenAddr, tokenPath string) *RoamingServiceServer {
@@ -402,6 +405,8 @@ func (s *RoamingServiceServer) Start() error {
 	wfp := s.wfpGuard
 	s.mu.Unlock()
 	_ = wfp.StartupSelfHeal()
+	// ADR-061: Self-heal any orphaned Windows timezone switch left behind by crash or power loss.
+	_ = s.SelfHealVaultTimezone()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/svc/status", s.withAuth(s.handleStatus))
@@ -410,6 +415,10 @@ func (s *RoamingServiceServer) Start() error {
 	mux.HandleFunc("/svc/reload-self", s.withAuth(s.handleReloadSelf))
 	mux.HandleFunc("/svc/guard/apply", s.withAuth(s.handleGuardApply))
 	mux.HandleFunc("/svc/guard/disarm", s.withAuth(s.handleGuardDisarm))
+	mux.HandleFunc("/svc/tz/status", s.withAuth(s.handleVaultTZStatus))
+	mux.HandleFunc("/svc/tz/set", s.withAuth(s.handleVaultTZSet))
+	mux.HandleFunc("/svc/tz/restore", s.withAuth(s.handleVaultTZRestore))
+	mux.HandleFunc("/svc/tz/self-heal", s.withAuth(s.handleVaultTZSelfHeal))
 
 	srv := &http.Server{
 		Handler:           mux,

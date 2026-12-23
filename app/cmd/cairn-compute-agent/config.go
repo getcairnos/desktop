@@ -32,6 +32,9 @@ type AgentConfig struct {
 	LMStudioBaseURL      string                              `json:"lm_studio_base_url,omitempty"`
 	CustomEndpoints      []computecore.CustomLocalAIEndpoint `json:"custom_endpoints,omitempty"`
 	MultiIPBinds         []computecore.MultiIPBindRule       `json:"multi_ip_binds,omitempty"`
+	QueueWaitTimeoutSec  int                                 `json:"queue_wait_timeout_sec,omitempty"`
+	WarmupQuota          computecore.WarmupQuotaConfig       `json:"warmup_quota,omitempty"`
+	CLIAutoUpdate        computecore.CLIAutoUpdateConfig     `json:"cli_auto_update,omitempty"`
 }
 
 const (
@@ -98,6 +101,8 @@ func loadConfig(path string) (AgentConfig, error) {
 	}
 	cfg.ShareScope = computecore.NormalizeComputeShareScope(cfg.ShareScope, true)
 	cfg.PreferredEngine = computecore.NormalizePreferredComputeEngine(cfg.PreferredEngine)
+	cfg.WarmupQuota = computecore.NormalizeWarmupQuotaConfig(cfg.WarmupQuota)
+	cfg.CLIAutoUpdate = computecore.NormalizeCLIAutoUpdateConfig(cfg.CLIAutoUpdate)
 	if strings.TrimSpace(cfg.NodeID) == "" {
 		cfg.NodeID = generateNodeID(runtime.GOOS)
 	}

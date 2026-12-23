@@ -645,3 +645,216 @@ func (wp *WebPanelServer) handleExtTrustDecide(w http.ResponseWriter, r *http.Re
 		"approval": approval,
 	})
 }
+
+// --- Same-Machine Auto-Inherit Pairing Loopback Endpoints (v1.12.1 / Extension v4.5.2) ---
+
+// IsChromeExtensionOrigin validates that origin is strictly a chrome-extension://<32-char-id> origin
+// without path, query, credentials, or whitespace.
+func IsChromeExtensionOrigin(origin string) bool {
+	o := strings.TrimSpace(origin)
+	if !strings.HasPrefix(o, "chrome-extension://") {
+		return false
+	}
+	id := strings.TrimPrefix(o, "chrome-extension://")
+	if len(id) != 32 {
+		return false
+	}
+	for _, ch := range id {
+		if ch < 'a' || ch > 'p' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateLocalExtensionRequest enforces strict loopback-only access for browser extension
+// pairing inheritance endpoints:
+// 1. RemoteAddr and Host MUST be loopback (anti-DNS-rebinding).
+// 2. Origin MUST be either a valid chrome-extension://<id> origin OR empty (for non-browser loopback tools).
+//    Regular web page Origins (http://, https://, null, file://) are ALWAYS rejected (403).
+// 3. When Origin is empty, Sec-Fetch-Site MUST NOT be cross-site/same-site and X-Cairn-Client MUST be "browser"
+//    (blocks web pages using no-cors or form submissions from probing or invoking this endpoint).
+func ValidateLocalExtensionRequest(r *http.Request) error {
+	if r == nil {
+		return errors.New("无效的本地扩展请求")
+	}
+	if !isLoopbackRemoteAddr(r.RemoteAddr) {
+		return fmt.Errorf("拒绝非本机回环地址请求 (%s)", strings.TrimSpace(r.RemoteAddr))
+	}
+	if host := strings.TrimSpace(r.Host); host != "" && !isLoopbackRemoteAddr(host) {
+		return fmt.Errorf("拒绝非本机 Host 请求 (%s)", host)
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		if !IsChromeExtensionOrigin(origin) {
+			return errors.New("拒绝非浏览器扩展 Origin 的本地配对继承请求")
+		}
+		return nil
+	}
+	// Empty Origin: reject browser cross-site / web-page probes.
+	secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if secFetchSite == "cross-site" || secFetchSite == "same-site" {
+		return errors.New("拒绝跨站网页访问本地配对接口")
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Cairn-Client")), "browser") {
+		return errors.New("缺少浏览器扩展标识头 X-Cairn-Client: browser")
+	}
+	return nil
+}
+
+func setLocalExtensionCORSHeaders(w http.ResponseWriter, r *http.Request) {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if IsChromeExtensionOrigin(origin) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, X-Cairn-Client")
+	}
+}
+
+// handleLocalStatus handles GET /api/local/status for same-machine browser extension auto-discovery.
+// Strictly never exposes any router token or secret.
+func (wp *WebPanelServer) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
+	setLocalExtensionCORSHeaders(w, r)
+	if r.Method == http.MethodOptions {
+		if err := ValidateLocalExtensionRequest(r); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if err := ValidateLocalExtensionRequest(r); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if wp == nil || wp.app == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "服务尚未初始化"})
+		return
+	}
+	routerIP, routerPort, creds := wp.app.getRouterConnSnapshot()
+	paired := creds != nil && strings.TrimSpace(creds.McpToken) != "" && strings.TrimSpace(routerIP) != ""
+	routerOrigin := ""
+	deviceName := ""
+	if paired {
+		routerOrigin = RouterBaseURL(routerIP, routerPort)
+		deviceName = strings.TrimSpace(wp.app.StatusSnapshot().ClientName)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                       true,
+		"paired":                   paired,
+		"router_origin":            routerOrigin,
+		"device_name":              deviceName,
+		"version":                  AppVersion,
+		"supports_inherit_pairing": true,
+	})
+}
+
+// handleLocalPairingInheritExt handles POST /api/local/pairing/inherit-ext for same-machine
+// browser extension auto-pairing. Mints an independently audited scoped X-Ext-Token from the
+// paired router via POST /api/pairing/inherit-ext and NEVER exposes the desktop helper's own McpToken.
+func (wp *WebPanelServer) handleLocalPairingInheritExt(w http.ResponseWriter, r *http.Request) {
+	setLocalExtensionCORSHeaders(w, r)
+	if r.Method == http.MethodOptions {
+		if err := ValidateLocalExtensionRequest(r); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if err := ValidateLocalExtensionRequest(r); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	var req struct {
+		ClientType        string `json:"client_type"`
+		ClientName        string `json:"client_name"`
+		ExplicitName      bool   `json:"explicit_name"`
+		InstanceID        string `json:"instance_id"`
+		BrowserInstanceID string `json:"browser_instance_id"`
+		ExtensionVersion  string `json:"extension_version"`
+		RouterOrigin      string `json:"router_origin"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+	}
+
+	bridge := GetExtTrustBridge(wp.app)
+	bridge.mu.Lock()
+	routerFn := bridge.routerClientFn
+	bridge.mu.Unlock()
+	if routerFn == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "路由器客户端未配置"})
+		return
+	}
+	rc, mcpToken, routerIP, routerPort, err := routerFn()
+	if err != nil || rc == nil || strings.TrimSpace(mcpToken) == "" {
+		msg := "电脑助手尚未配对路由器，请先在电脑助手完成配对"
+		if err != nil {
+			msg = err.Error()
+		}
+		writeJSON(w, http.StatusPreconditionFailed, map[string]any{"ok": false, "error": msg})
+		return
+	}
+
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	extID := strings.TrimPrefix(origin, "chrome-extension://")
+	if !IsChromeExtensionOrigin(origin) {
+		extID = officialBrowserExtensionID
+	}
+	instID := firstNonEmptyStr(strings.TrimSpace(req.BrowserInstanceID), strings.TrimSpace(req.InstanceID), extID)
+	clientName := firstNonEmptyStr(strings.TrimSpace(req.ClientName), "AI浏览器助手")
+
+	payload := map[string]any{
+		"request_id":          newShortID("autoext"),
+		"extension_id":        extID,
+		"source_label":        clientName,
+		"client_name":         clientName,
+		"explicit_name":       req.ExplicitName,
+		"instance_id":         instID,
+		"browser_instance_id": instID,
+		"extension_version":   strings.TrimSpace(req.ExtensionVersion),
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	respMap, _, _, err := rc.doJSON(ctx, http.MethodPost, rc.baseURL()+"/api/pairing/inherit-ext", mcpToken, payload, 10*time.Second)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("向路由器签发独立浏览器凭证失败：%v", err),
+		})
+		return
+	}
+
+	res := parseExtTrustResult(respMap, routerIP, routerPort, time.Now().UTC())
+	if strings.TrimSpace(res.ExtToken) == "" {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":    false,
+			"error": "路由器未返回有效的扩展凭证 (ext_token)",
+		})
+		return
+	}
+	effectiveOrigin := RouterBaseURL(res.RouterIP, res.RouterPort)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"router_origin": effectiveOrigin,
+		"token":         res.ExtToken,
+		"ext_token":     res.ExtToken,
+		"pairing_id":    res.PairingID,
+		"role":          res.Role,
+		"device_ip":     res.DeviceIP,
+		"client_name":   firstNonEmptyStr(res.Label, clientName),
+		"expires_at":    res.ExpiresAt,
+	})
+}

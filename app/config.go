@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	AppVersion        = "1.9.5"
+	AppVersion        = "1.12.1"
 	AppNameCN         = "AI 电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"
@@ -381,7 +381,7 @@ func NormalizeSavedRouterProfile(r SavedRouterProfile) (SavedRouterProfile, bool
 	id := SavedRouterID(ip, port)
 	name := strings.TrimSpace(r.Name)
 	if name == "" {
-		name = fmt.Sprintf("成蹊路由器 (%s)", ip)
+		name = fmt.Sprintf("成蹊 CairnOS (%s)", ip)
 	}
 	mcpURL := strings.TrimSpace(r.McpURL)
 	if mcpURL == "" {
@@ -446,8 +446,9 @@ func UpsertSavedRouter(list []SavedRouterProfile, item SavedRouterProfile) []Sav
 				norm.GatewayToken = GenerateComputeGatewayToken()
 			}
 			// Preserve custom name if caller passed default generated name
-			defaultName := fmt.Sprintf("成蹊路由器 (%s)", norm.RouterIP)
-			if exNorm.Name != "" && exNorm.Name != defaultName && norm.Name == defaultName {
+			defaultName := fmt.Sprintf("成蹊 CairnOS (%s)", norm.RouterIP)
+			legacyDefaultName := fmt.Sprintf("成蹊路由器 (%s)", norm.RouterIP)
+			if exNorm.Name != "" && exNorm.Name != defaultName && exNorm.Name != legacyDefaultName && (norm.Name == defaultName || norm.Name == legacyDefaultName) {
 				norm.Name = exNorm.Name
 			}
 			out = append(out, norm)

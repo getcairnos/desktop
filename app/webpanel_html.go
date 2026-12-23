@@ -25,6 +25,193 @@ const panelBodyHTML = `<body>
       </button>
     </header>
 
+    <!-- v1.12.0 新手 3 步极简向导模式（未完成 3 步引导时默认呈现，可随时切换高级面板） -->
+    <section class="beginner-wizard-view hidden" id="beginnerWizardView" aria-label="新手 3 步极简向导">
+      <div class="bw-topbar">
+        <div class="bw-brand">
+          <span class="brand-dot" id="bwConnDot"></span>
+          <span class="bw-title">新手 3 步引导</span>
+        </div>
+        <button type="button" class="footer-link bw-exit-link" id="btnExitBeginnerWizard" title="切换到完整 5 页签高级控制面板">进入高级面板 →</button>
+      </div>
+      <div class="bw-stepper" role="tablist" aria-label="3 步引导进度">
+        <button type="button" class="bw-step active" id="bwStepper1" data-bw-step="1" role="tab" aria-selected="true">
+          <span class="bw-step-num" id="bwStepNum1">1</span>
+          <span class="bw-step-lbl">连接路由</span>
+        </button>
+        <span class="bw-step-arrow" aria-hidden="true">→</span>
+        <button type="button" class="bw-step" id="bwStepper2" data-bw-step="2" role="tab" aria-selected="false">
+          <span class="bw-step-num" id="bwStepNum2">2</span>
+          <span class="bw-step-lbl">接入云主机</span>
+        </button>
+        <span class="bw-step-arrow" aria-hidden="true">→</span>
+        <button type="button" class="bw-step" id="bwStepper3" data-bw-step="3" role="tab" aria-selected="false">
+          <span class="bw-step-num" id="bwStepNum3">3</span>
+          <span class="bw-step-lbl">开启安全舱</span>
+        </button>
+      </div>
+      <div class="bw-body">
+        <!-- Step 1: 连接路由器 -->
+        <div class="bw-pane" id="bwStep1Pane" data-bw-pane="1">
+          <div class="bw-card">
+            <div class="bw-card-head">
+              <div class="bw-card-title">第 1 步 · 连接路由器</div>
+              <span class="pill" id="bwStep1Pill">检测中</span>
+            </div>
+            <div class="bw-card-desc">自动发现局域网内的成蹊路由器，一键完成安全配对，无需手动打开网页。</div>
+            <div class="bw-status-box" id="bwRouterDiscoveryBox">
+              <div class="bw-status-main" id="bwRouterDiscoveryTitle">正在扫描局域网路由器…</div>
+              <div class="bw-status-sub" id="bwRouterDiscoverySub">请确认电脑已通过网线或 Wi-Fi 连接到路由器</div>
+            </div>
+            <div class="bw-field hidden" id="bwCudyPassWrap">
+              <label class="bw-label" for="bwCudyPasswordInput">原厂路由器管理密码</label>
+              <input type="password" class="vps-input" id="bwCudyPasswordInput" placeholder="输入 Cudy 原厂管理密码（8~64位）" autocomplete="off">
+            </div>
+            <div class="vps-progress-box hidden" id="bwFlashProgressBox">
+              <div class="vps-progress-head">
+                <span class="vps-progress-step" id="bwFlashProgressStep">准备刷机…</span>
+                <span class="vps-progress-pct" id="bwFlashProgressPct">0%</span>
+              </div>
+              <div class="vps-progress-track"><div class="vps-progress-fill" id="bwFlashProgressFill" style="width:0%"></div></div>
+              <div class="vps-progress-msg" id="bwFlashProgressMsg"></div>
+            </div>
+            <button type="button" class="btn btn-primary bw-primary-btn" id="btnWizStep1Primary">一键连接路由器</button>
+            <details class="bw-fold" id="bwManualConnectFold">
+              <summary class="bw-fold-summary">手动输入路由器地址或连接码 ▾</summary>
+              <div class="bw-fold-body">
+                <div class="bw-inline-row">
+                  <input type="text" class="vps-input" id="bwManualRouterInput" placeholder="如 192.168.123.1 或 6 位连接码" autocomplete="off" spellcheck="false">
+                  <button type="button" class="btn btn-xs" id="btnWizManualConnect">连接</button>
+                </div>
+              </div>
+            </details>
+            <div class="msg-hint" id="bwStep1Hint"></div>
+          </div>
+
+          <!-- Wi-Fi 随机 MAC 自动检测与一键关闭提示卡（仅检测到随机 MAC 时展示） -->
+          <div class="bw-amber-card hidden" id="wizWifiRandomMacCard" role="status" aria-live="polite">
+            <div class="bw-amber-head">
+              <span class="brand-dot warn" aria-hidden="true"></span>
+              <span class="bw-amber-title">检测到 Wi-Fi 随机硬件地址</span>
+            </div>
+            <div class="bw-amber-desc" id="wizWifiRandomMacDesc">当前 Wi-Fi 开启了随机 MAC，重连后可能变更设备标识并导致专属云出口绑定失效。</div>
+            <button type="button" class="btn btn-xs btn-primary" id="btnWizDisableRandomMac">一键关闭随机 Wi-Fi 地址</button>
+            <div class="msg-hint" id="wizWifiRandomMacHint"></div>
+          </div>
+        </div>
+
+        <!-- Step 2: 接入云服务器 -->
+        <div class="bw-pane hidden" id="bwStep2Pane" data-bw-pane="2">
+          <div class="bw-card">
+            <div class="bw-card-head">
+              <div class="bw-card-title">第 2 步 · 接入云服务器</div>
+              <span class="pill" id="bwStep2Pill">待接入</span>
+            </div>
+            <div class="bw-card-desc">为本机独占锁定 1 条固定云出口，全程在助手内完成，无需跳转路由器后台。</div>
+
+            <!-- 智能已有线路自动重绑区 -->
+            <div class="bw-existing-box hidden" id="wizExistingLineBox">
+              <div class="bw-existing-badge">检测到路由器已有可用云出口</div>
+              <div class="bw-existing-title" id="wizExistingLineTitle">云出口-01</div>
+              <div class="bw-existing-meta" id="wizExistingLineMeta">出口状态良好 · 支持本机一键独占锁定</div>
+              <button type="button" class="btn btn-primary bw-primary-btn" id="btnWizRebindExisting">将本机直接锁定到已有云出口</button>
+              <button type="button" class="footer-link bw-subtle-toggle" id="btnWizToggleNewVps">改用新云服务器接入 ▾</button>
+            </div>
+
+            <!-- 极简 2 字段新服务器表单 -->
+            <div class="bw-new-vps-box" id="wizNewVpsBox">
+              <div class="bw-field">
+                <div class="bw-field-label-row">
+                  <label class="bw-label" for="wizVpsHostInput">服务器公网 IP</label>
+                  <button type="button" class="vps-mini-action" id="btnWizVpsPasteParse" title="从剪贴板整段粘贴云厂商发来的 IP、端口、用户名和密码，本地自动拆分填入">整段粘贴识别</button>
+                </div>
+                <input type="text" class="vps-input" id="wizVpsHostInput" placeholder="如 198.51.100.10（支持整段粘贴）" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="bw-field">
+                <label class="bw-label" for="wizVpsPasswordInput">服务器登录密码</label>
+                <input type="password" class="vps-input" id="wizVpsPasswordInput" placeholder="输入服务器 root 登录密码（仅内存使用）" autocomplete="off">
+              </div>
+              <details class="bw-fold" id="wizVpsAdvFold">
+                <summary class="bw-fold-summary">高级选项（SSH 端口 / 用户名 / 备注）▾</summary>
+                <div class="bw-fold-body">
+                  <div class="bw-adv-grid">
+                    <div class="bw-field">
+                      <label class="bw-label" for="wizVpsPortInput">SSH 端口</label>
+                      <input type="number" class="vps-input" id="wizVpsPortInput" value="22" placeholder="22" min="1" max="65535">
+                    </div>
+                    <div class="bw-field">
+                      <label class="bw-label" for="wizVpsUserInput">用户名</label>
+                      <input type="text" class="vps-input" id="wizVpsUserInput" value="root" placeholder="root" autocomplete="off" spellcheck="false">
+                    </div>
+                  </div>
+                  <div class="bw-field">
+                    <label class="bw-label" for="wizVpsSlotLabelInput">出口备注名（可选）</label>
+                    <input type="text" class="vps-input" id="wizVpsSlotLabelInput" placeholder="如 云主机-01" autocomplete="off">
+                  </div>
+                </div>
+              </details>
+              <button type="button" class="btn btn-primary bw-primary-btn" id="btnWizVpsStart">一键部署并绑定云出口</button>
+              <div class="vps-progress-box hidden" id="wizVpsProgressBox">
+                <div class="vps-progress-head">
+                  <span class="vps-progress-step" id="wizVpsProgressStep">步骤 1/4 · 校验授权与连通性</span>
+                  <span class="vps-progress-pct" id="wizVpsProgressPct">0%</span>
+                </div>
+                <div class="vps-progress-track"><div class="vps-progress-fill" id="wizVpsProgressFill" style="width:0%"></div></div>
+                <div class="vps-progress-msg" id="wizVpsProgressMsg"></div>
+              </div>
+              <div class="vps-error-box hidden" id="wizVpsErrorBox" role="alert">
+                <div class="vps-error-msg" id="wizVpsErrorMsg"></div>
+                <div class="vps-error-actions hidden" id="wizVpsErrorActionRow">
+                  <button type="button" class="btn btn-xs btn-primary hidden" id="btnWizVpsActivateLicense">前往路由器激活授权 ↗</button>
+                  <button type="button" class="btn btn-xs btn-primary hidden" id="btnWizVpsForceReinstall">检测到该服务器已部署过出口服务，覆盖重接</button>
+                </div>
+              </div>
+              <div class="bw-footer-note">
+                <button type="button" class="footer-link" id="btnWizOpenVpsRecommend">还没买服务器？查看云厂商适配 / WorkBuddy 代操作</button>
+              </div>
+            </div>
+            <div class="msg-hint" id="bwStep2Hint"></div>
+          </div>
+        </div>
+
+        <!-- Step 3: 4 合 1 一键开启 AI 安全舱 -->
+        <div class="bw-pane hidden" id="bwStep3Pane" data-bw-pane="3">
+          <div class="bw-card">
+            <div class="bw-card-head">
+              <div class="bw-card-title">第 3 步 · 开启 AI 安全舱</div>
+              <span class="pill" id="bwStep3Pill">待开启</span>
+            </div>
+            <div class="bw-card-desc">一键自动完成时区服务、浏览器插件、隔离安全舱与桌面图标配置，并直接启动安全舱。</div>
+            <div class="bw-exit-strip" id="bwStep3ExitSummary">正在读取已锁定的专属云出口画像…</div>
+            <ul class="bw-checklist" id="bwStep3Checklist" aria-label="安全舱 4 项自动准备进度">
+              <li class="bw-check-item" id="wizSubstepTz">
+                <span class="bw-check-icon" id="wizSubstepTzIcon">○</span>
+                <span class="bw-check-text">1. 注册轻量时区后台服务</span>
+                <span class="bw-check-state" id="wizSubstepTzState">待检查</span>
+              </li>
+              <li class="bw-check-item" id="wizSubstepExt">
+                <span class="bw-check-icon" id="wizSubstepExtIcon">○</span>
+                <span class="bw-check-text">2. 准备并校验 AI 浏览器插件</span>
+                <span class="bw-check-state" id="wizSubstepExtState">待检查</span>
+              </li>
+              <li class="bw-check-item" id="wizSubstepVault">
+                <span class="bw-check-icon" id="wizSubstepVaultIcon">○</span>
+                <span class="bw-check-text">3. 创建隔离 AI 安全舱与桌面图标</span>
+                <span class="bw-check-state" id="wizSubstepVaultState">待检查</span>
+              </li>
+              <li class="bw-check-item" id="wizSubstepLaunch">
+                <span class="bw-check-icon" id="wizSubstepLaunchIcon">○</span>
+                <span class="bw-check-text">4. 启动隔离 AI 安全舱浏览器</span>
+                <span class="bw-check-state" id="wizSubstepLaunchState">待启动</span>
+              </li>
+            </ul>
+            <button type="button" class="btn btn-primary bw-primary-btn" id="btnWizStep3Launch">一键配置并打开 AI 安全舱</button>
+            <div class="msg-hint" id="bwStep3Hint"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <div class="popover-body">
       <!-- Tab 1: 概览（统一问题入口 + 按需提醒 + 智能环境守护(有异常才显) + 当前连接(安稳态单行折叠) + 本机运行状态 + 本周护航价值） -->
       <div class="tab-pane" id="paneOverview" data-pane="overview" role="tabpanel" aria-labelledby="btnTabOverview">
@@ -50,6 +237,18 @@ const panelBodyHTML = `<body>
           <div class="msg-hint" id="intentResultHint"></div>
         </div>
       </section>
+
+      <!-- 0.01 WorkBuddy 副驾实时操作提醒条（由 onboard_notify_user 推送，默认 hidden 零占位） -->
+      <div class="onboard-copilot-banner hidden" id="onboardCopilotNoticeBanner" role="status" aria-live="polite">
+        <div class="onboard-copilot-banner-head">
+          <div class="onboard-copilot-head-left">
+            <span class="pill primary" id="onboardCopilotStagePill">装机提醒</span>
+            <span class="onboard-copilot-title" id="onboardCopilotTitle">请完成当前操作</span>
+          </div>
+          <button type="button" class="btn btn-xs" id="btnDismissOnboardNotice">知道了</button>
+        </div>
+        <div class="onboard-copilot-msg" id="onboardCopilotMsg"></div>
+      </div>
 
       <!-- 0.02 新装 AI 工具一键对齐轻量提示条（无新工具时默认 hidden 零占位） -->
       <div class="stage3-inline-banner hidden" id="toolOnboardingBanner" role="status" aria-live="polite">
@@ -151,7 +350,182 @@ const panelBodyHTML = `<body>
         <div class="msg-hint" id="autopilotHint"></div>
       </section>
 
-      <!-- 1. 当前连接（已连接安稳态默认单行紧凑折叠，异常/未连接/主动展开时呈现完整引导） -->
+      <!-- 1.0 未配对首屏单英雄：一键全自动装机（原生 6 步向导置顶，已配对自动 hidden 零占位） -->
+      <section class="section-card onboard-quickstart-card hidden" id="onboardQuickStartCard" role="region" aria-label="一键全自动装机">
+        <div class="section-head">
+          <div class="section-head-title">
+            <span class="section-title">一键全自动装机</span>
+            <span class="pill primary" id="onboardWizardPill">待开始</span>
+          </div>
+          <button type="button" class="btn btn-xs hidden" id="btnWizardCancel" title="取消当前自动装机任务">取消</button>
+        </div>
+        <div class="wizard-subtitle" id="wizardSubtitle">免装外部 AI 工具 · 约 3 分钟完成原厂刷机与初始化</div>
+
+        <!-- 6 步精简进度条与实时状态 -->
+        <div class="wizard-progress-box" id="wizardProgressBox" aria-label="6 步自动装机进度">
+          <div class="wizard-progress-head">
+            <span class="wizard-step-title" id="wizardStepTitle">准备就绪 · 连接路由器 LAN 口后点击开始</span>
+            <span class="wizard-progress-pct" id="wizardProgressPct">0%</span>
+          </div>
+          <div class="wizard-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="wizardProgressTrack">
+            <div class="wizard-bar-fill" id="wizardProgressFill" style="width:0%"></div>
+          </div>
+          <div class="onboard-step-dots" id="wizardStepDots">
+            <span class="onboard-step-chip" data-wstep="1">1.探测</span>
+            <span class="onboard-step-chip" data-wstep="2">2.下载</span>
+            <span class="onboard-step-chip" data-wstep="3">3.过渡</span>
+            <span class="onboard-step-chip" data-wstep="4">4.等待</span>
+            <span class="onboard-step-chip" data-wstep="5">5.系统</span>
+            <span class="onboard-step-chip" data-wstep="6">6.配对</span>
+          </div>
+          <div class="wizard-status-msg" id="wizardStatusMsg" role="status" aria-live="polite">用网线直连电脑网口与路由器 LAN 口，点击下方按钮即可全自动完成刷机与配对。</div>
+          <div class="wizard-error-detail hidden" id="wizardErrorDetail"></div>
+          <div class="wizard-risk-note hidden" id="wizardRiskNote">提示：当前为单有线联网，刷机重启期间会有约 1~2 分钟短暂断网，属正常现象。</div>
+        </div>
+
+        <!-- 原位交互引导区（需要人工介入时直接在主卡片高亮展开，不藏进折叠栏） -->
+        <div class="wizard-action-box hidden" id="wizardFirstBootPanel" role="alert">
+          <div class="wizard-action-title">检测到原厂新机尚未创建密码</div>
+          <div class="wizard-action-desc">请先点击打开 <code id="wizardFirstBootURL">http://192.168.10.1</code> 创建原厂管理员密码（建议填 <code>95020994</code>），完成后点右侧按钮继续自动刷机。</div>
+          <div class="wizard-action-btns">
+            <a class="btn btn-xs" id="btnWizardOpenFirstBoot" href="http://192.168.10.1/" target="_blank" rel="noopener noreferrer">打开原厂页</a>
+            <button type="button" class="btn btn-xs btn-primary" id="btnWizardResumeFirstBoot">我已创建，继续刷机</button>
+          </div>
+        </div>
+
+        <div class="wizard-action-box hidden" id="wizardCudyPwPanel" role="alert">
+          <div class="wizard-action-title">请输入 Cudy 原厂管理密码</div>
+          <div class="wizard-action-desc">默认密码不匹配（已严格单次即停防锁定）。密码仅内存暂存、零落盘、不打日志：</div>
+          <div class="wizard-pw-row">
+            <input type="password" id="wizardCudyPwInput" placeholder="输入原厂管理密码（8~64 位）" autocomplete="off" spellcheck="false" aria-label="Cudy 原厂管理密码">
+            <button type="button" class="btn btn-xs btn-primary" id="btnWizardSubmitCudyPw">提交并继续刷机</button>
+          </div>
+          <div class="msg-hint" id="wizardCudyPwHint"></div>
+        </div>
+
+        <div class="wizard-action-box hidden" id="wizardRouterSetupPanel" role="status" aria-live="polite">
+          <div class="wizard-action-title">路由器已上线，请完成初始化设密</div>
+          <div class="wizard-action-desc" id="wizardRouterSetupDesc">请点击打开路由器设密页（<code id="wizardRouterSetupURL">http://192.168.123.1/</code>）设置管理员密码并保持默认勾选「同时授权本机电脑助手」，等待你设完密码后将自动完成配对…</div>
+          <div class="wizard-action-btns">
+            <a class="btn btn-xs btn-primary" id="btnWizardOpenRouterSetup" href="http://192.168.123.1/" target="_blank" rel="noopener noreferrer">打开路由器设密页</a>
+          </div>
+          <div class="wizard-pw-row hidden" id="wizardPairCodeRow">
+            <input type="text" id="wizardPairCodeInput" placeholder="输入 8 位配对码（如 ABCD-EFGH）" autocomplete="off" spellcheck="false" aria-label="8 位配对码">
+            <button type="button" class="btn btn-xs btn-primary" id="btnWizardSubmitPairCode">提交配对码</button>
+          </div>
+          <div class="msg-hint" id="wizardRouterSetupHint"></div>
+        </div>
+
+        <!-- 核心主按钮 -->
+        <div class="wizard-main-actions">
+          <button type="button" class="btn btn-primary wizard-primary-btn" id="btnWizardPrimary">一键开始自动装机</button>
+        </div>
+
+        <!-- 可折叠实时日志（默认收起 1 行当前动作，不撑爆 436x640 窗口） -->
+        <details class="wizard-log-fold hidden" id="wizardLogDetails">
+          <summary class="wizard-log-summary">
+            <span class="wizard-log-line" id="wizardLogSummaryLine">查看实时装机日志</span>
+            <span class="wizard-log-count" id="wizardLogCount">0 条</span>
+          </summary>
+          <pre class="wizard-log-pre" id="wizardLogPre"></pre>
+        </details>
+
+        <!-- WorkBuddy 退居可选高级折叠区（保留全部原有功能与兼容测试） -->
+        <details class="onboard-fold" id="onboardWorkBuddyDetails">
+          <summary class="onboard-fold-summary">
+            <span>使用 WorkBuddy AI 对话装机（可选高级模式）</span>
+            <span class="pill" id="onboardWBPill">可选</span>
+          </summary>
+          <div class="onboard-fold-body">
+            <div class="onboard-rescue-row">
+              <span class="onboard-wb-mode-tag">10 分钟 AI 极速装机 · WorkBuddy 对话托管</span>
+              <button type="button" class="btn btn-xs" id="btnOnboardRescan" title="重新检测本机 WorkBuddy 与 AI 工具">重新检测</button>
+            </div>
+            <div class="onboard-wb-summary" id="onboardWBSummary">正在检测本机 WorkBuddy 状态...</div>
+            <!-- 共享 6 阶段开箱进度条（接力棒，极简单行不撑高） -->
+            <div class="onboard-progress-strip hidden" id="onboardProgressStrip" aria-label="6 阶段开箱进度">
+              <div class="onboard-progress-head">
+                <span class="onboard-progress-title" id="onboardProgressTitle">开箱进度 · 0/6</span>
+                <span class="onboard-progress-next" id="onboardProgressNext"></span>
+              </div>
+              <div class="onboard-step-dots" id="onboardStepDots"></div>
+            </div>
+            <!-- 通网自动交接高亮条（检测到成蹊 CairnOS + 公网恢复时高亮） -->
+            <div class="onboard-handoff-bar hidden" id="onboardHandoffBar" role="status" aria-live="polite">
+              <span class="onboard-handoff-text" id="onboardHandoffText">路由器已连通且公网恢复</span>
+              <button type="button" class="btn btn-xs btn-primary" id="btnOnboardHandoffWB">网络已通 · 复制开场白继续</button>
+            </div>
+            <div class="onboard-wb-checklist hidden" id="onboardWBChecklist">
+              <span class="pill ok" id="onboardMcpChip">✓ cairn-desktop MCP 已就绪</span>
+              <span class="pill ok" id="onboardSkillChip">✓ 开箱 Skill 已就绪</span>
+            </div>
+            <div class="onboard-prompt-box hidden" id="onboardPromptBox" aria-hidden="true">
+              <div class="onboard-prompt-label">发送给 WorkBuddy 的开场指令：</div>
+              <div class="onboard-prompt-text" id="onboardPromptText">帮我按成蹊 10 分钟极速开箱引导配置我的路由器</div>
+            </div>
+            <div class="onboard-wb-actions" id="onboardWBActions">
+              <button type="button" class="btn btn-primary onboard-primary-btn hidden" id="btnOnboardBootstrapWB">一键配置 WorkBuddy 并开启装机</button>
+              <button type="button" class="btn btn-primary onboard-primary-btn hidden" id="btnOnboardRelaunchWB" title="重启或打开 WorkBuddy 以加载最新 MCP 配置">重启/打开 WorkBuddy</button>
+              <button type="button" class="btn btn-primary onboard-primary-btn hidden" id="btnOnboardCopyPrompt" title="复制开场指令：帮我按成蹊 10 分钟极速开箱引导配置我的路由器">复制开场指令</button>
+              <button type="button" class="btn btn-sm hidden" id="btnOnboardResyncWB">重新同步</button>
+            </div>
+            <div class="onboard-tools-footnote hidden" id="onboardToolsFootnote"></div>
+            <div class="msg-hint" id="onboardWBHint"></div>
+          </div>
+        </details>
+
+        <!-- 断网期离线一键急救 & 原厂 Cudy 密码安全输入（默认折叠，零噪音；全本地离线可用） -->
+        <details class="onboard-fold" id="onboardOfflineRescueDetails">
+          <summary class="onboard-fold-summary">
+            <span>离线急救 / 原厂 Cudy 密码安全输入</span>
+            <span class="pill" id="offlineRescueBadge">离线可用</span>
+          </summary>
+          <div class="onboard-fold-body">
+            <div class="onboard-cudy-pw-box" id="offlineCudyPwBox">
+              <div class="onboard-cudy-pw-label">已有密码的原厂 Cudy（绕开对话脱敏，仅暂存内存零落盘）：</div>
+              <div class="onboard-cudy-pw-row">
+                <input type="password" id="offlineCudyPwInput" placeholder="输入 Cudy 原厂管理密码（8~64 位）" autocomplete="off" spellcheck="false" aria-label="Cudy 原厂管理密码">
+                <button type="button" class="btn btn-xs btn-primary" id="btnOfflineCudyCachePw" title="仅暂存本机内存供 WorkBuddy 调用 onboard_flash_cudy_stock 使用">暂存供 AI</button>
+                <button type="button" class="btn btn-xs" id="btnOfflineCudyFlashNow" title="直接用此密码本机刷入 TR3600 过渡包（192.168.10.1）">直接刷机</button>
+              </div>
+              <div class="msg-hint" id="offlineCudyPwHint"></div>
+            </div>
+            <div class="onboard-rescue-row">
+              <button type="button" class="btn btn-xs btn-primary" id="btnOfflineProbe">一键探测网线与路由器</button>
+              <span class="onboard-backup-chip hidden" id="offlineBackupChip"></span>
+            </div>
+            <div class="onboard-probe-box hidden" id="offlineProbeBox" role="status" aria-live="polite">
+              <div class="onboard-probe-headline" id="offlineProbeHeadline"></div>
+              <div class="onboard-probe-detail" id="offlineProbeDetail"></div>
+              <div class="onboard-probe-routers hidden" id="offlineProbeRouters"></div>
+            </div>
+            <div class="onboard-static-box" id="offlineStaticBox">
+              <div class="onboard-static-grid">
+                <select id="offlineEthSelect" aria-label="选择物理有线以太网网卡">
+                  <option value="">请先点击「一键探测」识别有线网卡</option>
+                </select>
+                <select id="offlineStaticPreset" aria-label="选择静态 IP 档位">
+                  <option value="uboot_1_2">192.168.1.2/24（刷机/OpenWrt）</option>
+                  <option value="cudy_10_2">192.168.10.2/24（Cudy 原厂）</option>
+                  <option value="custom">自定义私网 IPv4</option>
+                </select>
+              </div>
+              <div class="onboard-static-custom hidden" id="offlineCustomRow">
+                <input type="text" id="offlineCustomIP" placeholder="静态 IP（如 192.168.0.2）" autocomplete="off" spellcheck="false" aria-label="自定义静态 IP">
+                <input type="text" id="offlineCustomMask" value="255.255.255.0" placeholder="掩码" autocomplete="off" spellcheck="false" aria-label="子网掩码">
+                <input type="text" id="offlineCustomGW" placeholder="网关（可选）" autocomplete="off" spellcheck="false" aria-label="默认网关">
+              </div>
+              <div class="onboard-rescue-actions">
+                <button type="button" class="btn btn-xs" id="btnOfflineSetStatic">备份并设静态 IP</button>
+                <button type="button" class="btn btn-xs btn-primary" id="btnOfflineRestoreDHCP">一键恢复自动获取（DHCP）</button>
+              </div>
+            </div>
+            <div class="msg-hint" id="offlineRescueHint"></div>
+          </div>
+        </details>
+      </section>
+
+      <!-- 1. 当前连接（已连接安稳态 & 未配对单英雄态均默认单行紧凑折叠，主动展开或异常时呈现完整引导） -->
       <section class="section-card" id="popoverRouterCard">
         <div class="cairn-drop-overlay hidden" id="cairnDropOverlay" aria-hidden="true">松开鼠标即可导入 .cairn 连接文件</div>
         <div class="router-calm-row" id="routerCalmRow">
@@ -212,10 +586,10 @@ const panelBodyHTML = `<body>
               <input type="file" id="pairQRFileInput" accept="image/*" class="hidden">
               <input type="file" id="pairCairnFileInput" accept=".cairn,.json,.txt" class="hidden">
             </div>
-            <span class="pair-qr-tip">支持 Ctrl+V 粘贴二维码截图</span>
+            <span class="pair-qr-tip">支持 Ctrl+V 粘贴</span>
           </div>
           <div class="input-row">
-            <input type="text" id="pairRouterIpInput" placeholder="路由器地址（如 192.168.101.1，跨城漫游留空即可）">
+            <input type="text" id="pairRouterIpInput" placeholder="路由器地址（如 192.168.123.1，跨城漫游留空即可）">
             <button type="button" class="btn" id="btnPairStart">请求连接</button>
           </div>
           <div class="input-row">
@@ -235,7 +609,7 @@ const panelBodyHTML = `<body>
           <span class="section-title">本机运行状态</span>
           <span class="pill" id="localOverallPill">检测中</span>
         </div>
-        <div class="local-guide-tip" id="localStatusGuide">正在检测本机网络环境...</div>
+        <div class="local-guide-tip hidden" id="localStatusGuide">正在检测本机网络环境...</div>
         <div class="status-pills-grid" id="localStatusPills" role="group" aria-label="本机五项核心状态">
           <button type="button" class="pill status-pill" id="pillLocalRouter" data-status-key="router" title="点击查看路由器连通与内网指纹校验详情">
             <span class="status-dot"></span><span>路由连通</span>
@@ -257,14 +631,57 @@ const panelBodyHTML = `<body>
           <div class="pill-action-text" id="localPillActionText"></div>
           <div class="pill-action-btns" id="localPillActionBtns"></div>
         </div>
-        <div class="quick-actions-row">
-          <button type="button" class="btn" id="btnRunDoctor">一键本机体检</button>
-          <button type="button" class="btn" id="btnQuickFlushDns">刷新 DNS</button>
-          <button type="button" class="btn btn-primary" id="btnOpenAIDrawer">AI 诊断</button>
+        <div class="overview-exit-cta hidden" id="overviewExitCtaBar" role="status" aria-live="polite">
+          <span class="overview-exit-cta-text" id="overviewExitCtaText">尚未接入专属云服务器，接入后即可点亮稳定出口</span>
+          <button type="button" class="btn btn-xs btn-primary" id="btnOverviewJumpVPS">去一键接入云服务器 →</button>
         </div>
-        <div class="joint-diag-export-row">
-          <button type="button" class="btn btn-xs btn-joint-export" id="btnExportJointDiag" title="导出已脱敏的电脑+路由器联合排障包，可直接发给客服排查">导出联合排障包（电脑+路由器）</button>
-        </div>
+        <details class="onboard-fold overview-ops-fold" id="overviewOpsToolbox">
+          <summary class="onboard-fold-summary">
+            <span>排障工具箱</span>
+            <span class="pill">按需展开</span>
+          </summary>
+          <div class="onboard-fold-body">
+            <div class="quick-actions-row">
+              <button type="button" class="btn" id="btnRunDoctor">一键本机体检</button>
+              <button type="button" class="btn" id="btnQuickFlushDns">刷新 DNS</button>
+              <button type="button" class="btn btn-primary" id="btnOpenAIDrawer">AI 诊断</button>
+            </div>
+            <div class="joint-diag-export-row">
+              <button type="button" class="btn btn-xs btn-joint-export" id="btnCopyDiagSummary" title="复制 ≤12 行脱敏诊断摘要（不含公网 IP 与凭据），可直接发给客服或 WorkBuddy">复制脱敏诊断摘要</button>
+              <button type="button" class="btn btn-xs btn-joint-export" id="btnExportJointDiag" title="导出已脱敏的电脑+路由器联合排障包，可直接发给客服排查">导出联合排障包</button>
+            </div>
+            <div class="joint-diag-export-row">
+              <button type="button" class="btn btn-xs btn-joint-export" id="btnOpenBeginnerWizardOverview" title="随时重新打开新手 3 步极简向导">重新打开新手 3 步向导</button>
+            </div>
+          </div>
+        </details>
+        <!-- 阶段 6：本机 AI 客户端环境一键体检与清理（默认折叠，零噪音） -->
+        <details class="onboard-fold ai-env-audit-fold" id="aiEnvAuditDetails">
+          <summary class="onboard-fold-summary">
+            <span>本机 AI 环境一键体检与清理</span>
+            <span class="pill" id="aiEnvAuditPill">点击扫描</span>
+          </summary>
+          <div class="onboard-fold-body">
+            <div class="onboard-rescue-row">
+              <button type="button" class="btn btn-xs btn-primary" id="btnRunAIEnvAudit">扫描本机 AI 环境</button>
+              <span class="onboard-progress-mini hidden" id="aiEnvProgressMini"></span>
+            </div>
+            <div class="ai-env-audit-summary hidden" id="aiEnvAuditSummary"></div>
+            <div class="ai-env-audit-list" id="aiEnvAuditList"></div>
+            <div class="ai-env-clean-box hidden" id="aiEnvAuditCleanBox">
+              <div class="ai-env-clean-note">仅清理用户级代理环境变量与冲突系统代理（自动备份可还原），绝不删系统关键变量，绝不强杀第三方进程。</div>
+              <label class="ai-env-confirm-label">
+                <input type="checkbox" id="chkAIEnvCleanConfirm">
+                <span>我已核对以上发现项，确认执行安全清理</span>
+              </label>
+              <div class="onboard-rescue-actions">
+                <button type="button" class="btn btn-xs btn-primary" id="btnConfirmAIEnvClean" disabled>确认清理残留代理</button>
+                <button type="button" class="btn btn-xs hidden" id="btnRestoreAIEnvBackup">恢复上次备份</button>
+              </div>
+            </div>
+            <div class="msg-hint" id="aiEnvAuditHint"></div>
+          </div>
+        </details>
         <div class="doctor-result-box hidden" id="doctorResultBox"></div>
         <div class="msg-hint" id="localStatusHint"></div>
       </section>
@@ -386,6 +803,186 @@ const panelBodyHTML = `<body>
             <div class="rl-quick-grid" id="rlQuickServicesList"></div>
           </div>
         </div>
+      </section>
+
+      <!-- 2.15 AI 安全舱（独立原版 Chrome Profile + Fail-Closed 强体检 + 原生时区联动，ADR-061） -->
+      <section class="section-card" id="popoverAIVaultCard">
+        <div class="section-head">
+          <div class="section-head-title">
+            <span class="section-title">AI 安全舱</span>
+            <span class="pill" id="aiVaultStatePill">待检测</span>
+          </div>
+          <div class="section-head-actions">
+            <button type="button" class="btn btn-xs btn-primary" id="btnCreateAIVault" title="创建独立隔离的原版 Chrome 安全舱并生成桌面快捷方式">一键创建</button>
+            <button type="button" class="btn btn-xs" id="btnRefreshAIVault" title="刷新出口画像与安全舱状态">刷新</button>
+          </div>
+        </div>
+        <div class="vault-profile-line" id="aiVaultExitProfileLine" title="由路由器动态下发的固定出口画像与原生 IANA 时区">正在读取路由器出口画像...</div>
+        <div class="vault-tz-line" id="aiVaultTZStateLine">时区状态：常规模式 · 检测中...</div>
+        <div class="vault-dualnic-bar hidden" id="aiVaultDualNicWarn" role="status" aria-live="polite"></div>
+
+        <div class="vault-svc-bar hidden" id="aiVaultExtBar">
+          <span class="vault-svc-tip" id="aiVaultExtTip">安全舱未检测到 AI 浏览器插件，一键备好后 10 秒加载</span>
+          <button type="button" class="btn btn-xs btn-primary" id="btnVaultPrepareExt" title="从官方纯白源下载并校验 SHA-256 解压到本地目录，自动高亮目录并复制 chrome://extensions">一键准备浏览器插件</button>
+        </div>
+
+        <div class="vault-svc-bar hidden" id="aiVaultSvcBar">
+          <span class="vault-svc-tip" id="aiVaultSvcTip">需注册轻量后台服务，实现 0 弹窗原生时区联动</span>
+          <button type="button" class="btn btn-xs btn-primary" id="btnVaultInstallSvc" title="仅首次弹 1 次管理员授权，以后启停安全舱永久 0 弹窗">一键注册服务</button>
+        </div>
+
+        <div class="compact-list" id="aiVaultList">
+          <div class="router-sub">尚未创建安全舱，点击右上角「一键创建」生成桌面专属图标</div>
+        </div>
+
+        <div class="vault-preflight-box hidden" id="aiVaultPreflightBox" role="alert" aria-live="polite">
+          <div class="vault-preflight-head">
+            <span class="vault-preflight-title" id="aiVaultPreflightTitle">启动前强体检未通过</span>
+            <button type="button" class="icon-btn intent-close-btn" id="btnVaultPreflightClose" title="关闭提示" aria-label="关闭提示">×</button>
+          </div>
+          <div class="vault-preflight-list" id="aiVaultPreflightList"></div>
+        </div>
+
+        <details class="vps-onboard-details" id="vpsOnboardDetails">
+          <summary class="vps-onboard-summary" id="vpsOnboardSummary">
+            <span class="vps-onboard-summary-title">一键接入云服务器（VPS）</span>
+            <span class="pill" id="vpsOnboardPill">待开始</span>
+          </summary>
+          <div class="vps-onboard-body">
+            <div class="vps-mode-tabs" role="tablist" aria-label="云服务器向导模式">
+              <button type="button" class="vps-mode-tab" id="btnVPSModeRecommend" role="tab" aria-selected="false">云主机适配（输入服务商）</button>
+              <button type="button" class="vps-mode-tab active" id="btnVPSModeConnect" role="tab" aria-selected="true">一键接入（已有主机）</button>
+            </div>
+
+            <div class="vps-recommend-pane hidden" id="vpsRecommendPane">
+              <div class="vps-rec-toolbar">
+                <button type="button" class="btn btn-xs btn-primary" id="btnVPSDetectISP">3 秒测我家宽带</button>
+                <select class="vps-select" id="vpsISPSelect" aria-label="选择宽带运营商">
+                  <option value="auto">自动识别宽带</option>
+                  <option value="china_telecom">中国电信</option>
+                  <option value="china_unicom">中国联通</option>
+                  <option value="china_mobile">中国移动</option>
+                  <option value="overseas">海外 / 企业专线</option>
+                </select>
+              </div>
+              <div class="vps-rec-scene-row">
+                <span class="vps-label">使用场景</span>
+                <div class="vps-auth-seg vps-scene-seg" role="group" aria-label="线路场景切换">
+                  <button type="button" class="vps-auth-btn active" id="btnVPSLineDirect" data-vps-line="direct">单人直连</button>
+                  <button type="button" class="vps-auth-btn" id="btnVPSLineTransit" data-vps-line="hk_transit">配香港中转</button>
+                </div>
+              </div>
+              <div class="vps-isp-summary" id="vpsISPSummaryBox">
+                <div class="vps-isp-summary-head">
+                  <span class="vps-isp-summary-title" id="vpsISPSummaryTitle">点击上方按钮自动识别宽带运营商</span>
+                  <span class="pill" id="vpsISPSourcePill">云端适配库</span>
+                </div>
+                <div class="vps-isp-advice" id="vpsISPLineAdvice">识别后将按电信 CN2 GIA / 联通 AS9929 / 移动 CMIN2 或香港中转给出客观线路参考。</div>
+              </div>
+              <div class="vps-query-row">
+                <input type="text" class="vps-input vps-query-input" id="vpsProviderQueryInput" placeholder="输入云服务商网址或名称，如 aliyun.com / cloud.tencent.com" autocomplete="off" spellcheck="false">
+                <button type="button" class="btn btn-xs btn-primary vps-query-btn" id="btnVPSMatchProvider">识别适配方案</button>
+              </div>
+              <div class="vps-quick-nav hidden" id="vpsQuickNavBox"></div>
+              <div class="vps-rec-list" id="vpsRecommendList"></div>
+              <div class="vps-rec-footer">
+                <button type="button" class="vps-link-btn" id="btnVPSJumpToConnect">已有主机？切到 60 秒一键接入 →</button>
+              </div>
+            </div>
+
+            <div class="vps-connect-pane" id="vpsConnectPane">
+              <div class="vps-field">
+                <div class="vps-label-row">
+                  <label class="vps-label" for="vpsHostInput">服务器公网 IP</label>
+                  <button type="button" class="vps-mini-action" id="btnVPSPasteParse" title="读取剪贴板中的云主机开通信息，纯本地正则自动提取 IP / 端口 / 用户名 / 密码（零上传）">整段粘贴识别</button>
+                </div>
+                <input type="text" class="vps-input" id="vpsHostInput" placeholder="如 198.51.100.10（可直接粘贴整段开通信息）" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="vps-field" id="vpsPasswordWrap">
+                <label class="vps-label" for="vpsPasswordInput">服务器登录密码（root 密码）</label>
+                <input type="password" class="vps-input" id="vpsPasswordInput" placeholder="输入服务器 root 登录密码" autocomplete="new-password">
+                <div class="vps-field-help">购买时设置的登录密码；忘了可在云控制台点「重置密码」</div>
+              </div>
+              <div class="vps-field hidden" id="vpsPrivateKeyWrap">
+                <label class="vps-label" for="vpsPrivateKeyInput">SSH 私钥（PEM）</label>
+                <textarea class="vps-textarea" id="vpsPrivateKeyInput" rows="3" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" autocomplete="off" spellcheck="false"></textarea>
+              </div>
+              <details class="vps-adv-details" id="vpsAdvancedDetails">
+                <summary class="vps-adv-summary">高级选项（端口 / 私钥 / 备注）</summary>
+                <div class="vps-adv-body">
+                  <div class="vps-form-grid">
+                    <div class="vps-field vps-field-port">
+                      <label class="vps-label" for="vpsPortInput">SSH 端口</label>
+                      <input type="number" class="vps-input" id="vpsPortInput" value="22" placeholder="22" min="1" max="65535" inputmode="numeric">
+                    </div>
+                    <div class="vps-field vps-field-user">
+                      <label class="vps-label" for="vpsUserInput">用户名</label>
+                      <input type="text" class="vps-input" id="vpsUserInput" value="root" placeholder="root" autocomplete="off" spellcheck="false">
+                    </div>
+                  </div>
+                  <div class="vps-form-grid">
+                    <div class="vps-field vps-field-auth">
+                      <span class="vps-label">认证方式</span>
+                      <div class="vps-auth-seg" role="group" aria-label="SSH 认证方式">
+                        <button type="button" class="vps-auth-btn active" id="btnVPSAuthPassword" data-vps-auth="password">密码</button>
+                        <button type="button" class="vps-auth-btn" id="btnVPSAuthKey" data-vps-auth="key">私钥</button>
+                      </div>
+                    </div>
+                    <div class="vps-field vps-field-host">
+                      <label class="vps-label" for="vpsSlotLabelInput">备注名（选填）</label>
+                      <input type="text" class="vps-input" id="vpsSlotLabelInput" placeholder="如 云主机-01" maxlength="40" autocomplete="off">
+                    </div>
+                  </div>
+                  <label class="vps-check-wrap" title="接入完成后自动将本机独占绑定到该专属云服务器出口">
+                    <input type="checkbox" id="vpsBindDeviceCheck" checked>
+                    <span>接入后自动绑定本机</span>
+                  </label>
+                </div>
+              </details>
+              <div class="vps-privacy-note">凭据仅内存使用，不落盘、不上传大模型</div>
+              <div class="vps-action-row vps-action-stack">
+                <button type="button" class="btn btn-sm btn-primary vps-start-btn" id="btnVPSOnboardStart">一键接入云服务器</button>
+                <button type="button" class="vps-link-btn vps-wb-handoff-btn" id="btnVPSWorkBuddyHandoff" title="复制 WorkBuddy 云控制台代操作指令，只需扫码登录阿里云/腾讯云即可由 AI 自动完成">不懂云控制台？交给 WorkBuddy 代操作</button>
+              </div>
+
+              <div class="vps-progress-box hidden" id="vpsProgressBox">
+                <div class="vps-progress-head">
+                  <span class="vps-progress-step" id="vpsProgressStep">步骤 1/4 · 只读验货</span>
+                  <span class="vps-progress-pct" id="vpsProgressPct">0%</span>
+                </div>
+                <div class="vps-progress-track">
+                  <div class="vps-progress-fill" id="vpsProgressFill" style="width:0%"></div>
+                </div>
+                <div class="vps-progress-msg" id="vpsProgressMsg"></div>
+                <details class="vps-logs-details" id="vpsLogsDetails">
+                  <summary class="vps-logs-summary">查看进度日志（已脱敏）</summary>
+                  <pre class="vps-logs-pre" id="vpsLogsPre"></pre>
+                </details>
+              </div>
+
+              <div class="vps-error-box hidden" id="vpsErrorBox" role="alert">
+                <div class="vps-error-msg" id="vpsErrorMsg"></div>
+                <div class="vps-error-actions hidden" id="vpsErrorActionRow">
+                  <button type="button" class="btn btn-xs btn-primary hidden" id="btnVPSGoActivateLicense">前往路由器激活授权 ↗</button>
+                  <button type="button" class="btn btn-xs btn-primary hidden" id="btnVPSForceReinstall">检测到该服务器已部署过出口服务，覆盖重接</button>
+                </div>
+                <div class="vps-diag-row hidden" id="vpsDiagRow">
+                  <span class="vps-diag-badge" id="vpsDiagCode"></span>
+                  <button type="button" class="btn btn-xs" id="btnCopyVPSDiag">复制诊断码</button>
+                </div>
+              </div>
+
+              <div class="vps-success-box hidden" id="vpsSuccessBox" role="status">
+                <div class="vps-success-msg" id="vpsSuccessMsg"></div>
+                <button type="button" class="btn btn-sm btn-primary vps-success-cta" id="btnCreateAndOpenVaultAfterVPS">立即创建并打开 AI 安全舱 →</button>
+              </div>
+
+              <div class="msg-hint" id="vpsOnboardHint"></div>
+            </div>
+          </div>
+        </details>
+
+        <div class="msg-hint" id="aiVaultHint"></div>
       </section>
 
       <!-- 2.2 局域网效率工具（远程桌面 / NAS / 快传，管理员含远程开机） -->
@@ -837,6 +1434,7 @@ const panelBodyHTML = `<body>
             <div class="toggle-label" id="settingsRoleText">当前权限：待配对</div>
             <div class="toggle-desc hidden" id="repairBackupSummary"></div>
           </div>
+          <button type="button" class="btn btn-xs" id="btnOpenBeginnerWizardSettings" title="打开新手 3 步极简引导模式">新手 3 步引导</button>
           <button type="button" class="btn btn-xs hidden" id="btnSettingsRestoreBackup">还原配置备份</button>
         </div>
       </section>
@@ -857,7 +1455,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.9.5 · CairnOS</span>
+        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.12.1 · CairnOS</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

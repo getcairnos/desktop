@@ -515,7 +515,7 @@ func RunMcpStdioBridge(ctx context.Context, in io.Reader, out io.Writer, overrid
 
 		if token == "" {
 			if hasID {
-				errBytes := buildJSONRPCError(rawID, -32001, "尚未配对路由器，请先打开成蹊电脑助手点击「一键连接路由器」完成授权。")
+				errBytes := buildJSONRPCError(rawID, -32001, "尚未配对路由器，请先打开 AI 电脑助手点击「一键连接路由器」完成授权。")
 				_ = writeStdioRPCResponse(out, errBytes, mode)
 			}
 			continue
@@ -577,7 +577,7 @@ func RunMcpStdioBridge(ctx context.Context, in io.Reader, out io.Writer, overrid
 				} else {
 					msgText := fmt.Sprintf("路由器 MCP 返回 HTTP %d", resp.StatusCode)
 					if resp.StatusCode == http.StatusUnauthorized {
-						msgText = "路由器 MCP 凭证已失效（HTTP 401），请在成蹊电脑助手点击「一键连接路由器」重新配对。"
+						msgText = "路由器 MCP 凭证已失效（HTTP 401），请在 AI 电脑助手点击「一键连接路由器」重新配对。"
 					}
 					_ = writeStdioRPCResponse(out, buildJSONRPCError(rawID, -32000, msgText), mode)
 				}

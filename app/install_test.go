@@ -3,6 +3,9 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
+	"image/png"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,18 +13,37 @@ import (
 )
 
 func TestInstallAndUninstallUserLevelIsolated(t *testing.T) {
+	if shortcutDisplayName != "AI 电脑助手.lnk" {
+		t.Fatalf("expected shortcutDisplayName=%q, got %q", "AI 电脑助手.lnk", shortcutDisplayName)
+	}
+	if legacyShortcutDisplayName != "成蹊电脑助手.lnk" {
+		t.Fatalf("expected legacyShortcutDisplayName=%q, got %q", "成蹊电脑助手.lnk", legacyShortcutDisplayName)
+	}
+
 	tmp := t.TempDir()
 	localApp := filepath.Join(tmp, "LocalAppData")
 	installDir := filepath.Join(localApp, installDirLeafName)
 	installExe := filepath.Join(installDir, installExeName)
 	startLnk := filepath.Join(tmp, "StartMenu", shortcutDisplayName)
 	deskLnk := filepath.Join(tmp, "Desktop", shortcutDisplayName)
+	legacyStartLnk := filepath.Join(tmp, "StartMenu", legacyShortcutDisplayName)
+	legacyDeskLnk := filepath.Join(tmp, "Desktop", legacyShortcutDisplayName)
 	srcExe := filepath.Join(tmp, "src-CairnHelper.exe")
 
 	if err := os.WriteFile(srcExe, []byte("MZ-mock-cairn-helper-binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Dir(startLnk), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Dir(deskLnk), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Seed legacy shortcuts to verify install/upgrade cleans them up (no duplicate desktop/start-menu icons).
+	if err := os.WriteFile(legacyStartLnk, []byte("legacy-start-lnk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyDeskLnk, []byte("legacy-desk-lnk"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -30,12 +52,14 @@ func TestInstallAndUninstallUserLevelIsolated(t *testing.T) {
 	origStop := installStopRunningFn
 	origLaunch := installLaunchAfterFn
 	origDel := installSelfDeleteFn
+	origNotify := installNotifyShellIconFn
 	defer func() {
 		installPathsFn = origPaths
 		installRegOpsFn = origReg
 		installStopRunningFn = origStop
 		installLaunchAfterFn = origLaunch
 		installSelfDeleteFn = origDel
+		installNotifyShellIconFn = origNotify
 	}()
 
 	installPathsFn = func() (installPaths, error) {
@@ -56,6 +80,8 @@ func TestInstallAndUninstallUserLevelIsolated(t *testing.T) {
 	var syncedAutoStartExe string
 	var launchedPath string
 	var stoppedCount int
+	var shellNotifyCount int
+	installNotifyShellIconFn = func() { shellNotifyCount++ }
 
 	installRegOpsFn = func() installRegOps {
 		return installRegOps{
@@ -106,8 +132,8 @@ func TestInstallAndUninstallUserLevelIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InstallHelperUserLevel failed: %v", err)
 	}
-	if !regWritten || assocWrittenExe != installExe || launchedPath != installExe || stoppedCount != 1 || syncedAutoStartExe != installExe {
-		t.Fatalf("unexpected install state: regWritten=%v assocWrittenExe=%q launched=%q stopped=%d syncedAutoStartExe=%q", regWritten, assocWrittenExe, launchedPath, stoppedCount, syncedAutoStartExe)
+	if !regWritten || assocWrittenExe != installExe || launchedPath != installExe || stoppedCount != 1 || syncedAutoStartExe != installExe || shellNotifyCount != 1 {
+		t.Fatalf("unexpected install state: regWritten=%v assocWrittenExe=%q launched=%q stopped=%d syncedAutoStartExe=%q shellNotifyCount=%d", regWritten, assocWrittenExe, launchedPath, stoppedCount, syncedAutoStartExe, shellNotifyCount)
 	}
 	for _, mustExist := range []string{installExe, startLnk, deskLnk} {
 		info, err := os.Stat(mustExist)
@@ -115,15 +141,28 @@ func TestInstallAndUninstallUserLevelIsolated(t *testing.T) {
 			t.Fatalf("expected non-empty file %s, err=%v", mustExist, err)
 		}
 	}
+	for _, mustMigrated := range []string{legacyStartLnk, legacyDeskLnk} {
+		if _, err := os.Stat(mustMigrated); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy shortcut %s removed after install/upgrade, err=%v", mustMigrated, err)
+		}
+	}
 
-	// 2. Uninstall removes binary, shortcuts, reg entry, and installDir cleanly.
+	// Re-seed legacy shortcuts to verify uninstall also cleans up legacy leftovers.
+	if err := os.WriteFile(legacyStartLnk, []byte("legacy-start-lnk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyDeskLnk, []byte("legacy-desk-lnk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Uninstall removes binary, shortcuts (current + legacy), reg entry, and installDir cleanly.
 	if err := UninstallHelperUserLevel(UninstallOptions{Quiet: true}); err != nil {
 		t.Fatalf("UninstallHelperUserLevel failed: %v", err)
 	}
 	if !regDeleted || !assocDeleted || !autoStartCleared || stoppedCount != 2 {
 		t.Fatalf("unexpected uninstall state: regDeleted=%v assocDeleted=%v autoStartCleared=%v stopped=%d", regDeleted, assocDeleted, autoStartCleared, stoppedCount)
 	}
-	for _, mustGone := range []string{installDir, startLnk, deskLnk} {
+	for _, mustGone := range []string{installDir, startLnk, deskLnk, legacyStartLnk, legacyDeskLnk} {
 		if _, err := os.Stat(mustGone); !os.IsNotExist(err) {
 			t.Fatalf("expected %s removed after uninstall, err=%v", mustGone, err)
 		}
@@ -389,4 +428,195 @@ func TestSyncInstalledDisplayVersionAt_SelfHeal(t *testing.T) {
 			t.Fatalf("must skip *.test.exe: updated=%v err=%v reads=%d writes=%d", updated, err, reads, writes)
 		}
 	})
+}
+
+func TestEmbeddedVaultICOValid6Layers(t *testing.T) {
+	raw := embeddedVaultICO
+	if len(raw) < 6+6*16 {
+		t.Fatalf("embeddedVaultICO too small: %d bytes", len(raw))
+	}
+	reserved := binary.LittleEndian.Uint16(raw[0:2])
+	typ := binary.LittleEndian.Uint16(raw[2:4])
+	count := binary.LittleEndian.Uint16(raw[4:6])
+	if reserved != 0 || typ != 1 || count != 6 {
+		t.Fatalf("invalid ICO header: reserved=%d type=%d count=%d (want 0, 1, 6)", reserved, typ, count)
+	}
+	wantSizes := []int{16, 32, 48, 64, 128, 256}
+	for i, want := range wantSizes {
+		off := 6 + i*16
+		w := int(raw[off])
+		h := int(raw[off+1])
+		if w == 0 {
+			w = 256
+		}
+		if h == 0 {
+			h = 256
+		}
+		imgSize := binary.LittleEndian.Uint32(raw[off+8 : off+12])
+		imgOff := binary.LittleEndian.Uint32(raw[off+12 : off+16])
+		if w != want || h != want {
+			t.Fatalf("layer %d: got %dx%d, want %dx%d", i, w, h, want, want)
+		}
+		if int(imgOff)+int(imgSize) > len(raw) || imgSize == 0 {
+			t.Fatalf("layer %d: invalid payload range off=%d size=%d total=%d", i, imgOff, imgSize, len(raw))
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw[imgOff : imgOff+imgSize]))
+		if err != nil {
+			t.Fatalf("layer %d (%dpx): invalid embedded PNG: %v", i, want, err)
+		}
+		if cfg.Width != want || cfg.Height != want {
+			t.Fatalf("layer %d: PNG config %dx%d != %dx%d", i, cfg.Width, cfg.Height, want, want)
+		}
+	}
+}
+
+func TestInstallNotifyShellIconCacheOnVaultShortcut(t *testing.T) {
+	origLnk := installCreateLnkFn
+	origNotify := installNotifyShellIconFn
+	defer func() {
+		installCreateLnkFn = origLnk
+		installNotifyShellIconFn = origNotify
+	}()
+
+	var createdLnk string
+	var createdIcon string
+	var notifyCount int
+	installCreateLnkFn = func(lnkPath, targetPath, args, workDir, description, iconPath string) error {
+		createdLnk = lnkPath
+		createdIcon = iconPath
+		return nil
+	}
+	installNotifyShellIconFn = func() {
+		notifyCount++
+	}
+
+	tmp := t.TempDir()
+	lnk := filepath.Join(tmp, "vault.lnk")
+	exe := filepath.Join(tmp, "CairnHelper.exe")
+	wantIcon := filepath.Join(tmp, vaultVersionedIconFileName(AppVersion))
+	if err := CreateVaultDesktopShortcut(lnk, exe, "v-us", "AI 安全舱 · 美西"); err != nil {
+		t.Fatalf("CreateVaultDesktopShortcut failed: %v", err)
+	}
+	if createdLnk != lnk {
+		t.Fatalf("expected shortcut %q, got %q", lnk, createdLnk)
+	}
+	if createdIcon != wantIcon {
+		t.Fatalf("expected vault shortcut icon %q, got %q", wantIcon, createdIcon)
+	}
+	gotBytes, err := os.ReadFile(wantIcon)
+	if err != nil {
+		t.Fatalf("expected materialized %s at %s: %v", vaultVersionedIconFileName(AppVersion), wantIcon, err)
+	}
+	if !bytes.Equal(gotBytes, embeddedVaultICO) {
+		t.Fatalf("materialized versioned vault ico bytes mismatch embeddedVaultICO")
+	}
+	if notifyCount != 1 {
+		t.Fatalf("expected SHChangeNotify hook called once after shortcut creation, got %d", notifyCount)
+	}
+}
+
+func TestVersionedIconsAndVaultShortcutRefreshOnUpgrade(t *testing.T) {
+	tmp := t.TempDir()
+	installDir := filepath.Join(tmp, "CairnHelper")
+	installExe := filepath.Join(installDir, installExeName)
+	startDir := filepath.Join(tmp, "StartMenu")
+	deskDir := filepath.Join(tmp, "Desktop")
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(startDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(deskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(installExe, []byte("MZ-mock"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Seed older versioned icons + legacy shortcuts + existing AI Vault desktop shortcut
+	oldCairnIco := filepath.Join(installDir, "cairn_v1100.ico")
+	oldVaultIco := filepath.Join(installDir, "vault_v1100.ico")
+	if err := os.WriteFile(oldCairnIco, []byte("old-cairn"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldVaultIco, []byte("old-vault"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacyDesk := filepath.Join(deskDir, legacyShortcutDisplayName)
+	if err := os.WriteFile(legacyDesk, []byte("legacy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vaultLnk := filepath.Join(deskDir, "AI 安全舱 · 美西.lnk")
+	if err := os.WriteFile(vaultLnk, []byte("vault-lnk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedLnk := filepath.Join(deskDir, "OtherApp.lnk")
+	if err := os.WriteFile(unrelatedLnk, []byte("other-lnk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origCreate := installCreateLnkFn
+	origUpdateIcon := installUpdateLnkIconFn
+	origNotify := installNotifyShellIconFn
+	defer func() {
+		installCreateLnkFn = origCreate
+		installUpdateLnkIconFn = origUpdateIcon
+		installNotifyShellIconFn = origNotify
+	}()
+
+	createdIcons := map[string]string{}
+	installCreateLnkFn = func(lnkPath, targetPath, args, workDir, description, iconPath string) error {
+		createdIcons[lnkPath] = iconPath
+		return os.WriteFile(lnkPath, []byte("lnk:"+iconPath), 0o644)
+	}
+	updatedVaultIcons := map[string]string{}
+	installUpdateLnkIconFn = func(lnkPath, iconPath string) error {
+		updatedVaultIcons[lnkPath] = iconPath
+		return nil
+	}
+	notifyCalls := 0
+	installNotifyShellIconFn = func() { notifyCalls++ }
+
+	paths := installPaths{
+		InstallDir:      installDir,
+		InstallExe:      installExe,
+		StartMenuLink:   filepath.Join(startDir, shortcutDisplayName),
+		DesktopLink:     filepath.Join(deskDir, shortcutDisplayName),
+		LocalAppDataDir: tmp,
+	}
+
+	refreshed, err := syncInstalledShortcutsAndIconsAt(installExe, AppVersion, paths, false)
+	if err != nil || !refreshed {
+		t.Fatalf("expected syncInstalledShortcutsAndIconsAt to refresh: refreshed=%v err=%v", refreshed, err)
+	}
+	wantCairn := filepath.Join(installDir, cairnVersionedIconFileName(AppVersion))
+	wantVault := filepath.Join(installDir, vaultVersionedIconFileName(AppVersion))
+
+	if createdIcons[paths.DesktopLink] != wantCairn {
+		t.Fatalf("desktop shortcut icon = %q, want %q", createdIcons[paths.DesktopLink], wantCairn)
+	}
+	if updatedVaultIcons[vaultLnk] != wantVault {
+		t.Fatalf("vault shortcut icon = %q, want %q", updatedVaultIcons[vaultLnk], wantVault)
+	}
+	if _, touchedOther := updatedVaultIcons[unrelatedLnk]; touchedOther {
+		t.Fatalf("must not touch unrelated desktop shortcut %s", unrelatedLnk)
+	}
+	if _, err := os.Stat(legacyDesk); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy shortcut %s removed", legacyDesk)
+	}
+	if _, err := os.Stat(oldCairnIco); !os.IsNotExist(err) {
+		t.Fatalf("expected old versioned cairn icon %s cleaned", oldCairnIco)
+	}
+	if _, err := os.Stat(oldVaultIco); !os.IsNotExist(err) {
+		t.Fatalf("expected old versioned vault icon %s cleaned", oldVaultIco)
+	}
+	if notifyCalls != 1 {
+		t.Fatalf("expected SHChangeNotify called once, got %d", notifyCalls)
+	}
+
+	// Second call with force=false should be a no-op since versioned icons exist and legacy links are gone.
+	refreshed2, err := syncInstalledShortcutsAndIconsAt(installExe, AppVersion, paths, false)
+	if err != nil || refreshed2 {
+		t.Fatalf("expected idempotent no-op on second run: refreshed=%v err=%v", refreshed2, err)
+	}
 }

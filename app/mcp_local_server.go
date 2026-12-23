@@ -51,7 +51,12 @@ type localMCPToolCallParams struct {
 // LocalMCPServer exposes D1~D4 desktop primitives and workspace/rollback utilities
 // over standard MCP JSON-RPC 2.0 (both Streamable HTTP /mcp/local and --mcp-local-stdio).
 type LocalMCPServer struct {
-	engine *DesktopPrimitivesEngine
+	engine   *DesktopPrimitivesEngine
+	onboard  *onboardToolDeps
+	offline  *onboardOfflineDeps
+	app         *AppController
+	envAudit    func(ctx context.Context) LocalAIEnvAuditReport
+	diagSummary func(ctx context.Context) OnboardDiagSummaryResult
 }
 
 // NewLocalMCPServer creates a LocalMCPServer backed by the provided DesktopPrimitivesEngine.
@@ -59,11 +64,14 @@ func NewLocalMCPServer(engine *DesktopPrimitivesEngine) *LocalMCPServer {
 	if engine == nil {
 		engine = NewDesktopPrimitivesEngine(nil, nil, nil)
 	}
-	return &LocalMCPServer{engine: engine}
+	return &LocalMCPServer{
+		engine:  engine,
+		onboard: defaultOnboardToolDeps(),
+	}
 }
 
 func (s *LocalMCPServer) listTools() []localMCPToolSpec {
-	return []localMCPToolSpec{
+	tools := []localMCPToolSpec{
 		{
 			Name:        "desktop_fs_table",
 			Description: "在已授权工作区目录内执行文件浏览、检索、读写文本/CSV/JSON、汇总表格、导出标准 .xlsx 与审批删除（自动过端侧脱敏盾与快照护栏）。",
@@ -159,6 +167,7 @@ func (s *LocalMCPServer) listTools() []localMCPToolSpec {
 			},
 		},
 	}
+	return append(tools, onboardMCPToolSpecs()...)
 }
 
 // HandleRPC processes a single JSON-RPC 2.0 request. Returns (resp, hasResp).
@@ -359,6 +368,106 @@ func (s *LocalMCPServer) callTool(ctx context.Context, name string, arguments ma
 		}
 		return map[string]any{"ok": true, "receipt": receipt}, false
 
+	case "onboard_net_inspect":
+		res := s.onboardDepsOrDefault().runNetInspect(ctx, onboardArgBool(arguments, "refresh_dhcp"))
+		return res, !res.OK
+
+	case "onboard_router_fingerprint":
+		res := s.onboardDepsOrDefault().runRouterFingerprint(ctx, onboardArgString(arguments, "gateway_ip"), onboardArgInt(arguments, "port"))
+		return res, !res.OK
+
+	case "onboard_firmware_fetch":
+		res := s.onboardDepsOrDefault().runFirmwareFetch(
+			ctx,
+			onboardArgString(arguments, "device_model"),
+			onboardArgString(arguments, "manifest_url"),
+			onboardArgBool(arguments, "reveal_in_explorer"),
+		)
+		return res, !res.OK
+
+	case "onboard_flash_cudy_stock":
+		res := s.onboardDepsOrDefault().runFlashCudyStock(
+			ctx,
+			onboardArgString(arguments, "gateway_ip"),
+			onboardArgInt(arguments, "port"),
+			onboardArgString(arguments, "device_model"),
+			onboardArgString(arguments, "firmware_path"),
+			onboardArgString(arguments, "password"),
+			onboardArgString(arguments, "manifest_url"),
+		)
+		return res, !res.OK
+
+	case "onboard_flash_watch":
+		res := s.onboardDepsOrDefault().runFlashWatch(
+			ctx,
+			onboardArgString(arguments, "action"),
+			onboardArgString(arguments, "gateway_ip"),
+			onboardArgInt(arguments, "port"),
+			onboardArgBool(arguments, "refresh_dhcp"),
+			onboardArgString(arguments, "tarball_path"),
+			onboardArgString(arguments, "expected_board_match"),
+		)
+		return res, !res.OK
+
+	case "onboard_finalize_mcp":
+		res := s.onboardDepsOrDefault().runFinalizeMcp(
+			ctx,
+			onboardArgString(arguments, "gateway_ip"),
+			onboardArgInt(arguments, "port"),
+			onboardArgString(arguments, "pair_code"),
+			onboardArgInt(arguments, "wait_approval_sec"),
+			onboardArgString(arguments, "server_name"),
+		)
+		return res, !res.OK
+
+	case "onboard_post_setup_check":
+		res := s.onboardDepsOrDefault().runPostSetupCheck(
+			ctx,
+			onboardArgString(arguments, "gateway_ip"),
+			onboardArgInt(arguments, "port"),
+		)
+		return res, !res.OK
+
+	case "onboard_progress":
+		offline := s.offline
+		if offline == nil {
+			offline = defaultOnboardOfflineDeps()
+			if s.onboard != nil {
+				offline.onboard = s.onboard
+			}
+		}
+		env := DefaultPathsEnv()
+		if s.onboard != nil && s.onboard.pathsEnv != nil {
+			env = s.onboard.pathsEnv()
+		}
+		res := CollectOnboardProgressLive(ctx, env, s.app, offline)
+		return res, !res.OK
+
+	case "onboard_env_audit":
+		if s.envAudit != nil {
+			res := s.envAudit(ctx)
+			return res, !res.OK
+		}
+		res := RunLocalAIEnvAudit(ctx, buildLocalAIEnvAuditDeps(s.app))
+		return res, !res.OK
+
+	case "onboard_diag_summary":
+		if s.diagSummary != nil {
+			res := s.diagSummary(ctx)
+			return res, !res.OK
+		}
+		res := BuildOnboardDiagSummary(ctx, buildOnboardDiagSummaryDeps(s.app))
+		return res, !res.OK
+
+	case "onboard_notify_user":
+		res := s.runOnboardNotifyUser(
+			ctx,
+			onboardArgString(arguments, "stage"),
+			onboardArgString(arguments, "title"),
+			onboardArgString(arguments, "message"),
+		)
+		return res, !res.OK
+
 	default:
 		return map[string]any{"ok": false, "error": fmt.Sprintf("unknown tool: %s", name)}, true
 	}
@@ -394,6 +503,7 @@ func (wp *WebPanelServer) handleMCPLocal(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	srv := NewLocalMCPServer(wp.app.desktopPrimitives)
+	srv.app = wp.app
 	srv.ServeHTTP(w, r)
 }
 

@@ -85,6 +85,7 @@ type AIToolInfo struct {
 	CommandPath        string `json:"command_path,omitempty"`
 	ConfigPath         string `json:"config_path,omitempty"`
 	SettingsPath       string `json:"settings_path,omitempty"`
+	SkillsDir          string `json:"skills_dir,omitempty"`
 	CairnMcpConfigured bool   `json:"cairn_mcp_configured,omitempty"`
 }
 
@@ -254,19 +255,20 @@ func ScanAIToolsWithEnv(env PathsEnv) ScanAIToolsReport {
 		},
 	})
 
-	// 9. WorkBuddy / CodeBuddy
+	// 9. WorkBuddy / CodeBuddy: prefer ~/.workbuddy/mcp.json first so ~/.codebuddy/mcp.json never hijacks WorkBuddy
+	workbuddySkillsDir := filepath.Join(env.UserProfile, ".workbuddy", "skills")
 	workbuddyMcpCfg, workbuddyInstalled := resolveCandidateConfig([]configCandidate{
 		{
-			dir:        filepath.Join(env.UserProfile, ".codebuddy"),
-			configPath: filepath.Join(env.UserProfile, ".codebuddy", "mcp.json"),
+			dir:        filepath.Join(env.UserProfile, ".workbuddy"),
+			configPath: filepath.Join(env.UserProfile, ".workbuddy", "mcp.json"),
 		},
 		{
 			dir:        filepath.Join(env.AppData, "WorkBuddy"),
 			configPath: filepath.Join(env.AppData, "WorkBuddy", "mcp.json"),
 		},
 		{
-			dir:        filepath.Join(env.UserProfile, ".workbuddy"),
-			configPath: filepath.Join(env.UserProfile, ".workbuddy", "mcp.json"),
+			dir:        filepath.Join(env.UserProfile, ".codebuddy"),
+			configPath: filepath.Join(env.UserProfile, ".codebuddy", "mcp.json"),
 		},
 	})
 
@@ -334,6 +336,7 @@ func ScanAIToolsWithEnv(env PathsEnv) ScanAIToolsReport {
 			"workbuddy": {
 				Installed:          workbuddyInstalled,
 				ConfigPath:         workbuddyMcpCfg,
+				SkillsDir:          workbuddySkillsDir,
 				CairnMcpConfigured: hasMcpConfigured(workbuddyMcpCfg),
 			},
 			"codex": {

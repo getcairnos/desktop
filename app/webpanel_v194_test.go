@@ -160,11 +160,7 @@ func TestV194RouterOpenAdminRBACAndHashValidation(t *testing.T) {
 	}
 	defer wp.Close()
 
-	client := &http.Client{
-		Transport: &http.Transport{DisableKeepAlives: true},
-	}
-	defer client.CloseIdleConnections()
-
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	postOpen := func(hash string) (*http.Response, map[string]any) {
 		b, _ := json.Marshal(map[string]string{"hash": hash})
 		req, _ := http.NewRequest(http.MethodPost, wp.URL()+"/api/router/open-admin", bytes.NewReader(b))
@@ -309,14 +305,10 @@ func TestV194AIChat429SourceHeader(t *testing.T) {
 	}
 	defer wp.Close()
 
-	client := &http.Client{
-		Transport: &http.Transport{DisableKeepAlives: true},
-	}
-	defer client.CloseIdleConnections()
-
 	req, _ := http.NewRequest(http.MethodPost, wp.URL()+"/api/ai/chat", strings.NewReader(`{"message":"hi","stream":false}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", wp.URL())
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("POST /api/ai/chat failed: %v", err)

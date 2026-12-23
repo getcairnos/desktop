@@ -502,6 +502,30 @@ func TestPairingCacheRoundTripAndIconCreation(t *testing.T) {
 		t.Fatalf("createStatusIcon returned 0")
 	}
 	destroyIcon(h)
+
+	// Verify tray icon composites the official Cairn OS v2 black-gold (A2) brand mark
+	// (gold top bar present) plus bottom-right status badge dot.
+	bgra := renderTrayIconBGRA(16, 185, 129, 5, 150, 105)
+	if len(bgra) != 32*32*4 {
+		t.Fatalf("renderTrayIconBGRA unexpected length %d", len(bgra))
+	}
+	goldPixels := 0
+	for y := 6; y <= 12; y++ {
+		for x := 6; x <= 25; x++ {
+			idx := (y*32 + x) * 4
+			b, g, r, a := bgra[idx], bgra[idx+1], bgra[idx+2], bgra[idx+3]
+			if a > 200 && r > 200 && g > 140 && b < 120 {
+				goldPixels++
+			}
+		}
+	}
+	if goldPixels < 20 {
+		t.Fatalf("expected A2 gold bar pixels in tray icon, got only %d", goldPixels)
+	}
+	dotIdx := (25*32 + 25) * 4
+	if bgra[dotIdx+3] < 240 || bgra[dotIdx+1] < 160 {
+		t.Fatalf("expected green status badge dot at (25,25), got BGRA=%v", bgra[dotIdx:dotIdx+4])
+	}
 }
 
 func TestVSCodeServersTopLevelSafeMergeAndBackup(t *testing.T) {

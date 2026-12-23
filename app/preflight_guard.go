@@ -617,7 +617,7 @@ func (m *PreflightGuardManager) evaluateLocalFallback(ctx context.Context, appNa
 			res.AIEgressOK = false
 			anchor := "家里固定海外住宅出口"
 			if homeProf != nil && homeProf.AnchorExitIP != "" {
-				anchor = fmt.Sprintf("家里固定住宅出口 %s (%s · %s)",
+				anchor = fmt.Sprintf("家里固定出口 %s (%s · %s)",
 					firstNonEmptyStr(homeProf.AnchorSlotName, "专线"),
 					firstNonEmptyStr(homeProf.AnchorCountryCode, "海外"),
 					homeProf.AnchorExitIP)

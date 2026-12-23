@@ -109,7 +109,7 @@ func TestStandaloneAppWindowInvariant(t *testing.T) {
 
 	requiredTokens := []string{
 		"--app=http://127.0.0.1:18618/",
-		"--window-size=436,580",
+		"--window-size=436,640",
 		"--window-position=",
 		"--user-data-dir=" + profileDir,
 		"--no-first-run",
@@ -196,14 +196,14 @@ func TestSanitizePanelProfilePlacement(t *testing.T) {
 }
 
 func TestComputeTargetPanelPixelBounds(t *testing.T) {
-	// 100% DPI (96): 1920x1040 work area -> 436x580 centered at (742, 230)
+	// 100% DPI (96): 1920x1040 work area -> 436x640 centered at (742, 200)
 	x, y, w, h, ok := computeTargetPanelPixelBounds(0, 0, 1920, 1040, 96, PanelWindowWidth, PanelWindowHeight)
-	if !ok || w != 436 || h != 580 || x != 742 || y != 230 {
+	if !ok || w != 436 || h != 640 || x != 742 || y != 200 {
 		t.Fatalf("96 DPI bounds mismatch: got (%d,%d %dx%d ok=%v)", x, y, w, h, ok)
 	}
-	// 150% DPI (144): 2560x1392 work area -> 654x870 centered at (953, 261)
+	// 150% DPI (144): 2560x1392 work area -> 654x960 centered at (953, 216)
 	x2, y2, w2, h2, ok2 := computeTargetPanelPixelBounds(0, 0, 2560, 1392, 144, PanelWindowWidth, PanelWindowHeight)
-	if !ok2 || w2 != 654 || h2 != 870 || x2 != 953 || y2 != 261 {
+	if !ok2 || w2 != 654 || h2 != 960 || x2 != 953 || y2 != 216 {
 		t.Fatalf("144 DPI bounds mismatch: got (%d,%d %dx%d ok=%v)", x2, y2, w2, h2, ok2)
 	}
 }

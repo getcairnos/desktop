@@ -1398,6 +1398,69 @@ func (m *RoamingTunnelManager) closeProxyIdleConnections() {
 	}
 }
 
+// ForceReconnectAfterResume probes an active roaming tunnel after laptop sleep/wake or network change.
+// If the machine is in away roaming mode and the EasyTier tunnel is stale (false-online) or disconnected,
+// it silently tears down stale sockets/process and triggers a clean reconnect.
+func (m *RoamingTunnelManager) ForceReconnectAfterResume(ctx context.Context, currentRoamingState RoamingStatus, profWithSecret *RoamingHomeProfile) (bool, string) {
+	if m == nil {
+		return false, "随身护航模块未初始化"
+	}
+	m.closeProxyIdleConnections()
+
+	m.mu.RLock()
+	autoOn := m.autoEnabled
+	running := m.tunnelRunning
+	connected := m.tunnelConnected
+	fwdPort := m.tunnelForwardPort
+	probeFn := m.probePortFn
+	lastProf := m.lastHomeProfile
+	m.mu.RUnlock()
+
+	if !autoOn {
+		return false, "随身护航未开启，跳过重连"
+	}
+	if currentRoamingState.State == RoamingStateAtHomeLAN {
+		return false, "当前已回到路由器局域网，无需隧道重连"
+	}
+	prof := profWithSecret
+	if prof == nil {
+		prof = lastProf
+	}
+	if prof == nil || prof.EasyTierRoaming == nil || !prof.EasyTierRoaming.Enabled {
+		return false, "未配置随身护航隧道参数"
+	}
+
+	// If tunnel reports running & connected, actively probe to detect sleep/wake false-online state.
+	if running && connected && fwdPort > 0 && probeFn != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		ok, _ := probeFn(probeCtx, fwdPort)
+		cancel()
+		if ok {
+			return false, "随身护航隧道探活正常"
+		}
+	}
+
+	// If an external (non-managed) roaming tunnel is already online, do not tear down or claim reconnect.
+	if !running && currentRoamingState.State == RoamingStateRoamingTunnelHome {
+		return false, "外部漫游隧道在线，无需重连"
+	}
+
+	// Tunnel is either disconnected or false-online: silently restart and reconnect via RoamingExposed transition
+	// so OnRoamingStateChanged invokes ensureEasyTierTunnelStarted instead of treating it as external tunnel.
+	m.stopEasyTierTunnelWithOptions(true)
+	reconnectSt := currentRoamingState
+	reconnectSt.State = RoamingStateRoamingExposed
+	m.OnRoamingStateChanged(reconnectSt, prof)
+
+	m.mu.RLock()
+	restarted := m.tunnelRunning || m.activeMode == RoamingTunnelModeConnecting
+	m.mu.RUnlock()
+	if !restarted {
+		return false, "当前网络条件未满足隧道重连（待网络恢复后自动重试）"
+	}
+	return true, "检测到随身护航隧道假在线/断连，已静默拉起重连"
+}
+
 // StopTunnelForHomeLAN immediately tears down an active EasyTier TUN / child process
 // when RoamingGuardManager detects a physical home-LAN gateway or NIC IP, before
 // probing the router LAN IP, so the TUN's /24 route never hijacks the Ethernet probe.
@@ -1411,6 +1474,19 @@ func (m *RoamingTunnelManager) StopTunnelForHomeLAN() bool {
 	}
 	m.stopEasyTierTunnel()
 	return true
+}
+
+// ResetForRouterSwitch immediately stops any active roaming tunnel and clears cached
+// home-profile state belonging to a previous router so switching or re-pairing never
+// routes the new router's credentials through the old router's EasyTier tunnel.
+func (m *RoamingTunnelManager) ResetForRouterSwitch() {
+	m.stopEasyTierTunnel()
+	m.mu.Lock()
+	m.lastHomeProfile = nil
+	m.routerDataPlaneDownMsg = ""
+	m.relayFallbackAt = time.Time{}
+	m.mu.Unlock()
+	m.notifyStateChanged()
 }
 
 // OnRoamingStateChanged reacts to RoamingGuardManager state evaluations to switch the local unified

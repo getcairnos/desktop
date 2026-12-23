@@ -24,6 +24,7 @@ type ComputeScannerOptions struct {
 	LMStudioBaseURL string
 	CustomEndpoints []CustomLocalAIEndpoint
 	LookPathFn      func(file string) (string, error)
+	VersionFn       func(ctx context.Context, binPath string) string
 	HTTPClient      *http.Client
 	ExtraEnv        map[string]string
 	TargetGOOS      string // Optional override for testing cross-platform search paths; defaults to runtime.GOOS.
@@ -101,19 +102,19 @@ func ScanComputeEnginesWithOptions(ctx context.Context, opts ComputeScannerOptio
 
 	go func() {
 		defer wg.Done()
-		out[0] = probeClaudeCLI(opts)
+		out[0] = probeClaudeCLI(ctx, opts)
 	}()
 	go func() {
 		defer wg.Done()
-		out[1] = probeCodexCLI(opts)
+		out[1] = probeCodexCLI(ctx, opts)
 	}()
 	go func() {
 		defer wg.Done()
-		out[2] = probeGeminiCLI(opts)
+		out[2] = probeGeminiCLI(ctx, opts)
 	}()
 	go func() {
 		defer wg.Done()
-		out[3] = probeCodeBuddyCLI(opts)
+		out[3] = probeCodeBuddyCLI(ctx, opts)
 	}()
 	go func() {
 		defer wg.Done()
@@ -341,7 +342,37 @@ func nonEmptyJSONFile(path string) bool {
 	return len(trimmed) > 2 && string(trimmed) != "{}"
 }
 
-func probeClaudeCLI(opts ComputeScannerOptions) ComputeEngineInfo {
+func defaultProbeCLIVersion(ctx context.Context, binPath string) string {
+	p := strings.TrimSpace(binPath)
+	if p == "" {
+		return ""
+	}
+	vCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(vCtx, p, "--version")
+	ConfigureSubprocess(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	line := SummarizeSingleLine(string(StripUTF8BOM(out)), 64)
+	if line == "-" {
+		return ""
+	}
+	return line
+}
+
+func probeCLIVersionWithOpts(ctx context.Context, binPath string, opts ComputeScannerOptions) string {
+	if strings.TrimSpace(binPath) == "" {
+		return ""
+	}
+	if opts.VersionFn != nil {
+		return strings.TrimSpace(opts.VersionFn(ctx, binPath))
+	}
+	return defaultProbeCLIVersion(ctx, binPath)
+}
+
+func probeClaudeCLI(ctx context.Context, opts ComputeScannerOptions) ComputeEngineInfo {
 	env := opts.Env
 	exclude := "anthropicclaude"
 	binPath := ResolveCLIBinaryPathWithOptions("claude", opts, exclude)
@@ -357,6 +388,7 @@ func probeClaudeCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 		installCmd = "irm https://claude.ai/install.ps1 | iex"
 	}
 
+	version := probeCLIVersionWithOpts(ctx, binPath, opts)
 	info := ComputeEngineInfo{
 		ID:             "claude-cli",
 		Label:          "Claude Code (官方 CLI)",
@@ -368,6 +400,7 @@ func probeClaudeCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 		Ready:          binPath != "" && authReady,
 		CommandPath:    binPath,
 		BinaryPath:     binPath,
+		Version:        version,
 		InstallCmd:     installCmd,
 		LoginCmd:       "claude",
 	}
@@ -382,7 +415,7 @@ func probeClaudeCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 	return info
 }
 
-func probeCodexCLI(opts ComputeScannerOptions) ComputeEngineInfo {
+func probeCodexCLI(ctx context.Context, opts ComputeScannerOptions) ComputeEngineInfo {
 	env := opts.Env
 	binPath := ResolveCLIBinaryPathWithOptions("codex", opts, "")
 	authFile := filepath.Join(env.UserProfile, ".codex", "auth.json")
@@ -399,6 +432,7 @@ func probeCodexCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 		Ready:          binPath != "" && authReady,
 		CommandPath:    binPath,
 		BinaryPath:     binPath,
+		Version:        probeCLIVersionWithOpts(ctx, binPath, opts),
 		InstallCmd:     "npm i -g @openai/codex",
 		LoginCmd:       "codex",
 	}
@@ -413,7 +447,7 @@ func probeCodexCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 	return info
 }
 
-func probeGeminiCLI(opts ComputeScannerOptions) ComputeEngineInfo {
+func probeGeminiCLI(ctx context.Context, opts ComputeScannerOptions) ComputeEngineInfo {
 	env := opts.Env
 	binPath := ResolveCLIBinaryPathWithOptions("gemini", opts, "")
 	oauthFile := filepath.Join(env.UserProfile, ".gemini", "oauth_creds.json")
@@ -434,6 +468,7 @@ func probeGeminiCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 		Ready:          binPath != "" && authReady,
 		CommandPath:    binPath,
 		BinaryPath:     binPath,
+		Version:        probeCLIVersionWithOpts(ctx, binPath, opts),
 		InstallCmd:     "npm i -g @google/gemini-cli",
 		LoginCmd:       "gemini",
 	}
@@ -448,7 +483,7 @@ func probeGeminiCLI(opts ComputeScannerOptions) ComputeEngineInfo {
 	return info
 }
 
-func probeCodeBuddyCLI(opts ComputeScannerOptions) ComputeEngineInfo {
+func probeCodeBuddyCLI(ctx context.Context, opts ComputeScannerOptions) ComputeEngineInfo {
 	env := opts.Env
 	binPath := ResolveCLIBinaryPathWithOptions("codebuddy", opts, "")
 	if binPath == "" {

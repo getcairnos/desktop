@@ -1001,6 +1001,29 @@ func (m *RoamingGuardManager) SetHomeProfile(prof RoamingHomeProfile) error {
 	return nil
 }
 
+// ClearHomeProfile removes any cached home router profile from memory and disk (roaming_profile.json)
+// so switching or re-pairing to a different router never inherits stale GatewayMAC / GatewayID / EasyTier config.
+func (m *RoamingGuardManager) ClearHomeProfile() error {
+	m.mu.Lock()
+	cachePath := strings.TrimSpace(m.cachePath)
+	m.homeProfile = nil
+	m.lastStatus.HomeProfile = nil
+	m.lastStatus.LANVerified = false
+	m.lastStatus.LANMismatchReason = ""
+	m.notifiedExposed = false
+	m.mu.Unlock()
+
+	if cachePath != "" {
+		roamingProfileFileMu.Lock()
+		err := os.Remove(cachePath)
+		roamingProfileFileMu.Unlock()
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 // RebindHomeProfile re-fetches /api/ai-butler/roaming-profile from the currently connected Cairn router,
 // replaces the bound home_profile (including gateway_id and gateway_mac), and persists it to disk.
 func (m *RoamingGuardManager) RebindHomeProfile(ctx context.Context) error {

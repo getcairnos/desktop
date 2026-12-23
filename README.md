@@ -15,7 +15,7 @@
 - **异地组网漫游协同**：配合 CairnOS 路由器实现离家/出差时的内网安全漫游与远程桌面体检。
 - **轻量托盘与本机控制面板**：常驻 Windows 系统托盘，内置仅监听 `127.0.0.1` 的本地 Web 控制面板，支持一键开机自启与完整卸载。
 
-### 快速使用（Windows 64 位，当前版本 `v1.12.0`）
+### 快速使用（Windows 64 位，当前版本 `v1.12.1`）
 
 1. 前往 [Releases](https://github.com/getcairnos/desktop/releases) 页面下载最新版本：
    - **单文件安装器（推荐，无需管理员权限）**：`CairnHelper-Setup-v*-windows-amd64.exe`（或压缩包 `CairnHelper-Setup-v*-windows-amd64.zip`）；
@@ -68,7 +68,7 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 - **Remote LAN Roaming Companion**: Works alongside CairnOS routers for secure remote LAN access and one-click RDP connectivity checks.
 - **Lightweight Tray & Local-Only Web UI**: Runs quietly in the Windows system tray with a local web panel bound strictly to `127.0.0.1`, supporting optional autostart and clean uninstallation.
 
-### Quick Start (Windows x86_64 — Current Release `v1.12.0`)
+### Quick Start (Windows x86_64 — Current Release `v1.12.1`)
 
 1. Download the latest release from [GitHub Releases](https://github.com/getcairnos/desktop/releases):
    - **Single-File Installer (recommended, zero-UAC)**: `CairnHelper-Setup-v*-windows-amd64.exe` (or archived as `CairnHelper-Setup-v*-windows-amd64.zip`).

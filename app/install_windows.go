@@ -3,6 +3,7 @@
 package main
 
 import (
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -16,15 +17,19 @@ import (
 	"unsafe"
 )
 
+//go:embed assets/cairn.ico
+var embeddedCairnICO []byte
+
 const (
 	uninstallRegSubkey      = `Software\Microsoft\Windows\CurrentVersion\Uninstall\CairnHelper`
 	cairnExtRegSubkey       = `Software\Classes\.cairn`
 	cairnProgID             = "CairnHelper.ConnectFile"
 	cairnProgIDRegSubkey    = `Software\Classes\CairnHelper.ConnectFile`
 	cairnRoamProtoRegSubkey = `Software\Classes\cairn-roam`
-	installDirLeafName      = "CairnHelper"
-	installExeName          = "CairnHelper.exe"
-	shortcutDisplayName     = "成蹊电脑助手.lnk"
+	installDirLeafName        = "CairnHelper"
+	installExeName            = "CairnHelper.exe"
+	shortcutDisplayName       = "AI 电脑助手.lnk"
+	legacyShortcutDisplayName = "成蹊电脑助手.lnk"
 )
 
 var companionRuntimeFiles = []string{
@@ -45,6 +50,13 @@ var (
 	procCreateToolhelp32SnapshotInstall = modKernel32.NewProc("CreateToolhelp32Snapshot")
 	procProcess32FirstWInstall          = modKernel32.NewProc("Process32FirstW")
 	procProcess32NextWInstall           = modKernel32.NewProc("Process32NextW")
+
+	procSHChangeNotify = modShell32.NewProc("SHChangeNotify")
+)
+
+const (
+	shcneAssocChanged = 0x08000000
+	shcnfIDList       = 0x0000
 )
 
 type installProcessEntry32W struct {
@@ -119,10 +131,11 @@ func forceKillPIDsHidden(pids []uint32) {
 
 // InstallOptions controls --install behavior.
 type InstallOptions struct {
-	SourceExePath   string
-	DesktopShortcut bool
-	LaunchAfter     bool
-	FromSetup       bool
+	SourceExePath          string
+	DesktopShortcut        bool
+	LaunchAfter            bool
+	FromSetup              bool
+	AutoBootstrapWorkBuddy bool
 }
 
 // UninstallOptions controls --uninstall behavior.
@@ -156,8 +169,131 @@ var (
 	installStopRunningFn  = stopRunningHelperGracefully
 	installLaunchAfterFn  = launchInstalledHelper
 	installSelfDeleteFn   = scheduleSelfDeleteInstallDir
-	installCreateLnkFn    = createWindowsShortcut
+	installCreateLnkFn          = createWindowsShortcut
+	installUpdateLnkIconFn      = updateWindowsShortcutIcon
+	installBootstrapWorkBuddyFn = maybeAutoBootstrapWorkBuddyOnInstall
+	installNotifyShellIconFn    = defaultNotifyShellIconCacheChanged
 )
+
+func versionIconTag(version string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(version) {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			b.WriteRune(r)
+		}
+	}
+	s := strings.ToLower(b.String())
+	if s == "" {
+		return "v1"
+	}
+	if !strings.HasPrefix(s, "v") {
+		return "v" + s
+	}
+	return s
+}
+
+func cairnVersionedIconFileName(version string) string {
+	return fmt.Sprintf("cairn_%s.ico", versionIconTag(version))
+}
+
+func vaultVersionedIconFileName(version string) string {
+	return fmt.Sprintf("vault_%s.ico", versionIconTag(version))
+}
+
+// ensureVersionedIconFile atomically writes <dir>/<prefix>_<verTag>.ico so Windows Explorer
+// never serves stale iconcache_48.db thumbnails across upgrades, and removes older <prefix>_v*.ico files.
+func ensureVersionedIconFile(dir, prefix, version string, data []byte) (string, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "." || len(data) == 0 {
+		return "", errors.New("版本化图标目录或数据为空")
+	}
+	fileName := fmt.Sprintf("%s_%s.ico", prefix, versionIconTag(version))
+	dstPath := filepath.Join(dir, fileName)
+	if err := writeVaultIconAtomic(dstPath, data); err != nil {
+		return "", err
+	}
+	// Best-effort cleanup of older versioned icon files (e.g. cairn_v1100.ico).
+	if entries, err := os.ReadDir(dir); err == nil {
+		wantLower := strings.ToLower(fileName)
+		oldPrefix := strings.ToLower(prefix) + "_v"
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			nLow := strings.ToLower(entry.Name())
+			if strings.HasPrefix(nLow, oldPrefix) && strings.HasSuffix(nLow, ".ico") && nLow != wantLower {
+				_ = os.Remove(filepath.Join(dir, entry.Name()))
+			}
+		}
+	}
+	return dstPath, nil
+}
+
+func refreshVaultDesktopShortcutIcons(desktopDir, vaultIconPath string) int {
+	desktopDir = strings.TrimSpace(desktopDir)
+	vaultIconPath = strings.TrimSpace(vaultIconPath)
+	if desktopDir == "" || vaultIconPath == "" || installUpdateLnkIconFn == nil {
+		return 0
+	}
+	entries, err := os.ReadDir(desktopDir)
+	if err != nil {
+		return 0
+	}
+	updated := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "AI 安全舱 · ") || !strings.HasSuffix(strings.ToLower(name), ".lnk") {
+			continue
+		}
+		lnkPath := filepath.Join(desktopDir, name)
+		if err := installUpdateLnkIconFn(lnkPath, vaultIconPath); err == nil {
+			updated++
+		}
+	}
+	return updated
+}
+
+func defaultNotifyShellIconCacheChanged() {
+	_, _, _ = procSHChangeNotify.Call(
+		uintptr(shcneAssocChanged),
+		uintptr(shcnfIDList),
+		0,
+		0,
+	)
+}
+
+func notifyShellIconCacheChanged() {
+	if installNotifyShellIconFn != nil {
+		installNotifyShellIconFn()
+	}
+}
+
+// maybeAutoBootstrapWorkBuddyOnInstall silently configures cairn-desktop MCP and cairn-onboard Skill
+// only when WorkBuddy itself (~/.workbuddy or %APPDATA%\WorkBuddy) is already installed on this machine,
+// avoiding stray ~/.workbuddy directory creation for CodeBuddy-only or non-WorkBuddy users.
+func maybeAutoBootstrapWorkBuddyOnInstall(installExe string) {
+	env := DefaultPathsEnv()
+	hasWorkBuddyDir := (strings.TrimSpace(env.UserProfile) != "" && dirExists(filepath.Join(env.UserProfile, ".workbuddy"))) ||
+		(strings.TrimSpace(env.AppData) != "" && dirExists(filepath.Join(env.AppData, "WorkBuddy")))
+	if !hasWorkBuddyDir {
+		return
+	}
+	_, _ = BootstrapWorkBuddyOnboardingWithEnv(env, installExe)
+}
+
+func legacyShortcutPathFor(currentLink string) string {
+	if strings.TrimSpace(currentLink) == "" {
+		return ""
+	}
+	legacy := filepath.Join(filepath.Dir(currentLink), legacyShortcutDisplayName)
+	if strings.EqualFold(filepath.Clean(legacy), filepath.Clean(currentLink)) {
+		return ""
+	}
+	return legacy
+}
 
 func defaultInstallPaths() (installPaths, error) {
 	localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
@@ -616,14 +752,33 @@ func InstallHelperUserLevel(opts InstallOptions) error {
 		}
 	}
 
+	cairnIconPath := paths.InstallExe
+	if vCairn, iErr := ensureVersionedIconFile(paths.InstallDir, "cairn", AppVersion, embeddedCairnICO); iErr == nil && vCairn != "" {
+		cairnIconPath = vCairn
+	}
+	vaultIconPath := ""
+	if vVault, iErr := ensureVersionedIconFile(paths.InstallDir, "vault", AppVersion, embeddedVaultICO); iErr == nil && vVault != "" {
+		vaultIconPath = vVault
+	}
+
 	if paths.StartMenuLink != "" {
 		_ = os.MkdirAll(filepath.Dir(paths.StartMenuLink), 0o755)
-		if err := installCreateLnkFn(paths.StartMenuLink, paths.InstallExe, "", paths.InstallDir, AppNameCN, paths.InstallExe); err != nil {
+		if err := installCreateLnkFn(paths.StartMenuLink, paths.InstallExe, "", paths.InstallDir, AppNameCN, cairnIconPath); err != nil {
 			return fmt.Errorf("创建开始菜单快捷方式失败：%w", err)
+		}
+		if legacy := legacyShortcutPathFor(paths.StartMenuLink); legacy != "" {
+			_ = os.Remove(legacy)
 		}
 	}
 	if opts.DesktopShortcut && paths.DesktopLink != "" {
-		_ = installCreateLnkFn(paths.DesktopLink, paths.InstallExe, "", paths.InstallDir, AppNameCN, paths.InstallExe)
+		if err := installCreateLnkFn(paths.DesktopLink, paths.InstallExe, "", paths.InstallDir, AppNameCN, cairnIconPath); err == nil {
+			if legacy := legacyShortcutPathFor(paths.DesktopLink); legacy != "" {
+				_ = os.Remove(legacy)
+			}
+		}
+	}
+	if paths.DesktopLink != "" && vaultIconPath != "" {
+		refreshVaultDesktopShortcutIcons(filepath.Dir(paths.DesktopLink), vaultIconPath)
 	}
 
 	regOps := installRegOpsFn()
@@ -645,6 +800,14 @@ func InstallHelperUserLevel(opts InstallOptions) error {
 	// refresh it to `"<InstallExe>" --silent` without forcing autostart on for opt-out users.
 	if regOps.SyncAutoStart != nil {
 		_, _ = regOps.SyncAutoStart(paths.InstallExe)
+	}
+
+	// Notify Windows Explorer to refresh exe/shortcut icon cache after install/upgrade.
+	notifyShellIconCacheChanged()
+
+	// Zero-disturbance WorkBuddy auto-bootstrap during setup: only when WorkBuddy is already installed.
+	if opts.FromSetup && opts.AutoBootstrapWorkBuddy && installBootstrapWorkBuddyFn != nil {
+		installBootstrapWorkBuddyFn(paths.InstallExe)
 	}
 
 	if opts.LaunchAfter {
@@ -682,12 +845,18 @@ func UninstallHelperUserLevel(opts UninstallOptions) error {
 		}
 	}
 
-	// 3. Remove Start Menu and Desktop shortcuts.
+	// 3. Remove Start Menu and Desktop shortcuts (including legacy shortcut name).
 	if paths.StartMenuLink != "" {
 		_ = os.Remove(paths.StartMenuLink)
+		if legacy := legacyShortcutPathFor(paths.StartMenuLink); legacy != "" {
+			_ = os.Remove(legacy)
+		}
 	}
 	if paths.DesktopLink != "" {
 		_ = os.Remove(paths.DesktopLink)
+		if legacy := legacyShortcutPathFor(paths.DesktopLink); legacy != "" {
+			_ = os.Remove(legacy)
+		}
 	}
 
 	if opts.SkipDelete {
@@ -767,6 +936,83 @@ func SyncInstalledDisplayVersionIfPresent() (bool, error) {
 		return false, err
 	}
 	return syncInstalledDisplayVersionAt(exePath, AppVersion, defaultUninstallVersionRegIO())
+}
+
+// syncInstalledShortcutsAndIconsAt materializes versioned .ico files, cleans legacy shortcuts,
+// recreates AI 电脑助手.lnk with the versioned black-gold icon, refreshes existing AI 安全舱 · *.lnk
+// shortcuts to the versioned emerald vault icon, and notifies Explorer to rebuild icon thumbnails.
+func syncInstalledShortcutsAndIconsAt(currentExe, appVersion string, paths installPaths, force bool) (bool, error) {
+	currentExe = strings.TrimSpace(currentExe)
+	appVersion = strings.TrimSpace(appVersion)
+	if currentExe == "" || appVersion == "" || isGoTestExecutable(currentExe) {
+		return false, nil
+	}
+	if !strings.EqualFold(filepath.Clean(filepath.Dir(currentExe)), filepath.Clean(paths.InstallDir)) {
+		return false, nil
+	}
+
+	cairnWant := filepath.Join(paths.InstallDir, cairnVersionedIconFileName(appVersion))
+	vaultWant := filepath.Join(paths.InstallDir, vaultVersionedIconFileName(appVersion))
+	legacyStart := legacyShortcutPathFor(paths.StartMenuLink)
+	legacyDesk := legacyShortcutPathFor(paths.DesktopLink)
+
+	_, cairnErr := os.Stat(cairnWant)
+	_, vaultErr := os.Stat(vaultWant)
+	hasLegacyStart := legacyStart != "" && fileExists(legacyStart)
+	hasLegacyDesk := legacyDesk != "" && fileExists(legacyDesk)
+
+	if !force && cairnErr == nil && vaultErr == nil && !hasLegacyStart && !hasLegacyDesk {
+		return false, nil
+	}
+
+	cairnIconPath := paths.InstallExe
+	if vCairn, err := ensureVersionedIconFile(paths.InstallDir, "cairn", appVersion, embeddedCairnICO); err == nil && vCairn != "" {
+		cairnIconPath = vCairn
+	}
+	vaultIconPath := ""
+	if vVault, err := ensureVersionedIconFile(paths.InstallDir, "vault", appVersion, embeddedVaultICO); err == nil && vVault != "" {
+		vaultIconPath = vVault
+	}
+
+	if paths.StartMenuLink != "" && (fileExists(paths.StartMenuLink) || hasLegacyStart) {
+		_ = os.MkdirAll(filepath.Dir(paths.StartMenuLink), 0o755)
+		if err := installCreateLnkFn(paths.StartMenuLink, paths.InstallExe, "", paths.InstallDir, AppNameCN, cairnIconPath); err == nil && hasLegacyStart {
+			_ = os.Remove(legacyStart)
+		}
+	}
+	if paths.DesktopLink != "" && (fileExists(paths.DesktopLink) || hasLegacyDesk) {
+		if err := installCreateLnkFn(paths.DesktopLink, paths.InstallExe, "", paths.InstallDir, AppNameCN, cairnIconPath); err == nil && hasLegacyDesk {
+			_ = os.Remove(legacyDesk)
+		}
+	}
+	if paths.DesktopLink != "" && vaultIconPath != "" {
+		refreshVaultDesktopShortcutIcons(filepath.Dir(paths.DesktopLink), vaultIconPath)
+	}
+	notifyShellIconCacheChanged()
+	return true, nil
+}
+
+// SyncInstalledShortcutsAndIconsIfPresent ensures versioned .ico files and refreshed shortcuts
+// are applied after in-place self-updates when running from %LOCALAPPDATA%\CairnHelper.
+func SyncInstalledShortcutsAndIconsIfPresent() (bool, error) {
+	exePath, err := os.Executable()
+	if err != nil {
+		return false, err
+	}
+	paths, err := installPathsFn()
+	if err != nil {
+		return false, err
+	}
+	return syncInstalledShortcutsAndIconsAt(exePath, AppVersion, paths, false)
+}
+
+func refreshInstalledShortcutsAfterSelfUpdate(exePath string) {
+	if paths, err := installPathsFn(); err == nil {
+		if refreshed, _ := syncInstalledShortcutsAndIconsAt(exePath, AppVersion, paths, true); refreshed {
+			return
+		}
+	}
+	notifyShellIconCacheChanged()
 }
 
 // --- Pure Go COM IShellLinkW + IPersistFile shortcut creator (zero PowerShell) ---
@@ -867,6 +1113,96 @@ func createWindowsShortcut(lnkPath, targetPath, args, workDir, description, icon
 		uintptr(unsafe.Pointer(pf)),
 		uintptr(unsafe.Pointer(lnkPtr)),
 		1, // fRemember = TRUE
+	)
+	if rSave != 0 {
+		return fmt.Errorf("IPersistFile::Save failed: 0x%x", rSave)
+	}
+	return nil
+}
+
+// updateWindowsShortcutIcon loads an existing .lnk via COM IPersistFile::Load, updates its
+// IconLocation to iconPath,0 via IShellLinkW::SetIconLocation, and saves in-place while
+// preserving target, arguments, working directory, and description.
+func updateWindowsShortcutIcon(lnkPath, iconPath string) error {
+	if strings.TrimSpace(lnkPath) == "" || strings.TrimSpace(iconPath) == "" {
+		return errors.New("快捷方式或图标路径为空")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	hr, _, _ := procCoInitializeEx.Call(0, 2) // COINIT_APARTMENTTHREADED
+	if hr == 0 || hr == 1 {
+		defer procCoUninitialize.Call()
+	}
+
+	var sl *comObject
+	hr, _, _ = procCoCreateInstance.Call(
+		uintptr(unsafe.Pointer(&clsidShellLink)),
+		0,
+		1, // CLSCTX_INPROC_SERVER
+		uintptr(unsafe.Pointer(&iidIShellLinkW)),
+		uintptr(unsafe.Pointer(&sl)),
+	)
+	if hr != 0 || sl == nil {
+		return fmt.Errorf("CoCreateInstance(IShellLinkW) failed: 0x%x", hr)
+	}
+	defer syscall.SyscallN(comVtblMethod(sl, 2), uintptr(unsafe.Pointer(sl)))
+
+	var pf *comObject
+	rQI, _, _ := syscall.SyscallN(
+		comVtblMethod(sl, 0),
+		uintptr(unsafe.Pointer(sl)),
+		uintptr(unsafe.Pointer(&iidIPersistFile)),
+		uintptr(unsafe.Pointer(&pf)),
+	)
+	if rQI != 0 || pf == nil {
+		return fmt.Errorf("QueryInterface(IPersistFile) failed: 0x%x", rQI)
+	}
+	defer syscall.SyscallN(comVtblMethod(pf, 2), uintptr(unsafe.Pointer(pf)))
+
+	lnkPtr, err := syscall.UTF16PtrFromString(lnkPath)
+	if err != nil {
+		return err
+	}
+	// IPersistFile::Load is vtable index 5; STGM_READWRITE = 0x00000002.
+	rLoad, _, _ := syscall.SyscallN(
+		comVtblMethod(pf, 5),
+		uintptr(unsafe.Pointer(pf)),
+		uintptr(unsafe.Pointer(lnkPtr)),
+		0x00000002,
+	)
+	if rLoad != 0 {
+		// Fallback to STGM_READ = 0 if exclusive RW open fails.
+		rLoad, _, _ = syscall.SyscallN(
+			comVtblMethod(pf, 5),
+			uintptr(unsafe.Pointer(pf)),
+			uintptr(unsafe.Pointer(lnkPtr)),
+			0,
+		)
+		if rLoad != 0 {
+			return fmt.Errorf("IPersistFile::Load failed: 0x%x", rLoad)
+		}
+	}
+
+	iconPtr, err := syscall.UTF16PtrFromString(iconPath)
+	if err != nil {
+		return err
+	}
+	rIcon, _, _ := syscall.SyscallN(
+		comVtblMethod(sl, 17),
+		uintptr(unsafe.Pointer(sl)),
+		uintptr(unsafe.Pointer(iconPtr)),
+		0,
+	)
+	if rIcon != 0 {
+		return fmt.Errorf("IShellLinkW::SetIconLocation failed: 0x%x", rIcon)
+	}
+
+	rSave, _, _ := syscall.SyscallN(
+		comVtblMethod(pf, 6),
+		uintptr(unsafe.Pointer(pf)),
+		uintptr(unsafe.Pointer(lnkPtr)),
+		1,
 	)
 	if rSave != 0 {
 		return fmt.Errorf("IPersistFile::Save failed: 0x%x", rSave)

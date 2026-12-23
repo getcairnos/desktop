@@ -18,7 +18,7 @@ import (
 )
 
 var (
-	Version = "1.8.9"
+	Version = "1.9.12"
 	Commit  = "dev"
 )
 
@@ -88,6 +88,7 @@ func cmdInit(args []string, stdout io.Writer) error {
 	port := fs.Int("port", computecore.DefaultHeadlessGatewayPort, "本地 OpenAI 兼容网关端口")
 	shareScope := fs.String("share-scope", computecore.ComputeShareScopeTeamShared, "共享范围（team_shared | self_only）")
 	disableGW := fs.Bool("no-gateway", false, "仅启用出站长轮询，不监听入站 OpenAI 网关端口")
+	warmup7d := fs.Bool("warmup-7d", false, "开启新号前 7 天温和养号软上限（claude-cli 默认 40 次/天、10 次/小时）")
 	cfgPathFlag := fs.String("config", "", "配置文件路径")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -158,6 +159,9 @@ func cmdInit(args []string, stdout io.Writer) error {
 		DisableGateway:       *disableGW,
 		HeartbeatIntervalSec: 20,
 	}
+	if *warmup7d {
+		cfg.WarmupQuota = computecore.Warmup7DayPresetConfig()
+	}
 
 	cfgPath := resolveConfigPath(*cfgPathFlag)
 	if err := saveConfig(cfgPath, cfg); err != nil {
@@ -192,6 +196,7 @@ type AgentRunner struct {
 	logMu      sync.Mutex
 	engines    []computecore.ComputeEngineInfo
 	gateway    *computecore.GatewayServer
+	updater    *computecore.CLIUpdater
 	multiIPMgr *computecore.MultiIPBindManager
 }
 
@@ -275,9 +280,14 @@ func (a *AgentRunner) buildHeartbeatPayload(engines []computecore.ComputeEngineI
 	}
 	a.mu.Lock()
 	mgr := a.multiIPMgr
+	upd := a.updater
 	a.mu.Unlock()
 	if mgr != nil {
 		p.MultiIPBinds = mgr.Summaries()
+	}
+	if upd != nil {
+		st := upd.Snapshot()
+		p.CLIAutoUpdate = &st
 	}
 	return p
 }
@@ -347,6 +357,10 @@ func (a *AgentRunner) Run(ctx context.Context, reloadCh <-chan os.Signal) error 
 					return gErr
 				}
 			}
+			queueWait := computecore.DefaultGatewayQueueWaitTimeout
+			if a.Config.QueueWaitTimeoutSec > 0 {
+				queueWait = time.Duration(a.Config.QueueWaitTimeoutSec) * time.Second
+			}
 			a.gateway = computecore.NewGatewayServer(a.snapshotEngines, nil)
 			if err := a.gateway.ApplyConfig(computecore.GatewayConfig{
 				Enabled:            true,
@@ -358,7 +372,8 @@ func (a *AgentRunner) Run(ctx context.Context, reloadCh <-chan os.Signal) error 
 				StrictPrivateBind:  true, // Fail-Closed private bind lock
 				SessionCache:       true,
 				MaxConcurrent:      computecore.DefaultGatewayMaxConcurrent,
-				QueueWaitTimeout:   computecore.DefaultGatewayQueueWaitTimeout,
+				QueueWaitTimeout:   queueWait,
+				WarmupQuota:        a.Config.WarmupQuota,
 			}); err != nil {
 				stopMultiIPMgr()
 				return fmt.Errorf("启动私网算力网关失败: %w", err)
@@ -386,6 +401,18 @@ func (a *AgentRunner) Run(ctx context.Context, reloadCh <-chan os.Signal) error 
 		}
 	}
 
+	// Initialize lightweight idle-window CLI auto-updater (1C1G safe + zero-token smoke + auto-rollback).
+	lockFn := func() (func(), bool) {
+		if a.gateway != nil {
+			return a.gateway.TryAcquireMaintenanceLock()
+		}
+		return func() {}, true
+	}
+	upd := computecore.NewCLIUpdater(a.Config.CLIAutoUpdate, lockFn)
+	a.mu.Lock()
+	a.updater = upd
+	a.mu.Unlock()
+
 	// Send initial heartbeat immediately.
 	sendHB(false)
 
@@ -407,9 +434,31 @@ func (a *AgentRunner) Run(ctx context.Context, reloadCh <-chan os.Signal) error 
 			case <-ctx.Done():
 				return
 			case <-reloadCh:
-				a.logOutf("[INFO] 收到 SIGHUP，热重载扫描本地 CLI 引擎...\n")
+				a.logOutf("[INFO] 收到 SIGHUP，热重载扫描本地 CLI 引擎并重置人工恢复熔断...\n")
+				if a.gateway != nil {
+					a.gateway.ClearEngineHardCircuit("")
+				}
 				sendHB(true)
 			case <-ticker.C:
+				if upd != nil && upd.ShouldRunInWindow(time.Now()) {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						now := time.Now()
+						curEngs := a.snapshotEngines(ctx)
+						for _, e := range curEngs {
+							if ctx.Err() != nil {
+								return
+							}
+							if e.Kind == "cli" && e.Installed && upd.ShouldRunEngineInWindow(e.ID, now) {
+								st := upd.CheckAndUpdateEngine(ctx, e)
+								if st.LastAction == "updated" || st.LastAction == "rolled_back" {
+									a.logOutf("[INFO] CLI 自动更新 (%s): action=%s result=%s\n", e.ID, st.LastAction, st.LastResult)
+								}
+							}
+						}
+					}()
+				}
 				sendHB(true)
 			}
 		}
@@ -504,6 +553,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 	cfgPathFlag := fs.String("config", "", "配置文件路径")
 	bindOverride := fs.String("bind", "", "覆盖监听私网/组网 IP")
 	portOverride := fs.Int("port", 0, "覆盖网关端口")
+	warmup7d := fs.Bool("warmup-7d", false, "本次运行强制开启新号前 7 天温和养号软上限（40 次/天、10 次/小时）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -518,6 +568,9 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 	}
 	if *portOverride > 0 {
 		cfg.GatewayPort = *portOverride
+	}
+	if *warmup7d {
+		cfg.WarmupQuota = computecore.Warmup7DayPresetConfig()
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -569,6 +622,15 @@ func cmdDoctor(args []string, stdout io.Writer) error {
 		} else {
 			fmt.Fprintf(stdout, "绑定安全   : [OK] 仅绑定私网/组网地址 %s:%d（严禁 0.0.0.0/公网）\n", bindIP, cfg.GatewayPort)
 		}
+		if cfg.WarmupQuota.Enabled {
+			fmt.Fprintf(stdout, "养号软上限 : [ON] preset=%s daily_cap=%d hourly_cap=%d\n",
+				computecore.FirstNonEmptyStr(cfg.WarmupQuota.Preset, "custom"),
+				cfg.WarmupQuota.DailyCap, cfg.WarmupQuota.HourlyCap)
+		} else {
+			fmt.Fprintf(stdout, "养号软上限 : [OFF] 可通过 --warmup-7d 或 config.json warmup_quota 开启（推荐新号前 7 天 40次/天、10次/小时）\n")
+		}
+		fmt.Fprintf(stdout, "CLI 自动更新: mode=%s window=%02d:00（空闲零并发 + 384MB 防 OOM + 冒烟失败自动回滚）\n",
+			cfg.CLIAutoUpdate.Mode, cfg.CLIAutoUpdate.WindowHour)
 		if len(cfg.MultiIPBinds) > 0 {
 			if vErr := computecore.ValidateMultiIPBindRules(cfg.MultiIPBinds, computecore.HostInterfaceIPv4Set()); vErr != nil {
 				fmt.Fprintf(stdout, "多IP源绑定 : [FAIL] %d 条规则安全校验未通过: %v\n", len(cfg.MultiIPBinds), vErr)
@@ -591,7 +653,11 @@ func cmdDoctor(args []string, stdout io.Writer) error {
 		} else if e.Installed {
 			state = "已安装(未登录)"
 		}
-		fmt.Fprintf(stdout, "  - %-14s [%s] auth_ready=%v vision=%v | %s\n", e.ID, state, e.AuthReady, e.SupportsVision, e.Detail)
+		verSuffix := ""
+		if strings.TrimSpace(e.Version) != "" {
+			verSuffix = " ver=" + e.Version
+		}
+		fmt.Fprintf(stdout, "  - %-14s [%s] auth_ready=%v vision=%v%s | %s\n", e.ID, state, e.AuthReady, e.SupportsVision, verSuffix, e.Detail)
 	}
 	fmt.Fprintf(stdout, "就绪引擎数 : %d\n", readyCnt)
 	if readyCnt == 0 {

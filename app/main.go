@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,7 @@ func main() {
 	envStatusJSON := flag.Bool("env-status-json", false, "仅执行只读本机环境（时区/区域/出口一致度）查询并输出 JSON 后退出")
 	mcpStdio := flag.Bool("mcp-stdio", false, "以标准 MCP stdio JSON-RPC 桥接模式运行，转发至已配对成蹊路由器 /mcp")
 	mcpLocalStdio := flag.Bool("mcp-local-stdio", false, "以标准本机桌面原语 MCP stdio JSON-RPC 模式运行（受安全工作区、快照与端侧脱敏盾保护）")
+	bootstrapWorkBuddy := flag.Bool("bootstrap-workbuddy", false, "向 WorkBuddy 无损注入 cairn-desktop 本地 MCP 与开箱引导 Skill 并输出 JSON 结果")
 	mcpURL := flag.String("mcp-url", "", "MCP stdio 模式可选覆盖的目标 /mcp URL")
 	mcpToken := flag.String("mcp-token", "", "MCP stdio 模式可选覆盖的 Bearer Token")
 	applyEnvSystem := flag.String("apply-env-system", "", "内部提权子进程参数：应用系统级环境配置 JSON 文件路径")
@@ -35,9 +37,11 @@ func main() {
 	desktopShortcut := flag.Bool("desktop-shortcut", true, "配合 --install 使用：是否创建桌面快捷方式")
 	noLaunch := flag.Bool("no-launch", false, "配合 --install 使用：安装完成后不自动启动主面板")
 	fromSetup := flag.Bool("from-setup", false, "内部参数：由单文件安装器调用")
+	autoBootstrapWB := flag.Bool("auto-bootstrap-workbuddy", true, "配合 --install --from-setup 使用：若本机已安装 WorkBuddy 则静默自动注入开箱 MCP 与 Skill")
 	quietUninstall := flag.Bool("quiet", false, "配合 --uninstall 使用：静默卸载")
 	connectFile := flag.String("connect-file", "", "导入 .cairn 连接配置文件并自动连接")
 	connectURI := flag.String("connect-uri", "", "导入 cairn-roam:// 协议链接并自动连接")
+	launchVault := flag.String("launch-vault", "", "启动指定 ID 的 AI 安全舱（含前置体检与原生时区联动）")
 	routerIP := flag.String("router-ip", DefaultRouterIP, "成蹊路由器局域网 IP")
 	routerPort := flag.Int("router-port", DefaultRouterPort, "成蹊路由器端口")
 	flag.Parse()
@@ -72,9 +76,10 @@ func main() {
 
 	if *doInstall {
 		if err := InstallHelperUserLevel(InstallOptions{
-			DesktopShortcut: *desktopShortcut,
-			LaunchAfter:     !*noLaunch,
-			FromSetup:       *fromSetup,
+			DesktopShortcut:        *desktopShortcut,
+			LaunchAfter:            !*noLaunch,
+			FromSetup:              *fromSetup,
+			AutoBootstrapWorkBuddy: *autoBootstrapWB,
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "安装失败: %v\n", err)
 			os.Exit(1)
@@ -94,6 +99,18 @@ func main() {
 
 	if *applyEnvSystem != "" {
 		os.Exit(RunApplyEnvSystemCLI(*applyEnvSystem, *applyEnvResult))
+	}
+
+	if *bootstrapWorkBuddy {
+		res, err := BootstrapWorkBuddyOnboarding("")
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+		if err != nil {
+			os.Exit(1)
+		}
+		return
 	}
 
 	if *mcpLocalStdio {
@@ -133,10 +150,14 @@ func main() {
 
 	startupConnect, startupConnectErr := ParseStartupConnectRequest(*connectFile, *connectURI, flag.Args())
 
-	// Single-instance guard: if already running, forward connect payload/error (if any) or wake existing tray instance and exit.
+	// Single-instance guard: if already running, forward vault launch / connect payload/error (if any) or wake existing tray instance and exit.
 	mutexHandle, primary := AcquireSingleInstance()
 	if !primary {
-		if startupConnect.Code != "" {
+		if vid := strings.TrimSpace(*launchVault); vid != "" {
+			if err := ForwardLaunchVaultToRunningInstance("", vid); err != nil {
+				wakeExistingInstance()
+			}
+		} else if startupConnect.Code != "" {
 			if err := ForwardConnectToRunningInstance("", startupConnect.Code, startupConnect.Source); err != nil {
 				wakeExistingInstance()
 			}
@@ -158,9 +179,10 @@ func main() {
 	}
 	defer releaseMutex()
 
-	// Self-heal stale autostart path / missing --silent and stale Uninstall DisplayVersion after in-place updates.
+	// Self-heal stale autostart path / missing --silent, stale Uninstall DisplayVersion, and versioned shortcut icons after in-place updates.
 	_, _ = SyncAutoStartPathIfEnabled()
 	_, _ = SyncInstalledDisplayVersionIfPresent()
+	_, _ = SyncInstalledShortcutsAndIconsIfPresent()
 
 	// Win32 message loop requires thread affinity.
 	runtime.LockOSThread()
@@ -197,7 +219,7 @@ func main() {
 				tray.RequestUpdate(AppNameCN, "切换路由器失败："+err.Error())
 				return
 			}
-			tray.RequestUpdate(AppNameCN, fmt.Sprintf("已切换至成蹊路由器 (%s)", snap.RouterIP))
+			tray.RequestUpdate(AppNameCN, fmt.Sprintf("已切换至成蹊 CairnOS (%s)", snap.RouterIP))
 		},
 		OnSetSplitMode: func(mode string) {
 			norm := NormalizeRoamingSplitMode(mode)
@@ -251,7 +273,14 @@ func main() {
 	app.SetTray(tray)
 
 	app.LoadCacheAndConnect()
-	if startupConnect.Code != "" {
+	if vid := strings.TrimSpace(*launchVault); vid != "" {
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			_ = app.VaultManager().LaunchVault(ctx, vid, true)
+		}()
+	} else if startupConnect.Code != "" {
 		go func() {
 			time.Sleep(250 * time.Millisecond)
 			app.ImportConnectCodeAsync(startupConnect.Code, startupConnect.Source, true)

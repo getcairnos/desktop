@@ -40,6 +40,8 @@ type TrayVisualStateInput struct {
 	// CairnRoamingSvc Windows service state (for tray context menu shortcut)
 	RoamingServiceInstalled bool
 	RoamingServiceRunning   bool
+	// AI Vault timezone status label shown in tray hover tooltip
+	VaultTZLabel string
 }
 
 // isRoamingTunnelOnline returns true when any home-roaming tunnel path is connected/active.
@@ -127,6 +129,9 @@ func ComputeTrayVisualState(in TrayVisualStateInput) TrayVisualState {
 		tooltip = fmt.Sprintf("%s - 正在连接路由器 (%s)...", AppNameCN, ip)
 	}
 
+	if tzLbl := strings.TrimSpace(in.VaultTZLabel); tzLbl != "" && !strings.Contains(tooltip, tzLbl) {
+		tooltip = tooltip + " · " + tzLbl
+	}
 	if ver := FormatAppVersionDisplay(); ver != "" && !strings.Contains(tooltip, ver) {
 		tooltip = tooltip + " · " + ver
 	}

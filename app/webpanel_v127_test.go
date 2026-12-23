@@ -215,7 +215,8 @@ func TestWebPanelThreeTabLayoutAndStickyFooter(t *testing.T) {
 		`id="pairCodeInput"`,
 		`id="btnPairImportCairnFile"`,
 		`id="brandFaviconLink"`,
-		`/favicon.png?v=cairn2`,
+		`/favicon.png?v=cairn3`,
+		`/favicon.ico?v=cairn3`,
 		`id="headerOnlineDot"`,
 		`width: 436px`,
 		`@media (max-width: 540px)`,
@@ -309,6 +310,9 @@ func TestWebPanelThreeTabLayoutAndStickyFooter(t *testing.T) {
 	if ct := fResp.Header.Get("Content-Type"); !strings.Contains(ct, "image/png") {
 		t.Fatalf("GET /favicon.png expected image/png Content-Type, got %q", ct)
 	}
+	if cc := fResp.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("GET /favicon.png expected Cache-Control no-cache, got %q", cc)
+	}
 	if len(fBody) < 8 || string(fBody[:4]) != "\x89PNG" {
 		t.Fatalf("GET /favicon.png did not return valid PNG bytes")
 	}
@@ -324,6 +328,9 @@ func TestWebPanelThreeTabLayoutAndStickyFooter(t *testing.T) {
 	}
 	if ct := icoResp.Header.Get("Content-Type"); !strings.Contains(ct, "image/x-icon") {
 		t.Fatalf("GET /favicon.ico expected image/x-icon Content-Type, got %q", ct)
+	}
+	if cc := icoResp.Header.Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("GET /favicon.ico expected Cache-Control no-cache, got %q", cc)
 	}
 	if len(icoBody) < 6 || icoBody[0] != 0 || icoBody[1] != 0 || icoBody[2] != 1 || icoBody[3] != 0 || icoBody[4] != 6 {
 		t.Fatalf("GET /favicon.ico expected 6-layer ICO (16/32/48/64/128/256), got header %x", icoBody[:min(6, len(icoBody))])

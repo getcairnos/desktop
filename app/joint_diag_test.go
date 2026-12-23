@@ -383,7 +383,8 @@ func TestJointDiagWebPanelButtonPresence(t *testing.T) {
 
 	for _, must := range []string{
 		`id="btnExportJointDiag"`,
-		`导出联合排障包（电脑+路由器）`,
+		`id="btnCopyDiagSummary"`,
+		`导出联合排障包`,
 		`/api/joint-diag`,
 		`cairn-joint-diag-`,
 	} {

@@ -12,11 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,30 +27,43 @@ import (
 const (
 	DefaultGatewayMaxConcurrent     = 2
 	DefaultGatewayTimeout           = 300 * time.Second
-	DefaultGatewayQueueWaitTimeout  = 15 * time.Second
-	DefaultGatewayRateLimitCooldown = 60 * time.Second
+	DefaultGatewayQueueWaitTimeout  = 90 * time.Second
+	DefaultGatewayRateLimitCooldown = DefaultGatewayUsageLimitCooldown
 	DefaultSessionCacheMaxEntries   = 64
 	DefaultSessionCacheTTL          = 55 * time.Minute
 )
 
 // GatewayConfig configures the headless OpenAI-compatible compute gateway.
 type GatewayConfig struct {
-	Enabled            bool              `json:"enabled"`
-	BindIP             string            `json:"bind_ip"`
-	Port               int               `json:"port"`
-	Token              string            `json:"token"`
-	RouterTokens       map[string]string `json:"router_tokens,omitempty"`
-	DisableTools       bool              `json:"disable_tools"`
-	ForceInferenceOnly bool              `json:"force_inference_only"` // When true, physically locks inference_only + disable_tools=true
-	StrictPrivateBind  bool              `json:"strict_private_bind"`  // When true, rejects 0.0.0.0 / :: / public IPs
-	SessionCache       bool              `json:"session_cache"`
-	MaxConcurrent      int               `json:"max_concurrent,omitempty"`
-	QueueWaitTimeout   time.Duration     `json:"-"`
+	Enabled             bool              `json:"enabled"`
+	BindIP              string            `json:"bind_ip"`
+	Port                int               `json:"port"`
+	Token               string            `json:"token"`
+	RouterTokens        map[string]string `json:"router_tokens,omitempty"`
+	DisableTools        bool              `json:"disable_tools"`
+	ForceInferenceOnly  bool              `json:"force_inference_only"` // When true, physically locks inference_only + disable_tools=true
+	StrictPrivateBind   bool              `json:"strict_private_bind"`  // When true, rejects 0.0.0.0 / :: / public IPs
+	SessionCache        bool              `json:"session_cache"`
+	MaxConcurrent       int               `json:"max_concurrent,omitempty"`
+	EngineMaxConcurrent map[string]int    `json:"engine_max_concurrent,omitempty"`
+	QueueWaitTimeoutSec int               `json:"queue_wait_timeout_sec,omitempty"`
+	QueueWaitTimeout    time.Duration     `json:"-"`
+	ClaudeMinInterval   time.Duration     `json:"-"`
+	ClaudeMaxJitter     time.Duration     `json:"-"`
+	UsageLimitCooldown  time.Duration     `json:"-"`
+	WarmupQuota         WarmupQuotaConfig `json:"warmup_quota,omitempty"`
 }
 
 type engineCooldownEntry struct {
 	until  time.Time
+	code   string
 	reason string
+}
+
+type engineHardCircuitEntry struct {
+	trippedAt time.Time
+	reason    string
+	detail    string
 }
 
 type claudeSessionEntry struct {
@@ -152,17 +166,26 @@ func (c *claudeSessionCache) Delete(fp string) {
 	c.mu.Unlock()
 }
 
-func computeClaudeSessionFingerprint(cliModelArg string, disableTools bool, history []ComputeChatMessage) string {
+func computeClaudeSessionFingerprint(callerKey, cliModelArg string, disableTools bool, history []ComputeChatMessage) string {
 	h := sha256.New()
-	_, _ = io.WriteString(h, "cairn-claude-sess-v1\x00")
+	_, _ = io.WriteString(h, "cairn-claude-sess-v2\x00")
+	_, _ = io.WriteString(h, strings.TrimSpace(callerKey))
+	_, _ = io.WriteString(h, "\x00")
 	_, _ = io.WriteString(h, strings.ToLower(strings.TrimSpace(cliModelArg)))
 	_, _ = io.WriteString(h, "\x00")
 	_, _ = io.WriteString(h, strconv.FormatBool(disableTools))
 	_, _ = io.WriteString(h, "\x00")
 	for _, m := range history {
-		_, _ = io.WriteString(h, strings.ToLower(strings.TrimSpace(m.Role)))
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		content := strings.TrimSpace(m.Content)
+		if role == "system" {
+			// Normalize volatile timestamps/UUIDs/trace IDs so clients like WorkBuddy
+			// never bust --resume caching across turns.
+			content = NormalizeVolatileSystemText(content)
+		}
+		_, _ = io.WriteString(h, role)
 		_, _ = io.WriteString(h, "\x1f")
-		_, _ = io.WriteString(h, strings.TrimSpace(m.Content))
+		_, _ = io.WriteString(h, content)
 		_, _ = io.WriteString(h, "\x1e")
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -175,28 +198,62 @@ type GatewayServer struct {
 	cfg            GatewayConfig
 	sessionsDir    string
 	nowFn          func() time.Time
+	sleepFn        func(ctx context.Context, d time.Duration) error
+	randFloatFn    func() float64
 	requestTimeout time.Duration
 	getEngines     func(ctx context.Context) []ComputeEngineInfo
 	onAudit        func(rec ComputeAuditRecord)
 	httpClient     *http.Client
 	sessionCache   *claudeSessionCache
 
-	listener          net.Listener
-	server            *http.Server
-	running           bool
-	runningPort       int
-	listenAddr        string
-	listenError       string
-	activeRequests    int
-	queuedRequests    int
-	slotNotify        chan struct{}
-	rateLimitCooldown time.Duration
-	engineCooldowns   map[string]engineCooldownEntry
-	totalRequests     int
-	successCount      int
-	errorCount        int
-	bgWG              sync.WaitGroup
-	stopped           bool
+	listener           net.Listener
+	server             *http.Server
+	running            bool
+	runningPort        int
+	listenAddr         string
+	listenError        string
+	activeRequests        int
+	queuedRequests        int
+	maintenanceInProgress bool
+	engineActive          map[string]int
+	engineLastFinished map[string]time.Time
+	slotNotify         chan struct{}
+	rateLimitCooldown  time.Duration
+	engineCooldowns    map[string]engineCooldownEntry
+	engineHardCircuits map[string]engineHardCircuitEntry
+	warmupTracker      *warmupQuotaTracker
+	totalRequests      int
+	successCount       int
+	errorCount         int
+	bgWG               sync.WaitGroup
+	stopped            bool
+}
+
+func defaultContextSleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func cryptoRandFloat() float64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0.5
+	}
+	var v uint64
+	for i := 0; i < 8; i++ {
+		v = (v << 8) | uint64(b[i])
+	}
+	// Map top 53 bits to [0, 1).
+	return float64(v>>11) / float64(uint64(1)<<53)
 }
 
 // NewGatewayServer constructs a cross-platform OpenAI-compatible compute gateway.
@@ -214,8 +271,13 @@ func NewGatewayServer(
 			SessionCache:       true,
 			MaxConcurrent:      DefaultGatewayMaxConcurrent,
 			QueueWaitTimeout:   DefaultGatewayQueueWaitTimeout,
+			ClaudeMinInterval:  DefaultClaudeMinInterval,
+			ClaudeMaxJitter:    DefaultClaudeMaxJitter,
+			UsageLimitCooldown: DefaultGatewayUsageLimitCooldown,
 		},
 		nowFn:          time.Now,
+		sleepFn:        defaultContextSleep,
+		randFloatFn:    cryptoRandFloat,
 		requestTimeout: DefaultGatewayTimeout,
 		getEngines:     getEngines,
 		onAudit:        onAudit,
@@ -225,10 +287,14 @@ func NewGatewayServer(
 				return http.ErrUseLastResponse
 			},
 		},
-		sessionCache:      newClaudeSessionCache(DefaultSessionCacheMaxEntries, DefaultSessionCacheTTL),
-		slotNotify:        make(chan struct{}),
-		rateLimitCooldown: DefaultGatewayRateLimitCooldown,
-		engineCooldowns:   make(map[string]engineCooldownEntry),
+		sessionCache:       newClaudeSessionCache(DefaultSessionCacheMaxEntries, DefaultSessionCacheTTL),
+		engineActive:       make(map[string]int),
+		engineLastFinished: make(map[string]time.Time),
+		slotNotify:         make(chan struct{}),
+		rateLimitCooldown:  DefaultGatewayUsageLimitCooldown,
+		engineCooldowns:    make(map[string]engineCooldownEntry),
+		engineHardCircuits: make(map[string]engineHardCircuitEntry),
+		warmupTracker:      newWarmupQuotaTracker(),
 	}
 }
 
@@ -270,6 +336,23 @@ func (s *GatewayServer) ApplyConfig(cfg GatewayConfig) error {
 	if cfg.MaxConcurrent <= 0 {
 		cfg.MaxConcurrent = DefaultGatewayMaxConcurrent
 	}
+	if cfg.QueueWaitTimeout == 0 {
+		if cfg.QueueWaitTimeoutSec > 0 {
+			cfg.QueueWaitTimeout = time.Duration(cfg.QueueWaitTimeoutSec) * time.Second
+		} else {
+			cfg.QueueWaitTimeout = DefaultGatewayQueueWaitTimeout
+		}
+	}
+	if cfg.UsageLimitCooldown <= 0 {
+		cfg.UsageLimitCooldown = DefaultGatewayUsageLimitCooldown
+	}
+	if cfg.ClaudeMinInterval == 0 {
+		cfg.ClaudeMinInterval = DefaultClaudeMinInterval
+	}
+	if cfg.ClaudeMaxJitter == 0 {
+		cfg.ClaudeMaxJitter = DefaultClaudeMaxJitter
+	}
+	cfg.WarmupQuota = NormalizeWarmupQuotaConfig(cfg.WarmupQuota)
 	cfg.Token = strings.TrimSpace(cfg.Token)
 	if cfg.Enabled && cfg.Token == "" && len(cfg.RouterTokens) == 0 {
 		return errors.New("安全策略拒绝：网关 Bearer Token 不能为空")
@@ -426,7 +509,11 @@ func (s *GatewayServer) buildHandler() http.Handler {
 	mux.HandleFunc("/v1/models", s.withAuth(s.handleModels))
 	mux.HandleFunc("/v1/chat/completions", s.withAuth(s.handleChatCompletions))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "service": "cairn-compute-agent"})
+		WriteJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"service":       "cairn-compute-agent",
+			"engine_states": s.EngineHealthSnapshot(),
+		})
 	})
 	return mux
 }
@@ -596,8 +683,11 @@ type openAIStreamOptions struct {
 }
 
 type openAIChatMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	Name       string          `json:"name,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
+	ToolCalls  json.RawMessage `json:"tool_calls,omitempty"`
 }
 
 type openAIChatRequest struct {
@@ -605,6 +695,8 @@ type openAIChatRequest struct {
 	Messages            []openAIChatMessage  `json:"messages"`
 	Stream              bool                 `json:"stream"`
 	StreamOptions       *openAIStreamOptions `json:"stream_options,omitempty"`
+	Tools               []json.RawMessage    `json:"tools,omitempty"`
+	ToolChoice          json.RawMessage      `json:"tool_choice,omitempty"`
 	ReasoningEffort     string               `json:"reasoning_effort,omitempty"`
 	CLIMode             string               `json:"cli_mode,omitempty"`
 	RunnerMode          string               `json:"runner_mode,omitempty"`
@@ -644,6 +736,25 @@ func parseOpenAIChatMessages(rawMsgs []openAIChatMessage) []ComputeChatMessage {
 			role = "user"
 		}
 		text := strings.TrimSpace(extractOpenAIMessageText(m.Content))
+		if role == "assistant" && len(bytes.TrimSpace(m.ToolCalls)) > 0 && !bytes.Equal(bytes.TrimSpace(m.ToolCalls), []byte("null")) {
+			tcBlock := "[Tool Calls]\n" + strings.TrimSpace(string(m.ToolCalls))
+			if text != "" {
+				text = text + "\n" + tcBlock
+			} else {
+				text = tcBlock
+			}
+		}
+		if role == "tool" {
+			prefix := "[Tool Result"
+			if id := strings.TrimSpace(m.ToolCallID); id != "" {
+				prefix += " id=" + id
+			}
+			if name := strings.TrimSpace(m.Name); name != "" {
+				prefix += " name=" + name
+			}
+			prefix += "]\n"
+			text = prefix + text
+		}
 		if text == "" {
 			continue
 		}
@@ -855,62 +966,232 @@ func buildClaudeCLIArgsWithSession(stream bool, cliModel string, disableTools bo
 	return args
 }
 
-func (s *GatewayServer) checkEngineCooldown(engineID string) (bool, string) {
+func (s *GatewayServer) checkEngineHardCircuit(engineID string) (bool, string) {
 	id := strings.ToLower(strings.TrimSpace(engineID))
 	if id == "" {
 		return false, ""
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ent, ok := s.engineCooldowns[id]
+	ent, ok := s.engineHardCircuits[id]
 	if !ok {
 		return false, ""
 	}
-	now := s.now()
-	if !now.Before(ent.until) {
-		delete(s.engineCooldowns, id)
-		return false, ""
-	}
-	remSec := int(math.Ceil(ent.until.Sub(now).Seconds()))
-	if remSec < 1 {
-		remSec = 1
-	}
-	return true, fmt.Sprintf("引擎 %s 处于限频冷却中（%s，剩余 %ds）", engineID, ent.reason, remSec)
+	return true, fmt.Sprintf("引擎 %s 已触发账号受限硬熔断（%s），已停止所有重试，请人工恢复或重新授权后再启用", engineID, ent.reason)
 }
 
-func (s *GatewayServer) markEngineCooldown(engineID, reason string) {
+func (s *GatewayServer) tripEngineHardCircuit(engineID, reason, detail string) {
 	id := strings.ToLower(strings.TrimSpace(engineID))
 	if id == "" {
 		return
 	}
 	s.mu.Lock()
-	dur := s.rateLimitCooldown
-	if dur <= 0 {
-		dur = DefaultGatewayRateLimitCooldown
+	if s.engineHardCircuits == nil {
+		s.engineHardCircuits = make(map[string]engineHardCircuitEntry)
 	}
-	s.engineCooldowns[id] = engineCooldownEntry{
-		until:  s.now().Add(dur),
-		reason: FirstNonEmptyStr(reason, "rate_limit"),
+	s.engineHardCircuits[id] = engineHardCircuitEntry{
+		trippedAt: s.now(),
+		reason:    FirstNonEmptyStr(reason, ErrCodeAccountRestricted),
+		detail:    SummarizeSingleLine(detail, 180),
 	}
 	s.mu.Unlock()
 }
 
-func (s *GatewayServer) acquireSlot(ctx context.Context) (release func(), disableTools bool, forceInferenceOnly bool, sessionCache bool, timeout time.Duration, err error) {
+// ClearEngineHardCircuit clears a hard circuit breaker after operator recovery or re-authentication.
+// If engineID is empty, all engine hard circuits are cleared.
+func (s *GatewayServer) ClearEngineHardCircuit(engineID string) {
+	id := strings.ToLower(strings.TrimSpace(engineID))
 	s.mu.Lock()
-	limit := s.cfg.MaxConcurrent
-	if limit <= 0 {
-		limit = DefaultGatewayMaxConcurrent
+	defer s.mu.Unlock()
+	if id == "" {
+		s.engineHardCircuits = make(map[string]engineHardCircuitEntry)
+		return
 	}
+	delete(s.engineHardCircuits, id)
+}
+
+func (s *GatewayServer) checkEngineCooldown(engineID string) (cooling bool, code string, remSec int, msg string) {
+	id := strings.ToLower(strings.TrimSpace(engineID))
+	if id == "" {
+		return false, "", 0, ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ent, ok := s.engineCooldowns[id]
+	if !ok {
+		return false, "", 0, ""
+	}
+	now := s.now()
+	if !now.Before(ent.until) {
+		delete(s.engineCooldowns, id)
+		return false, "", 0, ""
+	}
+	remSec = RetryAfterSeconds(ent.until.Sub(now))
+	code = FirstNonEmptyStr(ent.code, ErrCodeCLIUsageLimit)
+	return true, code, remSec, fmt.Sprintf("引擎 %s 处于限频冷却中（%s，剩余 %ds）", engineID, ent.reason, remSec)
+}
+
+func (s *GatewayServer) markEngineCooldownWithDuration(engineID, code, reason string, dur time.Duration) time.Duration {
+	id := strings.ToLower(strings.TrimSpace(engineID))
+	if id == "" {
+		return 0
+	}
+	s.mu.Lock()
+	if dur <= 0 {
+		dur = s.cfg.UsageLimitCooldown
+	}
+	if dur <= 0 {
+		dur = s.rateLimitCooldown
+	}
+	if dur <= 0 {
+		dur = DefaultGatewayUsageLimitCooldown
+	}
+	if s.engineCooldowns == nil {
+		s.engineCooldowns = make(map[string]engineCooldownEntry)
+	}
+	s.engineCooldowns[id] = engineCooldownEntry{
+		until:  s.now().Add(dur),
+		code:   FirstNonEmptyStr(code, ErrCodeCLIUsageLimit),
+		reason: FirstNonEmptyStr(reason, "usage_limit"),
+	}
+	s.mu.Unlock()
+	return dur
+}
+
+// EngineHealthSnapshot returns per-engine hard-circuit, cooldown, and warm-up quota states.
+func (s *GatewayServer) EngineHealthSnapshot() []EngineHealthState {
+	s.mu.Lock()
+	now := s.now()
+	warmupCfg := NormalizeWarmupQuotaConfig(s.cfg.WarmupQuota)
+	idsSet := make(map[string]bool)
+	for id := range s.engineHardCircuits {
+		idsSet[id] = true
+	}
+	for id, ent := range s.engineCooldowns {
+		if now.Before(ent.until) {
+			idsSet[id] = true
+		} else {
+			delete(s.engineCooldowns, id)
+		}
+	}
+	if warmupCfg.Enabled {
+		if len(warmupCfg.Engines) == 0 {
+			idsSet["claude-cli"] = true
+		} else {
+			for _, id := range warmupCfg.Engines {
+				idsSet[id] = true
+			}
+		}
+	}
+	hardCopy := make(map[string]engineHardCircuitEntry, len(s.engineHardCircuits))
+	for k, v := range s.engineHardCircuits {
+		hardCopy[k] = v
+	}
+	coolCopy := make(map[string]engineCooldownEntry, len(s.engineCooldowns))
+	for k, v := range s.engineCooldowns {
+		coolCopy[k] = v
+	}
+	tracker := s.warmupTracker
+	s.mu.Unlock()
+
+	ids := make([]string, 0, len(idsSet))
+	for id := range idsSet {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	out := make([]EngineHealthState, 0, len(ids))
+	for _, id := range ids {
+		st := EngineHealthState{
+			Engine: id,
+			State:  "ready",
+		}
+		if hc, ok := hardCopy[id]; ok {
+			st.State = ErrCodeAccountRestricted
+			st.Code = ErrCodeAccountRestricted
+			st.Reason = hc.reason
+			st.Detail = hc.detail
+			st.TrippedAt = hc.trippedAt.Format(time.RFC3339)
+		} else if ce, ok := coolCopy[id]; ok && now.Before(ce.until) {
+			st.State = "cooldown"
+			st.Code = FirstNonEmptyStr(ce.code, ErrCodeCLIUsageLimit)
+			st.Reason = ce.reason
+			st.Until = ce.until.Format(time.RFC3339)
+			st.RemainingSeconds = RetryAfterSeconds(ce.until.Sub(now))
+		}
+		if tracker != nil && warmupCfg.AppliesTo(id) {
+			u := tracker.UsageFor(id, warmupCfg, now)
+			st.HourlyUsed = u.HourlyUsed
+			st.HourlyCap = u.HourlyCap
+			st.DailyUsed = u.DailyUsed
+			st.DailyCap = u.DailyCap
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func (s *GatewayServer) engineMaxConcurrentLocked(engineID string) int {
+	id := strings.ToLower(strings.TrimSpace(engineID))
+	if s.cfg.EngineMaxConcurrent != nil {
+		if v, ok := s.cfg.EngineMaxConcurrent[id]; ok && v > 0 {
+			return v
+		}
+	}
+	if id == "claude-cli" {
+		return DefaultClaudeCLIMaxConcurrent
+	}
+	return 0
+}
+
+// TryAcquireMaintenanceLock atomically acquires an exclusive maintenance lock when there are
+// zero active and zero queued requests (used by idle CLI auto-updates). While held, new
+// gateway requests queue until the returned release function is called.
+func (s *GatewayServer) TryAcquireMaintenanceLock() (release func(), ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeRequests > 0 || s.queuedRequests > 0 || s.maintenanceInProgress {
+		return nil, false
+	}
+	s.maintenanceInProgress = true
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.maintenanceInProgress = false
+			if s.slotNotify != nil {
+				close(s.slotNotify)
+				s.slotNotify = make(chan struct{})
+			}
+			s.mu.Unlock()
+		})
+	}, true
+}
+
+func (s *GatewayServer) acquireSlotForEngine(ctx context.Context, engineID string) (release func(), err error) {
+	id := strings.ToLower(strings.TrimSpace(engineID))
+	s.mu.Lock()
+	globalLimit := s.cfg.MaxConcurrent
+	if globalLimit <= 0 {
+		globalLimit = DefaultGatewayMaxConcurrent
+	}
+	engineLimit := s.engineMaxConcurrentLocked(id)
 	queueWait := s.cfg.QueueWaitTimeout
-	disableTools = s.cfg.DisableTools
-	forceInferenceOnly = s.cfg.ForceInferenceOnly
-	sessionCache = s.cfg.SessionCache
-	timeout = s.requestTimeout
-	if timeout <= 0 {
-		timeout = DefaultGatewayTimeout
+	if s.engineActive == nil {
+		s.engineActive = make(map[string]int)
 	}
-	if forceInferenceOnly {
-		disableTools = true
+
+	canAcquire := func() bool {
+		if s.maintenanceInProgress {
+			return false
+		}
+		if s.activeRequests >= globalLimit {
+			return false
+		}
+		if engineLimit > 0 && id != "" && s.engineActive[id] >= engineLimit {
+			return false
+		}
+		return true
 	}
 
 	makeRelease := func() func() {
@@ -921,6 +1202,9 @@ func (s *GatewayServer) acquireSlot(ctx context.Context) (release func(), disabl
 				if s.activeRequests > 0 {
 					s.activeRequests--
 				}
+				if id != "" && s.engineActive[id] > 0 {
+					s.engineActive[id]--
+				}
 				if s.slotNotify != nil {
 					close(s.slotNotify)
 					s.slotNotify = make(chan struct{})
@@ -930,15 +1214,21 @@ func (s *GatewayServer) acquireSlot(ctx context.Context) (release func(), disabl
 		}
 	}
 
-	if s.activeRequests < limit {
+	if canAcquire() {
 		s.activeRequests++
+		if id != "" {
+			s.engineActive[id]++
+		}
 		s.totalRequests++
 		s.mu.Unlock()
-		return makeRelease(), disableTools, forceInferenceOnly, sessionCache, timeout, nil
+		return makeRelease(), nil
 	}
 	if queueWait <= 0 {
 		s.mu.Unlock()
-		return nil, disableTools, forceInferenceOnly, sessionCache, timeout, fmt.Errorf("too many concurrent requests (limit: %d)", limit)
+		if engineLimit > 0 && id != "" && s.engineActive[id] >= engineLimit {
+			return nil, fmt.Errorf("引擎 %s 并发已满（上限 %d）", engineID, engineLimit)
+		}
+		return nil, fmt.Errorf("too many concurrent requests (limit: %d)", globalLimit)
 	}
 
 	s.queuedRequests++
@@ -955,14 +1245,17 @@ func (s *GatewayServer) acquireSlot(ctx context.Context) (release func(), disabl
 		select {
 		case <-ch:
 			s.mu.Lock()
-			if s.activeRequests < limit {
+			if canAcquire() {
 				if s.queuedRequests > 0 {
 					s.queuedRequests--
 				}
 				s.activeRequests++
+				if id != "" {
+					s.engineActive[id]++
+				}
 				s.totalRequests++
 				s.mu.Unlock()
-				return makeRelease(), disableTools, forceInferenceOnly, sessionCache, timeout, nil
+				return makeRelease(), nil
 			}
 		case <-timer.C:
 			s.mu.Lock()
@@ -970,15 +1263,118 @@ func (s *GatewayServer) acquireSlot(ctx context.Context) (release func(), disabl
 				s.queuedRequests--
 			}
 			s.mu.Unlock()
-			return nil, disableTools, forceInferenceOnly, sessionCache, timeout, fmt.Errorf("并发排队超时（上限 %d）", limit)
+			if engineLimit > 0 && id != "" {
+				return nil, fmt.Errorf("引擎 %s 串行排队超时（并发上限 %d，等待上限 %s）", engineID, engineLimit, queueWait)
+			}
+			return nil, fmt.Errorf("并发排队超时（上限 %d）", globalLimit)
 		case <-ctx.Done():
 			s.mu.Lock()
 			if s.queuedRequests > 0 {
 				s.queuedRequests--
 			}
 			s.mu.Unlock()
-			return nil, disableTools, forceInferenceOnly, sessionCache, timeout, ctx.Err()
+			return nil, ctx.Err()
 		}
+	}
+}
+
+func (s *GatewayServer) waitEnginePacing(ctx context.Context, engineID string) error {
+	id := strings.ToLower(strings.TrimSpace(engineID))
+	if id != "claude-cli" {
+		return nil
+	}
+	s.mu.Lock()
+	last := s.engineLastFinished[id]
+	minInt := s.cfg.ClaudeMinInterval
+	maxJit := s.cfg.ClaudeMaxJitter
+	sleep := s.sleepFn
+	rf := s.randFloatFn
+	now := s.now()
+	s.mu.Unlock()
+
+	if last.IsZero() || (minInt <= 0 && maxJit <= 0) {
+		return nil
+	}
+	if minInt < 0 {
+		minInt = 0
+	}
+	if maxJit < 0 {
+		maxJit = 0
+	}
+	jitter := time.Duration(0)
+	if maxJit > 0 {
+		f := 0.5
+		if rf != nil {
+			f = rf()
+		}
+		if f < 0 {
+			f = 0
+		}
+		if f > 1 {
+			f = 1
+		}
+		jitter = time.Duration(float64(maxJit) * f)
+	}
+	target := minInt + jitter
+	elapsed := now.Sub(last)
+	if elapsed >= target {
+		return nil
+	}
+	wait := target - elapsed
+	if sleep == nil {
+		sleep = defaultContextSleep
+	}
+	return sleep(ctx, wait)
+}
+
+func (s *GatewayServer) recordEngineFinished(engineID string) {
+	id := strings.ToLower(strings.TrimSpace(engineID))
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.engineLastFinished == nil {
+		s.engineLastFinished = make(map[string]time.Time)
+	}
+	s.engineLastFinished[id] = s.now()
+	s.mu.Unlock()
+}
+
+func (s *GatewayServer) defaultUsageLimitCooldown() time.Duration {
+	s.mu.Lock()
+	dur := s.cfg.UsageLimitCooldown
+	if dur <= 0 {
+		dur = s.rateLimitCooldown
+	}
+	s.mu.Unlock()
+	if dur <= 0 {
+		return DefaultGatewayUsageLimitCooldown
+	}
+	return dur
+}
+
+func (s *GatewayServer) handleCLIFailure(w http.ResponseWriter, engineID string, execErr error, execCtx context.Context) error {
+	if execErr == nil {
+		return nil
+	}
+	cls := ClassifyCLIError(execErr.Error(), s.now(), s.defaultUsageLimitCooldown())
+	switch cls.Kind {
+	case CLIErrorAccountRestricted:
+		s.tripEngineHardCircuit(engineID, cls.Reason, execErr.Error())
+		writeOpenAIError(w, http.StatusForbidden, cls.ErrorType, cls.Code, execErr.Error())
+		return fmt.Errorf("[%s] %s", cls.Code, execErr.Error())
+	case CLIErrorUsageLimit:
+		dur := s.markEngineCooldownWithDuration(engineID, cls.Code, cls.Reason, cls.RetryAfter)
+		w.Header().Set("Retry-After", strconv.Itoa(RetryAfterSeconds(dur)))
+		writeOpenAIError(w, http.StatusTooManyRequests, cls.ErrorType, cls.Code, execErr.Error())
+		return fmt.Errorf("[%s] %s", cls.Code, execErr.Error())
+	default:
+		status := http.StatusBadGateway
+		if execCtx != nil && errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		writeOpenAIError(w, status, "server_error", "cli_execution_failed", execErr.Error())
+		return execErr
 	}
 }
 
@@ -990,12 +1386,19 @@ func (s *GatewayServer) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	start := time.Now()
 	clientIP := ExtractClientIP(r.RemoteAddr)
 
-	releaseSlot, disableTools, forceInferenceOnly, sessionCacheEnabled, timeout, slotErr := s.acquireSlot(r.Context())
-	if slotErr != nil {
-		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", slotErr.Error())
-		return
+	s.mu.Lock()
+	disableTools := s.cfg.DisableTools
+	forceInferenceOnly := s.cfg.ForceInferenceOnly
+	sessionCacheEnabled := s.cfg.SessionCache
+	warmupCfg := s.cfg.WarmupQuota
+	timeout := s.requestTimeout
+	if timeout <= 0 {
+		timeout = DefaultGatewayTimeout
 	}
-	defer releaseSlot()
+	if forceInferenceOnly {
+		disableTools = true
+	}
+	s.mu.Unlock()
 
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 8*1024*1024))
 	if err != nil {
@@ -1042,9 +1445,49 @@ func (s *GatewayServer) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "model_not_available", err.Error())
 		return
 	}
-	if cooling, msg := s.checkEngineCooldown(route.Engine.ID); cooling {
-		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "engine_cooldown", msg)
+	lastPrompt := msgs[len(msgs)-1].Content
+
+	if restricted, msg := s.checkEngineHardCircuit(route.Engine.ID); restricted {
+		writeOpenAIError(w, http.StatusForbidden, "permission_error", ErrCodeAccountRestricted, msg)
+		s.emitAudit(clientIP, route, req.Stream, start, false, lastPrompt, "", fmt.Errorf("[%s] %s", ErrCodeAccountRestricted, msg))
 		return
+	}
+	if cooling, code, remSec, msg := s.checkEngineCooldown(route.Engine.ID); cooling {
+		w.Header().Set("Retry-After", strconv.Itoa(remSec))
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", code, msg)
+		s.emitAudit(clientIP, route, req.Stream, start, false, lastPrompt, "", fmt.Errorf("[%s] %s", code, msg))
+		return
+	}
+
+	releaseSlot, slotErr := s.acquireSlotForEngine(r.Context(), route.Engine.ID)
+	if slotErr != nil {
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", slotErr.Error())
+		return
+	}
+	defer releaseSlot()
+
+	// Re-check hard circuit & cooldown after waiting in the queue so queued requests never
+	// hammer a newly restricted or rate-limited CLI account.
+	if restricted, msg := s.checkEngineHardCircuit(route.Engine.ID); restricted {
+		writeOpenAIError(w, http.StatusForbidden, "permission_error", ErrCodeAccountRestricted, msg)
+		s.emitAudit(clientIP, route, req.Stream, start, false, lastPrompt, "", fmt.Errorf("[%s] %s", ErrCodeAccountRestricted, msg))
+		return
+	}
+	if cooling, code, remSec, msg := s.checkEngineCooldown(route.Engine.ID); cooling {
+		w.Header().Set("Retry-After", strconv.Itoa(remSec))
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", code, msg)
+		s.emitAudit(clientIP, route, req.Stream, start, false, lastPrompt, "", fmt.Errorf("[%s] %s", code, msg))
+		return
+	}
+	// Admit warm-up soft quota only after acquiring slot and passing post-queue circuit/cooldown checks,
+	// so timed-out or blocked queued requests never waste warm-up quota.
+	if s.warmupTracker != nil {
+		if allowed, retryAfter, msg := s.warmupTracker.CheckAndAdmit(route.Engine.ID, warmupCfg, s.now()); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(RetryAfterSeconds(retryAfter)))
+			writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", ErrCodeWarmupQuotaReached, msg)
+			s.emitAudit(clientIP, route, req.Stream, start, false, lastPrompt, "", fmt.Errorf("[%s] %s", ErrCodeWarmupQuotaReached, msg))
+			return
+		}
 	}
 
 	execCtx, cancel := context.WithTimeout(r.Context(), timeout)
@@ -1056,8 +1499,28 @@ func (s *GatewayServer) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	// Enforce human-rhythm pacing for claude-cli while holding its exclusive slot.
+	if paceErr := s.waitEnginePacing(execCtx, route.Engine.ID); paceErr != nil {
+		status := http.StatusGatewayTimeout
+		if errors.Is(paceErr, context.Canceled) {
+			status = 499
+		}
+		writeOpenAIError(w, status, "server_error", "request_cancelled", paceErr.Error())
+		return
+	}
+
+	callerKey := SanitizeCallerSessionID(FirstNonEmptyStr(
+		r.Header.Get("X-Cairn-SubKey-ID"),
+		r.Header.Get("X-Cairn-Caller-ID"),
+		r.Header.Get("X-Gateway-Caller"),
+	))
+	declaredTools := ParseOpenAIToolSpecs(req.Tools)
+	toolPromptBlock := BuildToolBridgePromptBlock(declaredTools)
+
 	promptText := formatOpenAIChatPrompt(msgs)
-	lastPrompt := msgs[len(msgs)-1].Content
+	if toolPromptBlock != "" {
+		promptText = toolPromptBlock + "\n" + promptText
+	}
 	chatID := newOpenAIChatID()
 	created := time.Now().Unix()
 
@@ -1066,7 +1529,7 @@ func (s *GatewayServer) handleChatCompletions(w http.ResponseWriter, r *http.Req
 	prefixFP := ""
 	resumeID := ""
 	if useSessionCache && s.sessionCache != nil && len(msgs) >= 2 && msgs[len(msgs)-1].Role == "user" {
-		prefixFP = computeClaudeSessionFingerprint(route.CLIModelArg, disableTools, msgs[:len(msgs)-1])
+		prefixFP = computeClaudeSessionFingerprint(callerKey, route.CLIModelArg, disableTools, msgs[:len(msgs)-1])
 		if sid, ok := s.sessionCache.Get(prefixFP); ok {
 			resumeID = sid
 		}
@@ -1077,11 +1540,17 @@ func (s *GatewayServer) handleChatCompletions(w http.ResponseWriter, r *http.Req
 			return
 		}
 		nextHistory := append(append([]ComputeChatMessage(nil), msgs...), ComputeChatMessage{Role: "assistant", Content: strings.TrimSpace(reply)})
-		s.sessionCache.Put(computeClaudeSessionFingerprint(route.CLIModelArg, disableTools, nextHistory), sid)
+		s.sessionCache.Put(computeClaudeSessionFingerprint(callerKey, route.CLIModelArg, disableTools, nextHistory), sid)
 	}
 
-	if req.Stream {
-		reply, sid, streamErr := s.executeCLIStreaming(execCtx, w, route, disableTools, useSessionCache, prefixFP, resumeID, effort, promptText, lastPrompt, chatID, created)
+	resumePrompt := lastPrompt
+	if toolPromptBlock != "" {
+		resumePrompt = toolPromptBlock + "\n" + lastPrompt
+	}
+
+	if req.Stream && len(declaredTools) == 0 {
+		reply, sid, streamErr := s.executeCLIStreaming(execCtx, w, route, callerKey, disableTools, useSessionCache, prefixFP, resumeID, effort, promptText, resumePrompt, chatID, created)
+		s.recordEngineFinished(route.Engine.ID)
 		s.emitAudit(clientIP, route, true, start, streamErr == nil, lastPrompt, reply, streamErr)
 		if streamErr == nil {
 			storeSession(reply, sid)
@@ -1089,21 +1558,25 @@ func (s *GatewayServer) handleChatCompletions(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	reply, sid, execErr := s.executeCLINonStreaming(execCtx, route, disableTools, useSessionCache, prefixFP, resumeID, effort, promptText, lastPrompt)
+	reply, sid, execErr := s.executeCLINonStreaming(execCtx, route, callerKey, disableTools, useSessionCache, prefixFP, resumeID, effort, promptText, resumePrompt)
+	s.recordEngineFinished(route.Engine.ID)
 	if execErr != nil {
-		code := http.StatusBadGateway
-		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-			code = http.StatusGatewayTimeout
-		} else if isRateLimitText(execErr.Error()) {
-			s.markEngineCooldown(route.Engine.ID, "rate_limit")
-			code = http.StatusTooManyRequests
-		}
-		writeOpenAIError(w, code, "server_error", "cli_execution_failed", execErr.Error())
-		s.emitAudit(clientIP, route, false, start, false, lastPrompt, "", execErr)
+		auditErr := s.handleCLIFailure(w, route.Engine.ID, execErr, execCtx)
+		s.emitAudit(clientIP, route, req.Stream, start, false, lastPrompt, "", auditErr)
 		return
 	}
 	storeSession(reply, sid)
-	WriteJSON(w, http.StatusOK, buildOpenAIChatResponse(chatID, created, route.ResponseModel, reply))
+	toolCalls, remainingText := ParseStructuredToolCalls(reply, declaredTools)
+	if req.Stream {
+		emitBufferedOpenAISSE(w, chatID, created, route.ResponseModel, remainingText, toolCalls)
+		s.emitAudit(clientIP, route, true, start, true, lastPrompt, reply, nil)
+		return
+	}
+	if len(toolCalls) > 0 {
+		WriteJSON(w, http.StatusOK, buildOpenAIToolCallsResponse(chatID, created, route.ResponseModel, remainingText, toolCalls))
+	} else {
+		WriteJSON(w, http.StatusOK, buildOpenAIChatResponse(chatID, created, route.ResponseModel, reply))
+	}
 	s.emitAudit(clientIP, route, false, start, true, lastPrompt, reply, nil)
 }
 
@@ -1137,18 +1610,21 @@ func (s *GatewayServer) emitAudit(clientIP string, route gatewayModelRoute, stre
 	})
 }
 
-func (s *GatewayServer) resolveSessionsDir() string {
+func (s *GatewayServer) resolveSessionsDirForCaller(callerKey string) string {
 	s.mu.Lock()
 	dir := strings.TrimSpace(s.sessionsDir)
 	s.mu.Unlock()
-	if dir != "" {
-		_ = os.MkdirAll(dir, 0700)
-		return dir
+	if dir == "" {
+		dir = ComputeSandboxDir("gateway-sessions")
 	}
-	return ComputeSandboxDir("gateway-sessions")
+	if safe := strings.TrimSpace(callerKey); safe != "" && !strings.ContainsAny(safe, `/\`) && safe != "." && safe != ".." {
+		dir = filepath.Join(dir, safe)
+	}
+	_ = os.MkdirAll(dir, 0700)
+	return dir
 }
 
-func (s *GatewayServer) buildCLICommand(ctx context.Context, route gatewayModelRoute, stream, disableTools, sessionCache bool, resumeID, effort, stdinPrompt string) (*exec.Cmd, error) {
+func (s *GatewayServer) buildCLICommand(ctx context.Context, route gatewayModelRoute, callerKey string, stream, disableTools, sessionCache bool, resumeID, effort, stdinPrompt string) (*exec.Cmd, error) {
 	binPath := ResolveEngineBinaryPath(route.Engine)
 	if binPath == "" {
 		return nil, fmt.Errorf("引擎 %s 的 CLI 路径为空", route.Engine.ID)
@@ -1162,7 +1638,7 @@ func (s *GatewayServer) buildCLICommand(ctx context.Context, route gatewayModelR
 	switch route.Engine.ID {
 	case "claude-cli":
 		args = buildClaudeCLIArgsWithSession(stream, cleanModelArg, disableTools, sessionCache, resumeID, effort)
-		workDir = s.resolveSessionsDir()
+		workDir = s.resolveSessionsDirForCaller(callerKey)
 	case "codex-cli":
 		args = []string{"exec", "--skip-git-repo-check"}
 		if disableTools {
@@ -1191,9 +1667,9 @@ func (s *GatewayServer) buildCLICommand(ctx context.Context, route gatewayModelR
 	return cmd, nil
 }
 
-func (s *GatewayServer) executeCLINonStreaming(ctx context.Context, route gatewayModelRoute, disableTools, useSessionCache bool, prefixFP, resumeID, effort, fullPrompt, lastUserPrompt string) (string, string, error) {
+func (s *GatewayServer) executeCLINonStreaming(ctx context.Context, route gatewayModelRoute, callerKey string, disableTools, useSessionCache bool, prefixFP, resumeID, effort, fullPrompt, lastUserPrompt string) (string, string, error) {
 	runOnce := func(targetResumeID, prompt string) (string, string, error) {
-		cmd, err := s.buildCLICommand(ctx, route, false, disableTools, useSessionCache, targetResumeID, effort, prompt)
+		cmd, err := s.buildCLICommand(ctx, route, callerKey, false, disableTools, useSessionCache, targetResumeID, effort, prompt)
 		if err != nil {
 			return "", "", err
 		}
@@ -1205,8 +1681,10 @@ func (s *GatewayServer) executeCLINonStreaming(ctx context.Context, route gatewa
 				return "", "", errors.New("本地 CLI 推理超时")
 			}
 			errStr := strings.TrimSpace(string(StripUTF8BOM(stderr.Bytes())))
-			if errStr != "" {
-				return "", "", fmt.Errorf("%v: %s", err, SummarizeSingleLine(errStr, 180))
+			outErr := strings.TrimSpace(string(StripUTF8BOM(stdout.Bytes())))
+			combined := strings.TrimSpace(strings.Join([]string{errStr, outErr}, " "))
+			if combined != "" {
+				return "", "", fmt.Errorf("%v: %s", err, SummarizeSingleLine(combined, 240))
 			}
 			return "", "", err
 		}
@@ -1234,6 +1712,10 @@ func (s *GatewayServer) executeCLINonStreaming(ctx context.Context, route gatewa
 		if ctx.Err() != nil {
 			return "", "", err
 		}
+		// Never retry a second time when the account is restricted or rate-limited.
+		if ClassifyCLIError(err.Error(), s.now(), s.defaultUsageLimitCooldown()).Kind != CLIErrorNone {
+			return "", "", err
+		}
 		if s.sessionCache != nil && prefixFP != "" {
 			s.sessionCache.Delete(prefixFP)
 		}
@@ -1241,7 +1723,7 @@ func (s *GatewayServer) executeCLINonStreaming(ctx context.Context, route gatewa
 	return runOnce("", fullPrompt)
 }
 
-func (s *GatewayServer) executeCLIStreaming(ctx context.Context, w http.ResponseWriter, route gatewayModelRoute, disableTools, useSessionCache bool, prefixFP, resumeID, effort, fullPrompt, lastUserPrompt, chatID string, created int64) (string, string, error) {
+func (s *GatewayServer) executeCLIStreaming(ctx context.Context, w http.ResponseWriter, route gatewayModelRoute, callerKey string, disableTools, useSessionCache bool, prefixFP, resumeID, effort, fullPrompt, lastUserPrompt, chatID string, created int64) (string, string, error) {
 	flusher, _ := w.(http.Flusher)
 	sseStarted := false
 
@@ -1281,7 +1763,7 @@ func (s *GatewayServer) executeCLIStreaming(ctx context.Context, w http.Response
 		runCtx, runCancel := context.WithCancel(ctx)
 		defer runCancel()
 
-		cmd, err := s.buildCLICommand(runCtx, route, true, disableTools, useSessionCache, targetResumeID, effort, prompt)
+		cmd, err := s.buildCLICommand(runCtx, route, callerKey, true, disableTools, useSessionCache, targetResumeID, effort, prompt)
 		if err != nil {
 			return "", "", false, err
 		}
@@ -1361,29 +1843,25 @@ func (s *GatewayServer) executeCLIStreaming(ctx context.Context, w http.Response
 			finishSSE()
 			return reply, sid, nil
 		}
-		if !emitted && ctx.Err() == nil {
+		cls := ClassifyCLIError(err.Error(), s.now(), s.defaultUsageLimitCooldown())
+		if !emitted && ctx.Err() == nil && cls.Kind == CLIErrorNone {
 			if s.sessionCache != nil && prefixFP != "" {
 				s.sessionCache.Delete(prefixFP)
 			}
 		} else {
 			if sseStarted {
 				finishSSE()
-			} else {
-				writeOpenAIError(w, http.StatusBadGateway, "server_error", "cli_execution_failed", err.Error())
+				return reply, "", err
 			}
-			return reply, "", err
+			auditErr := s.handleCLIFailure(w, route.Engine.ID, err, ctx)
+			return reply, "", auditErr
 		}
 	}
 
 	reply, sid, emitted, err := runOnce("", fullPrompt)
 	if err != nil && !emitted {
-		code := http.StatusBadGateway
-		if isRateLimitText(err.Error()) {
-			s.markEngineCooldown(route.Engine.ID, "rate_limit")
-			code = http.StatusTooManyRequests
-		}
-		writeOpenAIError(w, code, "server_error", "cli_execution_failed", err.Error())
-		return "", "", err
+		auditErr := s.handleCLIFailure(w, route.Engine.ID, err, ctx)
+		return "", "", auditErr
 	}
 	finishSSE()
 	return reply, sid, err
@@ -1603,16 +2081,6 @@ func parseStreamJSONAll(outStr string, allowPlainText bool) (string, string, err
 	return strings.TrimSpace(p.emitted.String()), p.sessionID, nil
 }
 
-func isRateLimitText(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	for _, n := range []string{"429", "too many requests", "rate limit", "rate_limit", "insufficient_quota", "quota exceeded"} {
-		if strings.Contains(lower, n) {
-			return true
-		}
-	}
-	return false
-}
-
 func newOpenAIChatID() string {
 	var b [12]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -1637,6 +2105,100 @@ func buildOpenAIChatResponse(id string, created int64, model, content string) ma
 				"finish_reason": "stop",
 			},
 		},
+	}
+}
+
+func buildOpenAIToolCallsResponse(id string, created int64, model, content string, calls []OpenAIToolCall) map[string]any {
+	var contentVal any
+	if strings.TrimSpace(content) != "" {
+		contentVal = content
+	}
+	return map[string]any{
+		"id":      id,
+		"object":  "chat.completion",
+		"created": created,
+		"model":   model,
+		"choices": []map[string]any{
+			{
+				"index": 0,
+				"message": map[string]any{
+					"role":       "assistant",
+					"content":    contentVal,
+					"tool_calls": calls,
+				},
+				"finish_reason": "tool_calls",
+			},
+		},
+	}
+}
+
+func emitBufferedOpenAISSE(w http.ResponseWriter, id string, created int64, model, content string, calls []OpenAIToolCall) {
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	send := func(payload any) {
+		if b, err := json.Marshal(payload); err == nil {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+
+	send(buildOpenAIStreamChunk(id, created, model, "assistant", "", nil))
+	if strings.TrimSpace(content) != "" {
+		send(buildOpenAIStreamChunk(id, created, model, "", content, nil))
+	}
+	if len(calls) > 0 {
+		deltaCalls := make([]map[string]any, 0, len(calls))
+		for i, tc := range calls {
+			deltaCalls = append(deltaCalls, map[string]any{
+				"index": i,
+				"id":    tc.ID,
+				"type":  tc.Type,
+				"function": map[string]any{
+					"name":      tc.Function.Name,
+					"arguments": tc.Function.Arguments,
+				},
+			})
+		}
+		send(map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"delta":         map[string]any{"tool_calls": deltaCalls},
+					"finish_reason": nil,
+				},
+			},
+		})
+		send(map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   model,
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"delta":         map[string]any{},
+					"finish_reason": "tool_calls",
+				},
+			},
+		})
+	} else {
+		stop := "stop"
+		send(buildOpenAIStreamChunk(id, created, model, "", "", &stop))
+	}
+	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
 	}
 }
 

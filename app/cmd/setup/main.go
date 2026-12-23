@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	setupAppVersion      = "1.9.5"
+	setupAppVersion      = "1.12.1"
 	setupAppNameCN       = "AI 电脑助手安装程序"
 	setupTrayWndClass    = "CairnHelperTrayWnd"
 	setupSingleMutexName = "Local\\CairnHelper_SingleInstance_v1"
@@ -120,7 +120,7 @@ func extractEmbeddedFile(installDir, name string, data []byte) error {
 	}
 	if renameErr != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("替换 %s 失败（请先退出正在运行的成蹊电脑助手后重试）：%w", cleanName, renameErr)
+		return fmt.Errorf("替换 %s 失败（请先退出正在运行的 AI 电脑助手后重试）：%w", cleanName, renameErr)
 	}
 	return nil
 }
@@ -271,6 +271,7 @@ func main() {
 	showVersion := flag.Bool("version", false, "打印安装器版本号并退出")
 	noDesktop := flag.Bool("no-desktop-shortcut", false, "不创建桌面快捷方式")
 	noLaunch := flag.Bool("no-launch", false, "安装完成后不自动启动主程序")
+	noWorkBuddyBootstrap := flag.Bool("no-workbuddy-bootstrap", false, "安装完成后不自动检测并配置 WorkBuddy")
 	silent := flag.Bool("silent", false, "静默安装（出错不弹窗）")
 	extractOnlyDir := flag.String("extract-only", "", "仅将内嵌全部组件释放到指定目录后退出（用于离线校验，不修改注册表或启动主程序）")
 	flag.Parse()
@@ -325,6 +326,9 @@ func main() {
 	}
 	if *noLaunch {
 		args = append(args, "--no-launch")
+	}
+	if *noWorkBuddyBootstrap {
+		args = append(args, "--auto-bootstrap-workbuddy=false")
 	}
 
 	cmd := exec.Command(targetExe, args...)

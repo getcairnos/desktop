@@ -53,8 +53,8 @@ const (
 	logPixelsX          = 88
 	defaultSystemDPI    = 96
 	PanelWindowWidth    = 436
-	PanelWindowHeight   = 580
-	PanelWindowSizeFlag = "--window-size=436,580"
+	PanelWindowHeight   = 640
+	PanelWindowSizeFlag = "--window-size=436,640"
 )
 
 type winWorkAreaRect struct {

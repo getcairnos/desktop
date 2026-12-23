@@ -33,7 +33,7 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 		`<title>AI 电脑助手</title>`,
 		`id="popoverTopbar"`,
 		`id="brandFaviconLink"`,
-		`/favicon.png?v=cairn2`,
+		`/favicon.png?v=cairn3`,
 	} {
 		if !strings.Contains(html, must) {
 			t.Fatalf("P0-3 HTML missing brand element %q", must)
