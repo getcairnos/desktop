@@ -107,6 +107,11 @@ if ($version -cnotmatch '^v\d+\.\d+\.\d+$') {
     Add-Err "version: must match vX.Y.Z (got '$version')"
 }
 
+$minCoreVersion = if ($null -eq $doc.min_core_version) { "" } else { [string]$doc.min_core_version }
+if ($minCoreVersion -cnotmatch '^\d+\.\d+\.\d+$') {
+    Add-Err "min_core_version: must match X.Y.Z (got '$minCoreVersion')"
+}
+
 Test-Sha256 "sha256" $doc.sha256
 Test-Sha256 "zip_sha256" $doc.zip_sha256
 Test-Sha256 "setup_sha256" $doc.setup_sha256

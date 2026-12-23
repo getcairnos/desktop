@@ -324,6 +324,7 @@ jobs:
             filename                  = "CairnHelper.exe"
             version                   = $verTag
             version_display           = $verDisplay
+            min_core_version          = "1.0.0"
             sha256                    = $exeHash
             size_bytes                = [int64]$exeInfo.Length
             zip_filename              = $zipName

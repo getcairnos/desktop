@@ -4,6 +4,7 @@
     "filename":  "CairnHelper.exe",
     "version":  "v1.13.0",
     "version_display":  "v1.13.0 (1223-0548)",
+    "min_core_version":  "1.0.0",
     "sha256":  "f98dca9a1d75dd7554e27610f49b50b35cc47fb224c49807fb97aba911be7614",
     "size_bytes":  23304704,
     "zip_filename":  "CairnHelper-v1.13.0-windows-amd64.zip",

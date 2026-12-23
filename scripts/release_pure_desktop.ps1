@@ -431,6 +431,7 @@ $manifestObj = [ordered]@{
     filename                      = "CairnHelper.exe"
     version                       = $VerTag
     version_display               = $VerDisplay
+    min_core_version              = "1.0.0"
     sha256                        = $exeHash
     size_bytes                    = [int64]$exeInfo.Length
     zip_filename                  = $ZipName
@@ -457,7 +458,7 @@ $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
 
 # Self-verify latest.json contract
 $parsed = Get-Content -Path $LatestJson -Raw -Encoding UTF8 | ConvertFrom-Json
-if (-not $parsed.ok -or -not $parsed.available -or $parsed.version -ne $VerTag -or $parsed.sha256 -ne $exeHash -or $parsed.size_bytes -ne [int64]$exeInfo.Length -or $parsed.zip_sha256 -ne $zipHash -or $parsed.zip_size_bytes -ne [int64]$zipInfo.Length -or $parsed.zip_filename -ne $ZipName -or $parsed.zip_download_url -ne $DownloadURL -or $parsed.setup_filename -ne $SetupName -or $parsed.setup_sha256 -ne $setupHash -or $parsed.setup_size_bytes -ne [int64]$setupInfo.Length -or $parsed.setup_download_url -ne $SetupDownloadURL -or $parsed.setup_latest_filename -ne $SetupLatestName -or $parsed.setup_latest_download_url -ne $SetupLatestDownloadURL -or $parsed.setup_zip_filename -ne $SetupZipName -or $parsed.setup_zip_sha256 -ne $setupZipHash -or $parsed.setup_zip_size_bytes -ne [int64]$setupZipInfo.Length -or $parsed.setup_zip_download_url -ne $SetupZipDownloadURL -or $parsed.setup_zip_latest_filename -ne $SetupZipLatestName -or $parsed.setup_zip_latest_download_url -ne $SetupZipLatestDownloadURL -or $parsed.download_url -ne $DownloadURL) {
+if (-not $parsed.ok -or -not $parsed.available -or $parsed.version -ne $VerTag -or $parsed.min_core_version -ne "1.0.0" -or $parsed.sha256 -ne $exeHash -or $parsed.size_bytes -ne [int64]$exeInfo.Length -or $parsed.zip_sha256 -ne $zipHash -or $parsed.zip_size_bytes -ne [int64]$zipInfo.Length -or $parsed.zip_filename -ne $ZipName -or $parsed.zip_download_url -ne $DownloadURL -or $parsed.setup_filename -ne $SetupName -or $parsed.setup_sha256 -ne $setupHash -or $parsed.setup_size_bytes -ne [int64]$setupInfo.Length -or $parsed.setup_download_url -ne $SetupDownloadURL -or $parsed.setup_latest_filename -ne $SetupLatestName -or $parsed.setup_latest_download_url -ne $SetupLatestDownloadURL -or $parsed.setup_zip_filename -ne $SetupZipName -or $parsed.setup_zip_sha256 -ne $setupZipHash -or $parsed.setup_zip_size_bytes -ne [int64]$setupZipInfo.Length -or $parsed.setup_zip_download_url -ne $SetupZipDownloadURL -or $parsed.setup_zip_latest_filename -ne $SetupZipLatestName -or $parsed.setup_zip_latest_download_url -ne $SetupZipLatestDownloadURL -or $parsed.download_url -ne $DownloadURL) {
     Fail "latest.json 契约校验失败"
 }
 

@@ -17,6 +17,7 @@ app/cmd/setup/*.syso
 # Logs & temporary files
 *.log
 *.tmp
+coscli_output/
 
 # Local runtime state & secrets
 .env
