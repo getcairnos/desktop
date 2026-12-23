@@ -138,6 +138,29 @@ if ($violations.Count -gt 0) {
 }
 Write-Host ("  -> 纯白合规扫描通过：共检查 {0} 个源码与文档文件，0 违规。" -f $scanTargets.Count) -ForegroundColor Green
 
+# SignPath Foundation open-source compliance guard (when public repo contains CODE_SIGNING_POLICY.md)
+$codeSigningPolicyPath = Join-Path $RepoRoot "CODE_SIGNING_POLICY.md"
+$readmePath            = Join-Path $RepoRoot "README.md"
+if ((Test-Path $codeSigningPolicyPath) -and (Test-Path $readmePath)) {
+    $readmeRaw = Get-Content -Path $readmePath -Raw -Encoding UTF8
+    $requiredSignPathMarkers = @(
+        "Free code signing provided by",
+        "SignPath Foundation",
+        "CODE_SIGNING_POLICY.md",
+        "SECURITY.md"
+    )
+    $missingMarkers = @()
+    foreach ($m in $requiredSignPathMarkers) {
+        if ($readmeRaw -notmatch [regex]::Escape($m)) {
+            $missingMarkers += $m
+        }
+    }
+    if ($missingMarkers.Count -gt 0) {
+        Fail ("SignPath 合规防呆门禁拦截：README.md 缺失必需声明（疑似被内部文档误覆盖）: " + ($missingMarkers -join ", "))
+    }
+    Write-Host "  -> SignPath 开源合规门禁通过：README.md 致谢声明与策略链接完整。" -ForegroundColor Green
+}
+
 if ($ComplianceOnly) {
     Write-Host "`n[ComplianceOnly] 纯白合规扫描已通过，跳过构建与打包。" -ForegroundColor Green
     exit 0
@@ -455,7 +478,7 @@ if (-not $ghCmd) {
 }
 
 Write-Host "`n[5/5] 发布至 GitHub Release ($GitHubRepo / $VerTag)..." -ForegroundColor Yellow
-$releaseNotes = "CairnHelper $VerDisplay pure-white Windows amd64 release.`n`n- SHA-256 ($SetupZipName): $setupZipHash`n- SHA-256 ($SetupZipLatestName): $setupZipLatestHash`n- SHA-256 ($ZipName): $zipHash`n- SHA-256 ($SetupName): $setupHash`n- SHA-256 ($SetupLatestName): $setupLatestHash`n- SHA-256 (CairnHelper.exe): $exeHash"
+$releaseNotes = "CairnHelper $VerDisplay pure-white Windows amd64 release.`n`n- SHA-256 ($SetupZipName): $setupZipHash`n- SHA-256 ($SetupZipLatestName): $setupZipLatestHash`n- SHA-256 ($ZipName): $zipHash`n- SHA-256 ($SetupName): $setupHash`n- SHA-256 ($SetupLatestName): $setupLatestHash`n- SHA-256 (CairnHelper.exe): $exeHash`n`nFree code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org)."
 & $ghCmd.Source release create $VerTag $ZipPath $SetupPath $SetupLatestPath $SetupZipPath $SetupZipLatestPath $LatestJson $SumsPath --repo $GitHubRepo --title "CairnHelper $VerTag" --notes $releaseNotes
 if ($LASTEXITCODE -ne 0) {
     Fail "gh release create 失败 (exit=$LASTEXITCODE)"
