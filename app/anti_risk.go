@@ -338,13 +338,23 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 				},
 			}
 		} else {
+			dualDNS := in.LocalConflicts.DualNICDNS
+			canFixDualDNS := dualDNS != nil && dualDNS.HasConflict && dualDNS.CanAutoFix
 			title = "检测到本机 DNS 未指向路由器"
-			reasons = append(reasons, fmt.Sprintf("当前网卡 DNS（%s）未指向路由器", strings.Join(in.LocalConflicts.DNSServers, ", ")))
+			if dualDNS != nil && dualDNS.HasConflict && strings.TrimSpace(dualDNS.Summary) != "" {
+				title = "检测到双网卡 / 异网段 DNS 冲突"
+				reasons = append(reasons, dualDNS.Summary)
+			} else {
+				reasons = append(reasons, fmt.Sprintf("当前网卡 DNS（%s）未指向路由器", strings.Join(in.LocalConflicts.DNSServers, ", ")))
+			}
 			guidance = "请点击「打开网络连接面板」将网卡 DNS 设为自动获取（DHCP）或指向路由器 IP，完成后可刷新 DNS 缓存并点击「重新检测」复核。"
+			if canFixDualDNS && strings.TrimSpace(dualDNS.ActionPlan) != "" {
+				guidance = dualDNS.ActionPlan
+			}
 			if hasHosts {
 				title = "检测到本机 DNS 未指向路由器且 hosts 覆盖 AI 域名"
 				reasons = append(reasons, fmt.Sprintf("hosts 文件包含 AI 域名覆盖（%s）", strings.Join(in.LocalConflicts.HostsOverrideDomains, ", ")))
-				guidance = "建议先点击「清理冲突 hosts（需授权）」自动备份并注释冲突 AI 域名，再在网络连接面板将网卡 DNS 恢复为自动获取（DHCP），完成后点击「重新检测」复核。"
+				guidance = "建议先点击「清理冲突 hosts（需授权）」自动备份并注释冲突 AI 域名，再一键修复本机 DNS 冲突或在网络连接面板恢复自动获取（DHCP），完成后点击「重新检测」复核。"
 				actions = []AntiRiskCardAction{
 					{
 						ID:       "clean_hosts_conflicts",
@@ -352,6 +362,48 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 						Kind:     "repair",
 						Style:    "primary",
 						Endpoint: "/api/anti-risk/clean-hosts",
+					},
+				}
+				if canFixDualDNS {
+					actions = append(actions, AntiRiskCardAction{
+						ID:       "fix_dns_conflict",
+						Label:    "一键修复本机 DNS 冲突",
+						Kind:     "repair",
+						Style:    "primary",
+						Endpoint: "/api/fix/dns-conflict",
+					})
+				}
+				actions = append(actions,
+					AntiRiskCardAction{
+						ID:       "open_net_panel",
+						Label:    "打开网络连接面板",
+						Kind:     "repair",
+						Style:    "soft",
+						Endpoint: "/api/repair/open-net-panel",
+					},
+					AntiRiskCardAction{
+						ID:       "flush_dns",
+						Label:    "刷新本机 DNS 缓存",
+						Kind:     "repair",
+						Style:    "soft",
+						Endpoint: "/api/flush-dns",
+					},
+					AntiRiskCardAction{
+						ID:       "open_hosts_dir",
+						Label:    "打开 hosts 目录",
+						Kind:     "repair",
+						Style:    "soft",
+						Endpoint: "/api/repair/open-hosts-dir",
+					},
+				)
+			} else if canFixDualDNS {
+				actions = []AntiRiskCardAction{
+					{
+						ID:       "fix_dns_conflict",
+						Label:    "一键修复本机 DNS 冲突",
+						Kind:     "repair",
+						Style:    "primary",
+						Endpoint: "/api/fix/dns-conflict",
 					},
 					{
 						ID:       "open_net_panel",
@@ -366,13 +418,6 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 						Kind:     "repair",
 						Style:    "soft",
 						Endpoint: "/api/flush-dns",
-					},
-					{
-						ID:       "open_hosts_dir",
-						Label:    "打开 hosts 目录",
-						Kind:     "repair",
-						Style:    "soft",
-						Endpoint: "/api/repair/open-hosts-dir",
 					},
 				}
 			} else {
@@ -392,6 +437,15 @@ func (m *AntiRiskGuardManager) EvaluateAlerts(in AntiRiskEvalInput) AntiRiskAler
 						Endpoint: "/api/flush-dns",
 					},
 				}
+			}
+			if dualDNS != nil && dualDNS.HasSnapshot {
+				actions = append(actions, AntiRiskCardAction{
+					ID:       "restore_dns_conflict",
+					Label:    "还原 DNS/网卡快照",
+					Kind:     "repair",
+					Style:    "soft",
+					Endpoint: "/api/fix/dns-conflict/restore",
+				})
 			}
 			actions = append(actions, AntiRiskCardAction{
 				ID:    "recheck_alerts",

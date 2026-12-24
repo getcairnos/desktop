@@ -15,8 +15,8 @@ import (
 )
 
 func TestV1130VersionAndDefaultPassword(t *testing.T) {
-	if AppVersion != "1.14.6" {
-		t.Fatalf("expected AppVersion 1.14.6, got %q", AppVersion)
+	if AppVersion != "1.14.7" {
+		t.Fatalf("expected AppVersion 1.14.7, got %q", AppVersion)
 	}
 	if wizardDefaultCudyPassword != "12345678" {
 		t.Fatalf("expected wizardDefaultCudyPassword 12345678, got %q", wizardDefaultCudyPassword)

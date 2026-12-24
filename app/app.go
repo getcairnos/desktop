@@ -73,6 +73,7 @@ type AppController struct {
 	deviceEnv      *DeviceEnvReporter
 	procCatalog    *ProcessCatalogManager
 	repair         *RepairManager
+	dualNICDNS     *DualNICDNSFixManager
 	antiRisk       *AntiRiskGuardManager
 	antiBan        *AntiBanGuardManager
 	compute        *ComputeBridgeManager
@@ -600,6 +601,11 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		}
 	})
 	a.repair.SetTrustedAdaptersProvider(a.GetTrustedVirtualAdapters)
+	a.dualNICDNS = NewDualNICDNSFixManager("", func() {
+		if a.deviceEnv != nil {
+			a.deviceEnv.TriggerReport()
+		}
+	})
 	a.selfUpdate = NewSelfUpdateManager(
 		a.getRouterConnSnapshot,
 		a.getRoamingProxyPort,
@@ -4108,13 +4114,101 @@ func (a *AppController) syncProcessCatalogWithContext(parentCtx context.Context)
 	}
 }
 
+func (a *AppController) isVerifiedCairnLANForDNSFix() (string, bool, string) {
+	ip, _, creds := a.getRouterConnSnapshot()
+	connected := creds != nil && strings.TrimSpace(creds.McpToken) != ""
+	if !connected || strings.TrimSpace(ip) == "" {
+		return ip, false, "当前尚未配对成蹊路由器，为防止误操作已禁止自动断开网卡。"
+	}
+	if a.roaming != nil {
+		rst := a.roaming.Status()
+		if !rst.LANVerified && strings.TrimSpace(rst.LANMismatchReason) != "" {
+			return ip, false, "当前局域网设备与已配对的成蹊路由器指纹不匹配（可能处于异地同名网段），为防止误断当前上网网卡已禁止自动修复。"
+		}
+	}
+	return ip, true, ""
+}
+
 func (a *AppController) GetRepairStatus() RepairStatusResponse {
 	if a.repair == nil {
 		return RepairStatusResponse{CheckedAt: time.Now().Format(time.RFC3339)}
 	}
 	ip, _, creds := a.getRouterConnSnapshot()
 	connected := creds != nil && strings.TrimSpace(creds.McpToken) != ""
-	return a.repair.Status(ip, connected, a.isOwnRoamingActive())
+	resp := a.repair.Status(ip, connected, a.isOwnRoamingActive())
+	if a.dualNICDNS != nil {
+		hasSnap, savedAt, sum := a.dualNICDNS.HasSnapshot()
+		_, verifiedLAN, _ := a.isVerifiedCairnLANForDNSFix()
+		shouldInspect := verifiedLAN && (resp.Conflicts.DNSBypass || len(resp.Conflicts.DNSServers) > 1 || len(resp.Conflicts.DefaultGateways) > 1 || hasSnap)
+		if shouldInspect && (a.dualNICDNS.HasCustomOps() || !isRunningUnderGoTest()) {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			dnsSt := a.dualNICDNS.Inspect(ctx, ip)
+			cancel()
+			resp.Conflicts.DualNICDNS = &dnsSt
+			if dnsSt.HasConflict {
+				resp.Conflicts.DNSBypass = true
+				resp.Conflicts.AnyConflict = true
+			}
+		} else if hasSnap {
+			resp.Conflicts.DualNICDNS = &DualNICDNSStatus{
+				CheckedAt:       time.Now().Format(time.RFC3339),
+				RouterIP:        ip,
+				HasSnapshot:     true,
+				SnapshotSavedAt: savedAt,
+				SnapshotSummary: sum,
+			}
+		}
+	}
+	return resp
+}
+
+func (a *AppController) GetDualNICDNSStatus(ctx context.Context) DualNICDNSStatus {
+	if a.dualNICDNS == nil {
+		return DualNICDNSStatus{CheckedAt: time.Now().Format(time.RFC3339)}
+	}
+	ip, ok, reason := a.isVerifiedCairnLANForDNSFix()
+	hasSnap, savedAt, sum := a.dualNICDNS.HasSnapshot()
+	if !ok {
+		return DualNICDNSStatus{
+			CheckedAt:       time.Now().Format(time.RFC3339),
+			RouterIP:        ip,
+			CanAutoFix:      false,
+			SafetyBlocked:   true,
+			SafetyReason:    reason,
+			Summary:         reason,
+			HasSnapshot:     hasSnap,
+			SnapshotSavedAt: savedAt,
+			SnapshotSummary: sum,
+		}
+	}
+	return a.dualNICDNS.Inspect(ctx, ip)
+}
+
+func (a *AppController) FixDualNICDNSConflict(ctx context.Context) (DualNICDNSFixResult, error) {
+	if a.dualNICDNS == nil {
+		return DualNICDNSFixResult{OK: false, Action: "fix_dns_conflict", Message: "DNS 冲突修复模块未初始化"}, fmt.Errorf("DNS 冲突修复模块未初始化")
+	}
+	ip, ok, reason := a.isVerifiedCairnLANForDNSFix()
+	if !ok {
+		hasSnap, savedAt, sum := a.dualNICDNS.HasSnapshot()
+		return DualNICDNSFixResult{
+			OK:              false,
+			Action:          "fix_dns_conflict",
+			Message:         reason,
+			SafetyBlocked:   true,
+			HasSnapshot:     hasSnap,
+			SnapshotSavedAt: savedAt,
+			SnapshotSummary: sum,
+		}, fmt.Errorf("%s", reason)
+	}
+	return a.dualNICDNS.Fix(ctx, ip)
+}
+
+func (a *AppController) RestoreDualNICDNSSnapshot(ctx context.Context) (DualNICDNSFixResult, error) {
+	if a.dualNICDNS == nil {
+		return DualNICDNSFixResult{OK: false, Action: "restore_dns_conflict", Message: "DNS 冲突修复模块未初始化"}, fmt.Errorf("DNS 冲突修复模块未初始化")
+	}
+	return a.dualNICDNS.Restore(ctx)
 }
 
 func (a *AppController) RepairSystemProxy() (RepairActionResult, error) {

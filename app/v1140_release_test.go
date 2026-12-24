@@ -10,8 +10,8 @@ import (
 )
 
 func TestV1140VersionAndCleanUIContracts(t *testing.T) {
-	if AppVersion != "1.14.6" {
-		t.Fatalf("expected AppVersion 1.14.6, got %q", AppVersion)
+	if AppVersion != "1.14.7" {
+		t.Fatalf("expected AppVersion 1.14.7, got %q", AppVersion)
 	}
 	// 1. WorkBuddy UI clutter & raw JSON preview wall must be absent
 	for _, forbidden := range []string{

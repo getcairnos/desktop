@@ -674,6 +674,10 @@ const panelBodyHTML = `<body>
           <div class="pill-action-text" id="localPillActionText"></div>
           <div class="pill-action-btns" id="localPillActionBtns"></div>
         </div>
+        <div class="repair-bar hidden" id="dualNicDnsBanner" role="status" aria-live="polite">
+          <span class="repair-bar-text" id="dualNicDnsBannerText"></span>
+          <div class="pill-action-btns" id="dualNicDnsBannerBtns"></div>
+        </div>
         <div class="overview-exit-cta hidden" id="overviewExitCtaBar" role="status" aria-live="polite">
           <span class="overview-exit-cta-text" id="overviewExitCtaText">尚未接入专属云服务器，接入后即可点亮稳定出口</span>
           <button type="button" class="btn btn-xs btn-primary" id="btnOverviewJumpVPS">去一键接入云服务器 →</button>
@@ -1623,7 +1627,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.14.6 · CairnOS</span>
+        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.14.7 · CairnOS</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

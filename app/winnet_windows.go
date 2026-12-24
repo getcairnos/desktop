@@ -186,6 +186,102 @@ func collectWindowsNetworkSnapshot() adapterSnapshot {
 	return snap
 }
 
+type winAdapterIPv4Detail struct {
+	Name        string
+	Description string
+	Index       uint32
+	Gateways    []string
+	IPv4CIDRs   []string
+}
+
+// collectWindowsAdapterIPv4Details returns per-interface IPv4 addresses, gateways, and descriptions
+// for all active non-loopback, non-VPN physical interfaces (zero subprocesses).
+func collectWindowsAdapterIPv4Details() []winAdapterIPv4Detail {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	upByIdx := make(map[uint32]net.Interface)
+	order := make([]uint32, 0, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		idx := uint32(iface.Index)
+		upByIdx[idx] = iface
+		order = append(order, idx)
+	}
+
+	descByIdx := make(map[uint32]string)
+	gwByIdx := make(map[uint32][]string)
+	var bufLen uint32 = 16 * 1024
+	buf := make([]byte, bufLen)
+	r0, _, _ := procGetAdaptersInfo.Call(
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&bufLen)),
+	)
+	if r0 == errBufferOverflow && bufLen > 0 && bufLen <= 4*1024*1024 {
+		buf = make([]byte, bufLen)
+		r0, _, _ = procGetAdaptersInfo.Call(
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&bufLen)),
+		)
+	}
+	if r0 == 0 && len(buf) >= int(unsafe.Sizeof(winIPAdapterInfo{})) {
+		for cur := (*winIPAdapterInfo)(unsafe.Pointer(&buf[0])); cur != nil; cur = cur.Next {
+			desc := cStringBytes(cur.Description[:])
+			if desc != "" {
+				descByIdx[cur.Index] = desc
+			}
+			if _, ok := upByIdx[cur.Index]; !ok {
+				continue
+			}
+			seenGW := make(map[string]bool)
+			for gw := &cur.GatewayList; gw != nil; gw = gw.Next {
+				ip := cStringBytes(gw.IPAddress[:])
+				if ip != "" && ip != "0.0.0.0" && !seenGW[ip] {
+					seenGW[ip] = true
+					gwByIdx[cur.Index] = append(gwByIdx[cur.Index], ip)
+				}
+			}
+		}
+	}
+
+	var out []winAdapterIPv4Detail
+	for _, idx := range order {
+		iface := upByIdx[idx]
+		desc := descByIdx[idx]
+		lowName := strings.ToLower(strings.TrimSpace(iface.Name))
+		if strings.Contains(lowName, "cairn") || strings.EqualFold(lowName, easyTierTunDevName) {
+			continue
+		}
+		if vpn := DetectVpnAdapters([]AdapterItem{{Name: iface.Name, Description: desc, Status: "Up"}}); len(vpn.VpnTunAdapters) > 0 {
+			continue
+		}
+		var cidrs []string
+		if addrs, err := iface.Addrs(); err == nil {
+			for _, addr := range addrs {
+				ipNet, ok := addr.(*net.IPNet)
+				if !ok || ipNet == nil || ipNet.IP.To4() == nil {
+					continue
+				}
+				if ipNet.IP.IsLinkLocalUnicast() {
+					continue
+				}
+				cidrs = append(cidrs, ipNet.String())
+			}
+		}
+		out = append(out, winAdapterIPv4Detail{
+			Name:        iface.Name,
+			Description: desc,
+			Index:       idx,
+			Gateways:    gwByIdx[idx],
+			IPv4CIDRs:   cidrs,
+		})
+	}
+	return out
+}
+
 type mibIPNetRow struct {
 	Index       uint32
 	PhysAddrLen uint32

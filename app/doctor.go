@@ -344,6 +344,7 @@ type LocalOSConflictSnapshot struct {
 	DefaultGateways      []string              `json:"default_gateways"`
 	DNSServers           []string              `json:"dns_servers"`
 	DNSBypass            bool                  `json:"dns_bypass"`
+	DualNICDNS           *DualNICDNSStatus     `json:"dual_nic_dns,omitempty"`
 	DoHBypass            bool                  `json:"doh_bypass"`
 	DoHServers           []string              `json:"doh_servers,omitempty"`
 	IPv6DirectLeak       bool                  `json:"ipv6_direct_leak"`
@@ -488,7 +489,8 @@ func CheckWinHTTPProxy() WinHTTPProxyCheck {
 }
 
 // EvaluateDNSBypass returns true when connected to a Cairn router and the active NIC DNS servers
-// do not point to the Cairn router IP (indicating manual DNS override bypassing router smart DNS).
+// do not point exclusively to the Cairn router IP (indicating manual static DNS override or a
+// secondary NIC introducing a foreign-subnet DNS server that splits/leaks DNS queries).
 func EvaluateDNSBypass(connected bool, routerIP string, dnsServers []string) bool {
 	if !connected {
 		return false
@@ -497,7 +499,19 @@ func EvaluateDNSBypass(connected bool, routerIP string, dnsServers []string) boo
 	if rip == "" || len(dnsServers) == 0 {
 		return false
 	}
-	return !containsString(dnsServers, rip)
+	hasRouter := false
+	for _, s := range dnsServers {
+		clean := strings.TrimSpace(s)
+		if clean == "" {
+			continue
+		}
+		if strings.EqualFold(clean, rip) {
+			hasRouter = true
+			continue
+		}
+		return true
+	}
+	return !hasRouter
 }
 
 func extractUniqueHostsDomains(h HostsFileCheck) []string {

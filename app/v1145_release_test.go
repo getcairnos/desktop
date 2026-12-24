@@ -31,12 +31,12 @@ func (r *v1145MockSSHRunner) Run(ctx context.Context, cmd string) (string, strin
 func (r *v1145MockSSHRunner) Close() error { return nil }
 
 func TestV1145VersionAndUXAssets(t *testing.T) {
-	if AppVersion != "1.14.6" {
-		t.Fatalf("expected AppVersion 1.14.6, got %q", AppVersion)
+	if AppVersion != "1.14.7" {
+		t.Fatalf("expected AppVersion 1.14.7, got %q", AppVersion)
 	}
 
 	for _, want := range []string{
-		`v1.14.6 · CairnOS`,
+		`v1.14.7 · CairnOS`,
 		`id="btnVPSDeployModeTunnel"`,
 		`id="btnVPSDeployModeEgress"`,
 		`id="btnWizVpsModeTunnel"`,
