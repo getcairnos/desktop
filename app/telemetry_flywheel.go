@@ -59,6 +59,26 @@ var allowedTelemetryFields = map[string]bool{
 	"step":                     true,
 	"error_code":               true,
 	"duration_bucket":          true,
+	"intent_id":                true,
+	"kb_id":                    true,
+	"tier":                     true,
+	"os_family":                true,
+}
+
+var telemetrySafeIDRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9_.\-]{0,63}$`)
+
+// AssistantFeedbackPayload is a 100% anonymized zero-PII feedback event for L0/L1/L2 assistant responses.
+// It NEVER contains raw user query text, IPs, emails, domains, accounts, or tokens.
+type AssistantFeedbackPayload struct {
+	SchemaVersion  int    `json:"schema_version"`
+	EventType      string `json:"event_type"`
+	AppVersion     string `json:"app_version"`
+	IntentID       string `json:"intent_id,omitempty"`
+	KBID           string `json:"kb_id,omitempty"`
+	Tier           string `json:"tier"`
+	Outcome        string `json:"outcome"` // "resolved" | "unresolved"
+	OSFamily       string `json:"os_family"`
+	ReportedBucket string `json:"reported_bucket"`
 }
 
 // RiskBlackboxSnapshot is a 100% anonymized, zero-PII diagnostic snapshot for
@@ -584,6 +604,55 @@ func BuildOnboardOutcomePayload(model, stage, outcome string, step int, rawErr s
 		DurationBucket: classifyOnboardDurationBucket(elapsed),
 		ReportedBucket: time.Now().UTC().Format("2006-01-02"),
 	}
+}
+
+func sanitizeAssistantTelemetryID(raw string) string {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if clean == "" || !telemetrySafeIDRegex.MatchString(clean) {
+		return ""
+	}
+	if telemetryTokenRegex.MatchString(clean) ||
+		telemetryIPv4Regex.MatchString(clean) ||
+		telemetryEmailRegex.MatchString(clean) ||
+		telemetryMACRegex.MatchString(clean) ||
+		telemetryUserPathRegex.MatchString(clean) {
+		return ""
+	}
+	return clean
+}
+
+// BuildAssistantFeedbackPayload constructs a strictly sanitized, zero-PII feedback event.
+// Raw user input is NEVER accepted; unknown or PII-like IDs are dropped and OS family is normalized.
+func BuildAssistantFeedbackPayload(intentID, kbID, tier, outcome, osFamily string) (AssistantFeedbackPayload, error) {
+	cleanOutcome := strings.ToLower(strings.TrimSpace(outcome))
+	if cleanOutcome != "resolved" && cleanOutcome != "unresolved" {
+		return AssistantFeedbackPayload{}, fmt.Errorf("invalid feedback outcome")
+	}
+	cleanTier := strings.TrimSpace(tier)
+	switch cleanTier {
+	case AssistantTierL0, AssistantTierL1, AssistantTierL2, AssistantTierL2Graceful:
+	default:
+		cleanTier = "unknown"
+	}
+	cleanIntent := sanitizeAssistantTelemetryID(intentID)
+	cleanKB := sanitizeAssistantTelemetryID(kbID)
+	cleanOS := strings.ToLower(strings.TrimSpace(osFamily))
+	switch cleanOS {
+	case "windows", "darwin", "linux":
+	default:
+		cleanOS = "other"
+	}
+	return AssistantFeedbackPayload{
+		SchemaVersion:  1,
+		EventType:      "assistant_feedback",
+		AppVersion:     AppVersion,
+		IntentID:       cleanIntent,
+		KBID:           cleanKB,
+		Tier:           cleanTier,
+		Outcome:        cleanOutcome,
+		OSFamily:       cleanOS,
+		ReportedBucket: time.Now().UTC().Format("2006-01-02"),
+	}, nil
 }
 
 // SubmitAnonymousPayload validates the payload locally (hard PII gate) and posts it to

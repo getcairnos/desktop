@@ -2807,6 +2807,12 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
   font-size: 14px;
   line-height: 1;
 }
+.intent-result-title {
+  font-size: var(--text-action);
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+}
 .intent-result-answer {
   font-size: var(--text-body);
   line-height: 1.5;
@@ -2817,12 +2823,99 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
   max-height: 160px;
   overflow-y: auto;
 }
+.intent-result-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.intent-result-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+.intent-suggestion-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 5px 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.intent-suggestion-btn:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.intent-suggestion-title {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+.intent-suggestion-tag {
+  font-size: 11px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.assistant-spotlight {
+  box-shadow: 0 0 0 2px var(--primary), 0 0 0 5px var(--primary-soft) !important;
+  transition: box-shadow 0.25s ease;
+}
 .intent-result-meta {
   font-size: 11px;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.intent-result-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--border);
+}
+.intent-feedback-label {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.intent-feedback-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.zero-lines-cloud-card {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.zero-lines-cloud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.zero-lines-cloud-desc {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  margin-top: 6px;
 }
 .stage3-inline-banner {
   display: flex;
@@ -5078,6 +5171,16 @@ input.vps-input {
   gap: 5px;
   flex-shrink: 0;
 }
+.router-manage-maint-row {
+  flex-wrap: wrap;
+}
+.router-manage-maint-row .router-manage-info {
+  flex: 1 1 200px;
+}
+.router-manage-maint-row .router-manage-actions {
+  flex-shrink: 1;
+  max-width: 100%;
+}
 .router-manage-inline-row {
   display: flex;
   align-items: center;
@@ -5216,6 +5319,137 @@ input.vps-input {
   text-overflow: ellipsis;
   font-size: 11.5px;
   padding: 5px 6px;
+}
+/* 3.0 一键接入本机 AI 工具（本机固定入口 + Claude Code 双档 + WorkBuddy） */
+.ai-facade-bar {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card-alt);
+  margin-bottom: 8px;
+  min-width: 0;
+}
+.ai-facade-url-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ai-facade-lbl {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ai-facade-url {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-facade-meta {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-tool-card {
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card-alt);
+  margin-bottom: 8px;
+  min-width: 0;
+}
+.ai-tool-card:last-of-type {
+  margin-bottom: 4px;
+}
+.ai-tool-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.ai-tool-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.ai-tool-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ai-tool-path {
+  margin-top: 4px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-tool-seg {
+  margin-top: 7px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 100%;
+}
+.ai-tool-seg .seg-btn {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11.5px;
+  padding: 5px 6px;
+}
+.ai-tool-actions {
+  margin-top: 7px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ai-tool-probe {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-tool-probe.ok {
+  color: #16a34a;
+}
+.ai-tool-probe.warn {
+  color: #d97706;
+}
+.ai-tool-receipt {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-strong);
+  background: var(--card);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-2);
+  word-break: break-all;
+}
+.ai-tool-receipt-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 </style>
 </head>

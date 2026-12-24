@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	AppVersion        = "1.14.7"
+	AppVersion        = "1.14.8"
 	AppNameCN         = "AI 电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"
@@ -494,6 +494,7 @@ type HelperSettings struct {
 	RoamingAutoTunnelEnabled   bool                 `json:"roaming_auto_tunnel_enabled"`
 	RoamingTunMode             bool                 `json:"roaming_tun_mode"`
 	RoamingLocalProxyPort      int                  `json:"roaming_local_proxy_port"`
+	LocalAIFacadePort          int                  `json:"local_ai_facade_port,omitempty"`
 	RoamingSplitMode           string               `json:"roaming_split_mode,omitempty"`
 	RoamingFailClosedEnabled   bool                 `json:"roaming_fail_closed_enabled"`
 	AwayAIPromptDismissedUntil string               `json:"away_ai_prompt_dismissed_until,omitempty"`
@@ -594,6 +595,7 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		RoamingAutoTunnelEnabled:   true, // Auto-roaming tunnel defaults to ON
 		RoamingTunMode:             true, // Original-IP TUN transparent direct defaults to ON
 		RoamingLocalProxyPort:      DefaultRoamingLocalProxyPort,
+		LocalAIFacadePort:          DefaultLocalAIFacadePort,
 		RoamingSplitMode:           RoamingSplitModeAIFocus, // ADR-014 default: AI 专注护航
 		RoamingFailClosedEnabled:    true,                    // ADR-014 default: Fail-Closed ON
 		Workspaces:                  DefaultWorkspaceTemplates(),
@@ -634,6 +636,7 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		RoamingAutoTunnelEnabled   *bool                 `json:"roaming_auto_tunnel_enabled"`
 		RoamingTunMode             *bool                 `json:"roaming_tun_mode"`
 		RoamingLocalProxyPort      int                   `json:"roaming_local_proxy_port"`
+		LocalAIFacadePort          int                   `json:"local_ai_facade_port"`
 		RoamingSplitMode           string                `json:"roaming_split_mode"`
 		RoamingFailClosedEnabled   *bool                 `json:"roaming_fail_closed_enabled"`
 		AwayAIPromptDismissedUntil string                `json:"away_ai_prompt_dismissed_until"`
@@ -706,6 +709,9 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 	}
 	if parsed.RoamingLocalProxyPort >= 1 && parsed.RoamingLocalProxyPort <= 65535 {
 		out.RoamingLocalProxyPort = parsed.RoamingLocalProxyPort
+	}
+	if parsed.LocalAIFacadePort >= 1 && parsed.LocalAIFacadePort <= 65535 {
+		out.LocalAIFacadePort = parsed.LocalAIFacadePort
 	}
 	if strings.TrimSpace(parsed.RoamingSplitMode) != "" {
 		out.RoamingSplitMode = NormalizeRoamingSplitMode(parsed.RoamingSplitMode)
@@ -789,6 +795,7 @@ func SaveHelperSettingsAt(path string, s HelperSettings) error {
 	s.ComputeGatewayToken = strings.TrimSpace(s.ComputeGatewayToken)
 	s.CustomAIEndpoints = NormalizeCustomLocalAIEndpoints(s.CustomAIEndpoints)
 	s.RoamingLocalProxyPort = NormalizeRoamingLocalProxyPort(s.RoamingLocalProxyPort)
+	s.LocalAIFacadePort = NormalizeLocalAIFacadePort(s.LocalAIFacadePort)
 	s.RoamingSplitMode = NormalizeRoamingSplitMode(s.RoamingSplitMode)
 	s.AwayAIPromptDismissedUntil = strings.TrimSpace(s.AwayAIPromptDismissedUntil)
 	if s.Workspaces == nil {

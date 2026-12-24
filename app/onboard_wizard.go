@@ -1022,16 +1022,16 @@ func (e *OnboardWizardEngine) runStep6SetupAndPair(ctx context.Context, seq uint
 		if e.deps.onPaired != nil {
 			e.deps.onPaired(creds)
 		}
-		doneMsg := "全部 6 步自动装机与配对已完成！" + wizardDefaultWiFiInfo + "，现在可以直接畅享稳定 AI 网络。"
-		doneLog := "自动配对成功，一键全自动装机全部完成（" + wizardDefaultWiFiInfo + "）"
+		doneMsg := fmt.Sprintf("已成功刷入成蹊 CairnOS（管理地址 %s），默认 Wi-Fi：OpenWrt / OpenWrt-5G（12345678）。", routerURL)
+		doneLog := "自动配对成功，已成功刷入成蹊 CairnOS（管理地址 " + routerURL + "，" + wizardDefaultWiFiInfo + "）"
 		if subnetSwitchNote != "" {
-			doneMsg = "全部 6 步自动装机与配对已完成！管理地址已自动切至 " + gatewayIP + "（防光猫撞 IP），" + wizardDefaultWiFiInfo + "。"
+			doneMsg = fmt.Sprintf("已成功刷入成蹊 CairnOS（管理地址已自动切至 %s 防光猫撞 IP），默认 Wi-Fi：OpenWrt / OpenWrt-5G（12345678）。", routerURL)
 			doneLog = subnetSwitchNote + "；" + doneLog
 		}
 		e.updateLocked(seq, func(s *OnboardWizardStatus) {
 			s.State = wizardStateDone
 			s.Step = 6
-			s.StepTitle = "装机与配对已完成"
+			s.StepTitle = "已成功刷入成蹊 CairnOS 并完成配对"
 			s.ProgressPct = 100
 			s.GatewayIP = gatewayIP
 			s.RouterURL = routerURL

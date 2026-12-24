@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	setupAppVersion      = "1.14.7"
+	setupAppVersion      = "1.14.8"
 	setupAppNameCN       = "AI 电脑助手安装程序"
 	setupTrayWndClass    = "CairnHelperTrayWnd"
 	setupSingleMutexName = "Local\\CairnHelper_SingleInstance_v1"

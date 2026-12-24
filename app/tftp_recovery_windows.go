@@ -13,15 +13,34 @@ import (
 	"unsafe"
 )
 
-func buildTFTPFirewallAddArgs() []string {
-	return []string{
-		"advfirewall", "firewall", "add", "rule",
-		"name=" + tftpRecoveryFirewallRuleName,
-		"dir=in",
-		"action=allow",
-		"protocol=UDP",
-		"localport=69",
+// buildTFTPFirewallAddArgs builds Windows Firewall inbound allow rules under the shared
+// rule name tftpRecoveryFirewallRuleName so Windows 10/11 Public/Private/Domain profiles
+// (profile=any) allow both UDP 69 RRQ packets and ephemeral UDP transfer ports for selfExe.
+// Deletion by name removes all rules cleanly in one command.
+func buildTFTPFirewallAddArgs(selfExe string) [][]string {
+	rules := [][]string{
+		{
+			"advfirewall", "firewall", "add", "rule",
+			"name=" + tftpRecoveryFirewallRuleName,
+			"dir=in",
+			"action=allow",
+			"profile=any",
+			"protocol=UDP",
+			"localport=69",
+		},
 	}
+	if cleanExe := strings.TrimSpace(selfExe); cleanExe != "" {
+		rules = append(rules, []string{
+			"advfirewall", "firewall", "add", "rule",
+			"name=" + tftpRecoveryFirewallRuleName,
+			"dir=in",
+			"action=allow",
+			"profile=any",
+			"protocol=UDP",
+			"program=" + cleanExe,
+		})
+	}
+	return rules
 }
 
 func buildTFTPFirewallDeleteArgs() []string {
@@ -73,10 +92,21 @@ func RunTFTPNetPrepDirect(adapterName string) error {
 		return fmt.Errorf("设置静态 IP 192.168.1.88 失败: %w", err)
 	}
 
-	// Remove any stale rule with the same name first, then add fresh UDP 69 inbound rule
+	// Remove any stale rules with the same name first, then add fresh UDP 69 + program inbound rules (profile=any)
+	selfExe := ""
+	if exePath, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exePath) != "" {
+		if absExe, absErr := filepath.Abs(exePath); absErr == nil && strings.TrimSpace(absExe) != "" {
+			selfExe = absExe
+		} else {
+			selfExe = exePath
+		}
+	}
 	_, _ = runHiddenCmd(ctx, "netsh", buildTFTPFirewallDeleteArgs()...)
-	if out, err := runHiddenCmd(ctx, "netsh", buildTFTPFirewallAddArgs()...); err != nil {
-		return fmt.Errorf("添加防火墙 UDP 69 临时放行规则失败: %w (%s)", err, strings.TrimSpace(out))
+	for _, fwArgs := range buildTFTPFirewallAddArgs(selfExe) {
+		if out, err := runHiddenCmd(ctx, "netsh", fwArgs...); err != nil {
+			_, _ = runHiddenCmd(ctx, "netsh", buildTFTPFirewallDeleteArgs()...)
+			return fmt.Errorf("添加防火墙 UDP 69 / 程序临时放行规则失败: %w (%s)", err, strings.TrimSpace(out))
+		}
 	}
 	return nil
 }

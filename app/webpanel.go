@@ -113,7 +113,11 @@ func resolveWebPanelRuntimePath(app *AppController) string {
 }
 
 func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
-	ln, err := listenPreferredPanelAddr(DefaultWebPanelPort, webPanelListenRetryTimeout, webPanelListenRetryInterval)
+	return StartWebPanelServerOnPort(app, DefaultWebPanelPort)
+}
+
+func StartWebPanelServerOnPort(app *AppController, preferredPort int) (*WebPanelServer, error) {
+	ln, err := listenPreferredPanelAddr(preferredPort, webPanelListenRetryTimeout, webPanelListenRetryInterval)
 	if err != nil {
 		return nil, err
 	}
@@ -221,6 +225,14 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/client-sync/apply", wp.handleClientSyncApply)
 	mux.HandleFunc("/api/client-sync/pair-poll", wp.handleClientSyncPairPoll)
 	mux.HandleFunc("/api/client-sync/pair-complete", wp.handleClientSyncPairComplete)
+	mux.HandleFunc("/api/ai-facade/status", wp.handleAIFacadeStatus)
+	mux.HandleFunc("/api/ai-facade/probe", wp.handleAIFacadeProbe)
+	mux.HandleFunc("/api/ai-facade/config", wp.handleAIFacadeConfig)
+	mux.HandleFunc("/api/ai-tools-switch/status", wp.handleAIToolsSwitchStatus)
+	mux.HandleFunc("/api/ai-tools-switch/claude/mode", wp.handleAIToolsSwitchClaudeMode)
+	mux.HandleFunc("/api/ai-tools-switch/claude/restore", wp.handleAIToolsSwitchClaudeRestore)
+	mux.HandleFunc("/api/ai-tools-switch/workbuddy/connect", wp.handleAIToolsSwitchWorkBuddyConnect)
+	mux.HandleFunc("/api/ai-tools-switch/workbuddy/restore", wp.handleAIToolsSwitchWorkBuddyRestore)
 	mux.HandleFunc("/api/routers", wp.handleSavedRoutersList)
 	mux.HandleFunc("/api/routers/discover", wp.handleRoutersDiscover)
 	mux.HandleFunc("/api/routers/probe", wp.handleRoutersProbe)
@@ -277,6 +289,10 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/synergy/clipboard/pull", wp.handleSynergyClipboardPull)
 	mux.HandleFunc("/api/synergy/wol/wake", wp.handleSynergyWolWake)
 	mux.HandleFunc("/api/synergy/quickdrop/upload", wp.handleSynergyQuickDropUpload)
+	mux.HandleFunc("/api/assistant/query", wp.handleAssistantQuery)
+	mux.HandleFunc("/api/assistant/feedback", wp.handleAssistantFeedback)
+	mux.HandleFunc("/api/assistant/kb/status", wp.handleAssistantKBStatus)
+	mux.HandleFunc("/api/assistant/kb/refresh", wp.handleAssistantKBRefresh)
 	mux.HandleFunc("/api/intent/plan", wp.handleIntentPlan)
 	mux.HandleFunc("/api/intent/quick-recipes", wp.handleIntentQuickRecipes)
 	mux.HandleFunc("/api/intent/quick-recipes/run", wp.handleIntentQuickRecipeRun)

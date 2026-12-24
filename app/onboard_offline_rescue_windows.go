@@ -112,7 +112,21 @@ func (windowsOfflineNetOps) ApplyEthernetStaticIP(ctx context.Context, adapterNa
 	return nil
 }
 
-func (windowsOfflineNetOps) RestoreEthernetDHCP(ctx context.Context, adapterName string) error {
+// isNetshDHCPAlreadyEnabledOutput detects Windows netsh output (Chinese or English)
+// indicating DHCP is already enabled on the target interface, which netsh reports with exit code 1.
+func isNetshDHCPAlreadyEnabledOutput(out string) bool {
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	return strings.Contains(low, "already enabled") ||
+		strings.Contains(trimmed, "已启用 DHCP") ||
+		strings.Contains(trimmed, "已经在此接口上启用") ||
+		(strings.Contains(low, "dhcp") && strings.Contains(trimmed, "已启用"))
+}
+
+func (w windowsOfflineNetOps) RestoreEthernetDHCP(ctx context.Context, adapterName string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -120,11 +134,16 @@ func (windowsOfflineNetOps) RestoreEthernetDHCP(ctx context.Context, adapterName
 	defer cancel()
 	addrArgs, dnsArgs := buildNetshRestoreDHCPArgs(adapterName)
 	if out, err := runHiddenCmd(cctx, "netsh", addrArgs...); err != nil {
-		detail := strings.TrimSpace(out)
-		if detail != "" {
-			return fmt.Errorf("%w (%s)", err, detail)
+		if !isNetshDHCPAlreadyEnabledOutput(out) {
+			// Double-check live adapter config: if DHCP is already enabled, treat as idempotent success.
+			if cfg, rErr := w.ReadEthernetIPv4Config(cctx, adapterName); rErr != nil || !cfg.DHCPEnabled {
+				detail := strings.TrimSpace(out)
+				if detail != "" {
+					return fmt.Errorf("%w (%s)", err, detail)
+				}
+				return err
+			}
 		}
-		return err
 	}
 	// Best-effort restore DNS to DHCP and renew lease
 	_, _ = runHiddenCmd(cctx, "netsh", dnsArgs...)

@@ -142,7 +142,7 @@ func TestStage3WebPanelHTMLAndScriptSmoke(t *testing.T) {
 	}
 
 	jsTokens := []string{
-		`/api/intent/plan`,
+		`/api/assistant/query`,
 		`/api/intent/quick-recipes`,
 		`/api/onboarding/status`,
 		`/api/onboarding/align`,

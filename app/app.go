@@ -45,6 +45,7 @@ type AppController struct {
 	roamingAutoTunnel bool
 	roamingTunMode    bool
 	roamingProxyPort  int
+	aiFacadePort      int
 	roamingSplitMode  string
 	roamingFailClosed bool
 	workspacesCfg          []WorkspaceProfile
@@ -87,6 +88,7 @@ type AppController struct {
 	roamingSentinel   *RoamingSentinel
 	keepAwake         *KeepAwakeGuard
 	intentRouter      *IntentRouter
+	assistantEngine   *AssistantEngine
 	reactLoop         *LocalReActLoop
 	sandboxOffloader  *RemoteSandboxOffloader
 	sandboxRunner     *EphemeralSandboxRunner
@@ -125,6 +127,8 @@ type AppController struct {
 	selfUpdate        *SelfUpdateManager
 	selfUpdateHandoff atomic.Bool
 	clientSync        *ClientConfigSyncManager
+	aiFacade          *LocalAIFacadeServer
+	aiToolSwitch      *AIToolSwitchManager
 	tray              *TrayManager
 	panel             *WebPanelServer
 	vaultMgr          *VaultManager
@@ -205,6 +209,7 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		roamingAutoTunnel:     savedSettings.RoamingAutoTunnelEnabled,
 		roamingTunMode:        savedSettings.RoamingTunMode,
 		roamingProxyPort:      NormalizeRoamingLocalProxyPort(savedSettings.RoamingLocalProxyPort),
+		aiFacadePort:          NormalizeLocalAIFacadePort(savedSettings.LocalAIFacadePort),
 		roamingSplitMode:      NormalizeRoamingSplitMode(savedSettings.RoamingSplitMode),
 		roamingFailClosed:     savedSettings.RoamingFailClosedEnabled,
 		workspacesCfg:          savedSettings.Workspaces,
@@ -618,6 +623,49 @@ func NewAppController(routerIP string, routerPort int) *AppController {
 		a.getRouterConnSnapshot,
 		a.getRoamingProxyPort,
 	)
+	a.aiFacade = NewLocalAIFacadeServer(a.aiFacadePort, LocalAIFacadeResolvers{
+		GetLANBaseURL: func() string {
+			ip, port, _ := a.getRouterConnSnapshot()
+			if strings.TrimSpace(ip) == "" {
+				ip = DefaultRouterIP
+			}
+			if port <= 0 {
+				port = DefaultRouterPort
+			}
+			return RouterBaseURL(ip, port)
+		},
+		GetRoamingBaseURL: func() string {
+			if a.roamingTunnel != nil {
+				q := a.roamingTunnel.QuickState()
+				if q.TunnelConnected && q.ProxyListening && q.LocalProxyPort > 0 {
+					return fmt.Sprintf("http://127.0.0.1:%d", q.LocalProxyPort)
+				}
+			}
+			if a.remoteLan != nil {
+				if host, port := a.remoteLan.ActiveRoamingForwardEndpoint(); strings.TrimSpace(host) != "" && port > 0 {
+					return RouterBaseURL(host, port)
+				}
+			}
+			return ""
+		},
+		GetAuthToken: func() string {
+			_, _, c := a.getRouterConnSnapshot()
+			if c != nil {
+				return strings.TrimSpace(c.McpToken)
+			}
+			return ""
+		},
+	})
+	a.aiToolSwitch = NewAIToolSwitchManager(
+		func() *LocalAIFacadeServer { return a.aiFacade },
+		func() string {
+			_, _, c := a.getRouterConnSnapshot()
+			if c != nil {
+				return strings.TrimSpace(c.McpToken)
+			}
+			return ""
+		},
+	)
 	a.remoteLan = NewRemoteLanManager("", a.clientName, a.onFeedBalloon)
 	a.initStage3Modules(sPath)
 	return a
@@ -704,6 +752,7 @@ func (a *AppController) currentSettingsLocked() HelperSettings {
 		RoamingAutoTunnelEnabled:   a.roamingAutoTunnel,
 		RoamingTunMode:             a.roamingTunMode,
 		RoamingLocalProxyPort:      NormalizeRoamingLocalProxyPort(a.roamingProxyPort),
+		LocalAIFacadePort:          NormalizeLocalAIFacadePort(a.aiFacadePort),
 		RoamingSplitMode:           NormalizeRoamingSplitMode(a.roamingSplitMode),
 		RoamingFailClosedEnabled:   a.roamingFailClosed,
 		AwayAIPromptDismissedUntil: func() string {
@@ -967,6 +1016,9 @@ func (a *AppController) LoadCacheAndConnect() bool {
 	}
 	if a.roamingTunnel != nil {
 		_ = a.roamingTunnel.Start()
+	}
+	if a.aiFacade != nil {
+		_ = a.aiFacade.Start()
 	}
 	if a.remoteLan != nil {
 		a.remoteLan.Start()
@@ -4772,6 +4824,9 @@ func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
 	if a.computeGateway != nil {
 		a.computeGateway.Stop()
 	}
+	if a.aiFacade != nil {
+		a.aiFacade.Stop()
+	}
 	if a.keepAwake != nil {
 		_ = a.keepAwake.SetActive(false)
 	}
@@ -4792,6 +4847,9 @@ func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
 	}
 	if a.selfUpdate != nil {
 		a.selfUpdate.Stop()
+	}
+	if a.assistantEngine != nil && a.assistantEngine.KB() != nil {
+		a.assistantEngine.KB().Stop()
 	}
 	if a.roamingIngress != nil {
 		a.roamingIngress.StopHeartbeat()

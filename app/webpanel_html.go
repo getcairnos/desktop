@@ -255,10 +255,32 @@ const panelBodyHTML = `<body>
               <button type="button" class="icon-btn intent-close-btn" id="btnIntentResultClose" title="收起结果" aria-label="收起结果">×</button>
             </div>
           </div>
+          <div class="intent-result-title hidden" id="intentResultTitle"></div>
           <div class="intent-result-answer" id="intentResultAnswer"></div>
+          <div class="intent-result-actions hidden" id="intentResultActions"></div>
+          <div class="intent-result-suggestions hidden" id="intentResultSuggestions"></div>
           <div class="intent-result-meta hidden" id="intentResultMeta"></div>
+          <div class="intent-result-feedback hidden" id="intentResultFeedback">
+            <span class="intent-feedback-label">这个解答有帮助吗？</span>
+            <div class="intent-feedback-btns">
+              <button type="button" class="btn btn-xs" id="btnIntentFeedbackResolved" data-outcome="resolved">已解决 👍</button>
+              <button type="button" class="btn btn-xs" id="btnIntentFeedbackUnresolved" data-outcome="unresolved">没解决</button>
+            </div>
+          </div>
           <div class="msg-hint" id="intentResultHint"></div>
         </div>
+      </section>
+
+      <!-- 0.005 已配对但路由器 0 线路时置顶露出「一键接入云主机」主引导卡（唯一真源：复用新手第 2 步接入面板，默认 hidden 零占位） -->
+      <section class="section-card zero-lines-cloud-card hidden" id="overviewZeroLinesCloudCard" role="region" aria-label="一键接入云主机引导">
+        <div class="zero-lines-cloud-head">
+          <div class="section-head-title">
+            <span class="section-title">尚未接入云主机</span>
+            <span class="pill warn" id="overviewZeroLinesPill">0 条线路</span>
+          </div>
+          <button type="button" class="btn btn-xs btn-primary" id="btnOverviewConnectCloudHost">一键接入固定云出口</button>
+        </div>
+        <div class="zero-lines-cloud-desc">路由器当前暂无可用固定云出口，点击即可一键接入或锁定专属云主机出口。</div>
       </section>
 
       <!-- 0.01 WorkBuddy 副驾实时操作提醒条（由 onboard_notify_user 推送，默认 hidden 零占位） -->
@@ -380,7 +402,10 @@ const panelBodyHTML = `<body>
             <span class="section-title">一键全自动装机</span>
             <span class="pill primary" id="onboardWizardPill">待开始</span>
           </div>
-          <button type="button" class="btn btn-xs hidden" id="btnWizardCancel" title="取消当前自动装机任务">取消</button>
+          <div class="section-head-actions">
+            <button type="button" class="btn btn-xs hidden" id="btnWizardCancel" title="取消当前自动装机任务">取消</button>
+            <button type="button" class="btn btn-xs hidden" id="btnOnboardQuickStartCollapse" title="收起装机与救砖面板，返回已连接视图">收起</button>
+          </div>
         </div>
         <div class="wizard-subtitle" id="wizardSubtitle">免装外部 AI 工具 · 约 3 分钟完成原厂刷机与初始化</div>
 
@@ -427,8 +452,12 @@ const panelBodyHTML = `<body>
         </div>
 
         <div class="wizard-action-box hidden" id="wizardWiFiInfoPanel" role="status" aria-live="polite">
-          <div class="wizard-action-title">装机完成 · 默认无线网络信息</div>
-          <div class="wizard-action-desc" id="wizardWiFiInfoText">默认 Wi-Fi：OpenWrt（2.4G）/ OpenWrt-5G（5G），密码：12345678</div>
+          <div class="wizard-action-title">已成功刷入成蹊 CairnOS · 默认无线网络</div>
+          <div class="wizard-action-desc" id="wizardWiFiInfoText">已成功刷入成蹊 CairnOS，默认 Wi-Fi：OpenWrt / OpenWrt-5G（12345678）</div>
+          <div class="wizard-action-btns" id="wizardDoneNextActions">
+            <button type="button" class="btn btn-xs btn-primary" id="btnWizardDoneConnectVPS">去接入云主机</button>
+            <button type="button" class="btn btn-xs" id="btnWizardDoneEnterMain">进入主面板</button>
+          </div>
         </div>
 
         <div class="wizard-action-box hidden" id="wizardCudyPwPanel" role="alert">
@@ -539,6 +568,7 @@ const panelBodyHTML = `<body>
               <div>• 网线请插路由器 <strong>LAN 口</strong>（勿插 WAN 口）；若直连网口重启掉链路，可中间串一台交换机/旧路由 LAN 口保活。</div>
               <div>• 启动服务后：路由器<strong>断电 → 按住 Reset 通电约 5~6 秒</strong>待指示灯快闪后松手，等待进度条跑满 100%。</div>
               <div>• 传完后需等待 <strong>150 秒写入倒计时（切勿断电）</strong>；<strong>红灯常亮 = 原厂系统已正常启动</strong>（仅因 WAN 口未插网线）。</div>
+              <div>• 若刚才借用主路由/交换机 LAN 口保链，<strong>红灯常亮后请立即拔下连接主路由的网线（防 DHCP 冲突）</strong>，改用电脑直连本机 LAN 口（WAN 口接宽带）再点第 4 步验证。</div>
             </div>
             <div class="tftp-step-row">
               <button type="button" class="btn btn-xs btn-primary" id="btnTFTPPrepare">1. 准备原厂固件</button>
@@ -1074,8 +1104,64 @@ const panelBodyHTML = `<body>
       </section>
       </div>
 
-      <!-- Tab 3: AI（AI 共享中枢 + 本机 AI 引擎 + 共享护栏与端侧脱敏盾唯一真源） -->
+      <!-- Tab 3: AI（一键接入本机 AI 工具 + AI 共享中枢 + 本机 AI 引擎 + 共享护栏与端侧脱敏盾唯一真源） -->
       <div class="tab-pane" id="paneAI" data-pane="ai" role="tabpanel" aria-labelledby="btnTabAI">
+      <!-- 3.0 一键接入本机 AI 工具（本机固定唯一入口 + Claude Code 双档开关 + WorkBuddy 一键接入与还原） -->
+      <section class="section-card" id="aiToolConnectCard">
+        <div class="section-head">
+          <div class="section-head-title">
+            <span class="section-title">一键接入本机 AI 工具</span>
+            <span class="pill" id="aiFacadeModePill">检测中</span>
+          </div>
+          <button type="button" class="btn btn-xs" id="btnProbeAIFacade">探测链路</button>
+        </div>
+
+        <div class="ai-facade-bar">
+          <div class="ai-facade-url-row">
+            <span class="ai-facade-lbl">本机固定入口</span>
+            <code class="ai-facade-url" id="aiFacadeBaseURL" title="http://127.0.0.1:18621">http://127.0.0.1:18621</code>
+            <button type="button" class="btn btn-xs" id="btnCopyAIFacadeURL">复制</button>
+          </div>
+          <div class="ai-facade-meta" id="aiFacadeTargetMeta" title="">在家直连与出差加密直连共享同一本机地址</div>
+        </div>
+
+        <div class="ai-tool-card" id="claudeSwitchCard">
+          <div class="ai-tool-head">
+            <div class="ai-tool-title-wrap">
+              <span class="ai-tool-name">Claude Code</span>
+              <span class="pill" id="claudeModePill">官方原配置</span>
+            </div>
+            <button type="button" class="btn btn-xs" id="btnClaudeRestore">一键还原</button>
+          </div>
+          <div class="ai-tool-path" id="claudeConfigPath" title="~/.claude/settings.json">~/.claude/settings.json</div>
+          <div class="seg-group ai-tool-seg" role="group" aria-label="Claude Code 接入档位">
+            <button type="button" class="seg-btn active" id="btnClaudeModeOfficial" data-claude-mode="official">官方原配置</button>
+            <button type="button" class="seg-btn" id="btnClaudeModeBus" data-claude-mode="cairn_bus">路由器总线 / 家里算力</button>
+          </div>
+          <div class="ai-tool-probe hidden" id="claudeProbeLine"></div>
+          <div class="ai-tool-receipt hidden" id="claudeReceiptBox"></div>
+        </div>
+
+        <div class="ai-tool-card" id="workbuddySwitchCard">
+          <div class="ai-tool-head">
+            <div class="ai-tool-title-wrap">
+              <span class="ai-tool-name">WorkBuddy</span>
+              <span class="pill" id="wbMcpPill">MCP 未接入</span>
+              <span class="pill" id="wbModelsPill">模型未接入</span>
+            </div>
+          </div>
+          <div class="ai-tool-path" id="wbConfigPath" title="~/.workbuddy/models.json">~/.workbuddy/mcp.json · models.json</div>
+          <div class="ai-tool-actions">
+            <button type="button" class="btn btn-xs btn-primary" id="btnWorkBuddyConnect">一键接入</button>
+            <button type="button" class="btn btn-xs" id="btnWorkBuddyRestore">一键还原</button>
+          </div>
+          <div class="ai-tool-probe hidden" id="wbProbeLine"></div>
+          <div class="ai-tool-receipt hidden" id="wbReceiptBox"></div>
+        </div>
+
+        <div class="msg-hint" id="aiToolConnectHint"></div>
+      </section>
+
       <!-- 3.1 AI 共享中枢 -->
       <section class="section-card" id="popoverAIShareHubCard">
         <div class="section-head">
@@ -1312,6 +1398,19 @@ const panelBodyHTML = `<body>
           <div class="router-manage-actions">
             <button type="button" class="btn btn-xs" id="btnRouterCheckUpdate">检查路由器更新</button>
             <button type="button" class="btn btn-xs btn-primary hidden" id="btnRouterApplyUpdate">一键升级</button>
+          </div>
+        </div>
+
+        <div class="router-manage-row router-manage-maint-row" id="routerManageMaintRow">
+          <div class="router-manage-info">
+            <div class="router-manage-label">
+              <span>新路由刷机与救砖</span>
+            </div>
+            <div class="toggle-desc">给第二台新路由一键刷机，或将路由器刷回原厂（内置 TFTP）</div>
+          </div>
+          <div class="router-manage-actions">
+            <button type="button" class="btn btn-xs" id="btnSettingsOpenOnboardQuickStart" title="切回概览并展开一键全自动装机向导，为新路由刷入成蹊 CairnOS">新路由一键刷机</button>
+            <button type="button" class="btn btn-xs" id="btnSettingsOpenTFTPRecovery" title="切回概览并展开内置纯 Go TFTP 恢复向导，免装 tftpd64 刷回原厂固件">刷回原厂 / TFTP 救砖</button>
           </div>
         </div>
 
@@ -1627,7 +1726,7 @@ const panelBodyHTML = `<body>
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.14.7 · CairnOS</span>
+        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.14.8 · CairnOS</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

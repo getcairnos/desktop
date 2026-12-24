@@ -45,6 +45,12 @@ func (a *AppController) initStage3Modules(settingsPath string) {
 		a.intentRouter.SetEnginesFunc(a.compute.EnginesSnapshot)
 	}
 
+	assistantKB := NewAssistantKBStore(dataDir, nil)
+	a.assistantEngine = NewAssistantEngine(assistantKB, a.resolveRouterEndpointForAI, a.dlpShield)
+	if !isRunningUnderGoTest() {
+		assistantKB.Start()
+	}
+
 	a.sandboxOffloader = NewRemoteSandboxOffloader(a.dlpShield, a.desktopPrimitives, a.resolveRouterEndpointForAI)
 	a.sandboxRunner = NewEphemeralSandboxRunner(a.clientID, a.GetComputeShareScope)
 

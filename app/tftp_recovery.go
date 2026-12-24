@@ -453,7 +453,7 @@ func (e *TFTPRecoveryEngine) startFlashCountdown(tel TFTPTelemetry) {
 	e.status.Telemetry = tel
 	e.status.FlashCountdownSec = total
 	e.status.FlashCountdownTotal = total
-	e.status.RedLEDReassurance = "切勿断电！正在写入原厂固件（约 150 秒）。写入完成后红灯常亮 = 原厂系统已正常启动，仅因 WAN 口未插网线，属完全正常现象！"
+	e.status.RedLEDReassurance = "切勿断电！正在写入原厂固件（约 150 秒）。写入完成后红灯常亮 = 原厂系统已正常启动（仅因 WAN 口未插网线）。若刚才借用主路由/交换机 LAN 口保链，红灯常亮后请立即拔下连接主路由的网线（防 DHCP 冲突），改用电脑直连本机 LAN 口（WAN 口接宽带）再点第 4 步验证。"
 	e.status.Message = fmt.Sprintf("固件传输 100%% 完成（来自 %s），正在等待路由器写入闪存（剩余 %d 秒）...", firstNonEmptyStr(tel.PeerIP, e.status.TFTPClientIP), total)
 	e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
 	e.mu.Unlock()
@@ -474,7 +474,7 @@ func (e *TFTPRecoveryEngine) startFlashCountdown(tel TFTPTelemetry) {
 				if rem > 0 {
 					e.status.Message = fmt.Sprintf("固件传输 100%% 完成，切勿断电！等待路由器写入闪存与重启（剩余 %d 秒）...", rem)
 				} else {
-					e.status.Message = "150 秒写入倒计时已结束！请点击「4. 恢复网络并验证原厂系统」恢复 DHCP 并探测 http://192.168.10.1。"
+					e.status.Message = "150 秒写入倒计时已结束！若刚才借用主路由/交换机 LAN 口保链，红灯常亮后请立即拔下连接主路由的网线（防 DHCP 冲突），改用电脑直连本机 LAN 口（WAN 口接宽带）再点第 4 步验证。"
 					e.mu.Unlock()
 					return
 				}
@@ -564,6 +564,15 @@ func (e *TFTPRecoveryEngine) RestoreNetwork(ctx context.Context, adapterName str
 		}
 	}
 
+	var ethAdapters []OnboardNICInfo
+	if e.deps.toolDeps != nil && e.deps.toolDeps.collectNICs != nil {
+		for _, nic := range e.deps.toolDeps.collectNICs(ctx) {
+			if nic.Type == "ethernet" {
+				ethAdapters = append(ethAdapters, nic)
+			}
+		}
+	}
+
 	hasBackup, backedUp, _ := e.readBackupSummary()
 	e.mu.Lock()
 	e.status.OK = true
@@ -574,6 +583,7 @@ func (e *TFTPRecoveryEngine) RestoreNetwork(ctx context.Context, adapterName str
 	e.status.FlashCountdownSec = 0
 	e.status.HasNICBackup = hasBackup
 	e.status.BackedUpAdapters = backedUp
+	e.status.EthernetAdapters = ethAdapters
 	e.status.StockVerified = stockOK
 	e.status.StockVerifyDetail = stockDetail
 	e.status.Message = stockDetail

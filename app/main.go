@@ -7,10 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -47,7 +49,37 @@ func main() {
 	launchVault := flag.String("launch-vault", "", "启动指定 ID 的 AI 安全舱（含前置体检与原生时区联动）")
 	routerIP := flag.String("router-ip", DefaultRouterIP, "成蹊路由器局域网 IP")
 	routerPort := flag.Int("router-port", DefaultRouterPort, "成蹊路由器端口")
+	headlessPanel := flag.Bool("headless-panel", false, "无托盘隔离模式启动 Web 面板与本机 AI 固定入口（用于自动化验收）")
+	panelPort := flag.Int("panel-port", DefaultWebPanelPort, "配合 --headless-panel 使用的 Web 面板回环端口")
+	facadePort := flag.Int("facade-port", 0, "可选覆盖本机 AI 固定入口回环端口（默认 18621）")
 	flag.Parse()
+
+	if *headlessPanel {
+		if *facadePort > 0 && *facadePort <= 65535 {
+			_ = os.Setenv("CAIRN_AI_FACADE_PORT", fmt.Sprintf("%d", *facadePort))
+		}
+		app := NewAppController(*routerIP, *routerPort)
+		panel, err := StartWebPanelServerOnPort(app, *panelPort)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "启动无托盘 Web 面板失败: %v\n", err)
+			os.Exit(1)
+		}
+		app.SetPanel(panel)
+		app.LoadCacheAndConnect()
+		facadeSt := app.GetAIFacadeStatus()
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"ok":          true,
+			"panel_url":   panel.URL(),
+			"facade_url":  facadeSt.BaseURL,
+			"facade_mode": facadeSt.Mode,
+			"listening":   facadeSt.Listening,
+		})
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		<-sigCh
+		app.Shutdown()
+		return
+	}
 
 	if *roamingService {
 		os.Exit(RunRoamingServiceSCM())
