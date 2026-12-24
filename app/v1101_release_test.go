@@ -211,12 +211,13 @@ func TestV1101PureWhiteUIAndUltraCleanVPSForm(t *testing.T) {
 		}
 	}
 
-	// Required clean 2-field VPS form + collapsed advanced options + Overview CTA (WorkBuddy handoff removed in v1.14.0)
+	// Required clean VPS form (host+port side-by-side) + collapsed advanced options + Overview CTA
 	for _, required := range []string{
 		"一键接入云服务器（VPS）",
 		"服务器公网 IP",
+		"SSH 端口",
 		"服务器登录密码（root 密码）",
-		"高级选项（传输模式 / 端口 / 私钥 / 备注）",
+		"高级选项（传输模式 / 用户名 / 私钥 / 备注）",
 		"去一键接入云服务器 →",
 		"id=\"overviewExitCtaBar\"",
 		"id=\"vpsAdvancedDetails\"",

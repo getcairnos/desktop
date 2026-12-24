@@ -577,11 +577,21 @@ func (wp *WebPanelServer) handleOnboardCudyFlash(w http.ResponseWriter, r *http.
 // Built-in Pure-Go TFTP Stock Recovery Wizard Handlers (loopback + same-origin)
 // -----------------------------------------------------------------------------
 
+func (wp *WebPanelServer) resetWizardIfNotRunning() {
+	if wp == nil {
+		return
+	}
+	wp.wizardEngine().ResetToIdle()
+}
+
 func (wp *WebPanelServer) tftpRecoveryEngine() *TFTPRecoveryEngine {
 	wp.tftpOnce.Do(func() {
 		if wp.tftpRecovery == nil {
 			wp.tftpRecovery = NewTFTPRecoveryEngine()
 		}
+		wp.tftpRecovery.SetOnStockRestored(func() {
+			wp.resetWizardIfNotRunning()
+		})
 	})
 	return wp.tftpRecovery
 }
@@ -670,6 +680,7 @@ func (wp *WebPanelServer) handleOnboardTFTPStart(w http.ResponseWriter, r *http.
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	wp.resetWizardIfNotRunning()
 	st := wp.tftpRecoveryEngine().StartServer(ctx)
 	status := http.StatusOK
 	if !st.OK {
@@ -712,9 +723,41 @@ func (wp *WebPanelServer) handleOnboardTFTPNetRestore(w http.ResponseWriter, r *
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
+	wp.resetWizardIfNotRunning()
 	st := wp.tftpRecoveryEngine().RestoreNetwork(ctx, req.AdapterName)
 	status := http.StatusOK
 	if !st.OK {
+		status = http.StatusBadRequest
+	}
+	writeJSON(w, status, st)
+}
+
+func (wp *WebPanelServer) handleOnboardTFTPOneClick(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
+	var req TFTPRecoveryOneClickRequest
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取请求失败"})
+		return
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 格式不正确"})
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
+	defer cancel()
+	wp.resetWizardIfNotRunning()
+	st := wp.tftpRecoveryEngine().OneClickStart(ctx, req)
+	status := http.StatusOK
+	if !st.OK && !st.ManualFallback {
 		status = http.StatusBadRequest
 	}
 	writeJSON(w, status, st)

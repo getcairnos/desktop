@@ -143,12 +143,15 @@ type AppController struct {
 	disarmRoamingSvcFn           func(ctx context.Context)
 
 	// Lifecycle coordination for background async tasks so Shutdown() drains cleanly before TempDir cleanup
-	bgCtx             context.Context
-	bgCancel          context.CancelFunc
-	bgWG              sync.WaitGroup
-	shuttingDown      bool
-	tunnelExitTimerMu sync.Mutex
-	tunnelExitTimer   *time.Timer
+	bgCtx                   context.Context
+	bgCancel                context.CancelFunc
+	bgWG                    sync.WaitGroup
+	shuttingDown            bool
+	shutdownOnce            sync.Once
+	closePanelWindowsFn     func() int
+	shutdownPanelGraceDelay time.Duration
+	tunnelExitTimerMu       sync.Mutex
+	tunnelExitTimer         *time.Timer
 
 	// Rate-limited zero-touch roaming config auto-sync on direct LAN connect
 	roamingAutoSyncMu           sync.Mutex
@@ -832,12 +835,26 @@ func (a *AppController) releaseSingleInstance() {
 }
 
 func (a *AppController) RequestAppExit() {
+	isHandoff := a.selfUpdateHandoff.Load()
 	a.mu.Lock()
 	tray := a.tray
 	panel := a.panel
 	a.panel = nil
+	if !isHandoff {
+		a.shuttingDown = true
+	}
+	graceDelay := a.shutdownPanelGraceDelay
 	a.mu.Unlock()
 	if panel != nil {
+		if !isHandoff {
+			panel.NotifyShuttingDown()
+			if graceDelay <= 0 && !isRunningUnderGoTest() {
+				graceDelay = 250 * time.Millisecond
+			}
+			if graceDelay > 0 {
+				time.Sleep(graceDelay)
+			}
+		}
 		panel.Close()
 	}
 	if tray != nil {
@@ -1251,6 +1268,7 @@ type StatusSnapshot struct {
 	OnCairnLAN          bool                    `json:"on_cairn_lan"`
 	RoamingAuto         bool                    `json:"roaming_auto"`
 	TunnelReadyUnpaired bool                    `json:"tunnel_ready_unpaired"`
+	ShuttingDown        bool                    `json:"shutting_down,omitempty"`
 	TunnelProxyURL      string                  `json:"tunnel_proxy_url,omitempty"`
 	RoamingPairingStage string                  `json:"roaming_pairing_stage,omitempty"`
 	AwayAIPrompt        AwayAIPromptStatus      `json:"away_ai_prompt"`
@@ -1284,6 +1302,7 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 	}
 	ltc := a.lastToolCall
 	lsync := a.lastSync
+	shuttingDown := a.shuttingDown && !a.selfUpdateHandoff.Load()
 	var creds *PairingCache
 	if a.creds != nil {
 		cp := *a.creds
@@ -1296,6 +1315,7 @@ func (a *AppController) StatusSnapshot() StatusSnapshot {
 	snap := StatusSnapshot{
 		Version:           AppVersion,
 		VersionDisplay:    FormatAppVersionDisplay(),
+		ShuttingDown:      shuttingDown,
 		RouterIP:          ip,
 		RouterPort:        port,
 		RouterURL:         RouterBaseURL(ip, port),
@@ -1577,7 +1597,13 @@ var allowedRouterAdminHashes = map[string]bool{
 	"#network":            true,
 	"#security":           true,
 	"#ai":                 true,
-	"#plugins/ai-service": true,
+	"#aiservice":          true,
+	"#aiservice/overview": true,
+	"#aiservice/routing":  true,
+	"#aiservice/models":   true,
+	"#aiservice/usage":    true,
+	"#aiservice/clients":  true,
+	"#aiservice/memory":   true,
 	"#remote/mesh":        true,
 	"#settings":           true,
 	"#devices":            true,
@@ -4170,12 +4196,12 @@ func (a *AppController) isVerifiedCairnLANForDNSFix() (string, bool, string) {
 	ip, _, creds := a.getRouterConnSnapshot()
 	connected := creds != nil && strings.TrimSpace(creds.McpToken) != ""
 	if !connected || strings.TrimSpace(ip) == "" {
-		return ip, false, "当前尚未配对成蹊路由器，为防止误操作已禁止自动断开网卡。"
+		return ip, false, "当前尚未配对 AI 路由器，为防止误操作已禁止自动断开网卡。"
 	}
 	if a.roaming != nil {
 		rst := a.roaming.Status()
 		if !rst.LANVerified && strings.TrimSpace(rst.LANMismatchReason) != "" {
-			return ip, false, "当前局域网设备与已配对的成蹊路由器指纹不匹配（可能处于异地同名网段），为防止误断当前上网网卡已禁止自动修复。"
+			return ip, false, "当前局域网设备与已配对的 AI 路由器指纹不匹配（可能处于异地同名网段），为防止误断当前上网网卡已禁止自动修复。"
 		}
 	}
 	return ip, true, ""
@@ -4742,7 +4768,7 @@ func (a *AppController) ImportConnectCodeAsync(rawCode, source string, openPanel
 			if res.OK {
 				msg := res.Message
 				if msg == "" {
-					msg = "已成功连接到成蹊路由器"
+					msg = "已成功连接到 AI 路由器"
 				}
 				tray.RequestUpdate(AppNameCN+" · 连接成功", msg)
 			} else {
@@ -4768,118 +4794,144 @@ func (a *AppController) ShutdownForSelfUpdate() {
 }
 
 func (a *AppController) shutdownWithMode(isSelfUpdateHandoff bool) {
-	a.mu.Lock()
-	a.shuttingDown = true
-	pairCancel := a.pairCancel
-	a.pairCancel = nil
-	bgCancel := a.bgCancel
-	a.bgCancel = nil
-	panel := a.panel
-	a.panel = nil
-	disarmFn := a.disarmRoamingSvcFn
-	a.mu.Unlock()
+	a.shutdownOnce.Do(func() {
+		a.mu.Lock()
+		a.shuttingDown = true
+		pairCancel := a.pairCancel
+		a.pairCancel = nil
+		bgCancel := a.bgCancel
+		a.bgCancel = nil
+		panel := a.panel
+		a.panel = nil
+		disarmFn := a.disarmRoamingSvcFn
+		closePanelFn := a.closePanelWindowsFn
+		graceDelay := a.shutdownPanelGraceDelay
+		a.mu.Unlock()
 
-	a.stopTunnelExitProbeTimer()
-	if a.resumeHeal != nil {
-		a.resumeHeal.Stop()
-	}
-	if a.rdpBridge != nil {
-		a.rdpBridge.CloseAll()
-	}
-	if pairCancel != nil {
-		pairCancel()
-	}
-	if bgCancel != nil {
-		bgCancel()
-	}
-
-	if panel != nil {
-		panel.Close()
-	}
-
-	// Wait for all controller-spawned async tasks (catalog sync, roaming check, policy sync, heartbeats)
-	// before stopping child managers so no late task writes to disk or restarts a stopped manager.
-	a.bgWG.Wait()
-
-	if a.sentinel != nil {
-		a.sentinel.Stop()
-	}
-	if a.sseClient != nil {
-		a.sseClient.Stop()
-	}
-	if a.handshakeMgr != nil {
-		a.handshakeMgr.Stop()
-	}
-	if a.feed != nil {
-		a.feed.Stop()
-	}
-	if a.compute != nil {
+		// Two-layer graceful panel close on explicit exit (skipped during self-update handoff
+		// so the existing panel window stays open and auto-reloads into the new version).
 		if !isSelfUpdateHandoff {
-			drainCtx, drainCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-			_ = a.compute.NotifyPowerDraining(drainCtx, "app_exit")
-			drainCancel()
+			// Layer 1: Notify connected frontend UI immediately via SSE (/api/lifecycle/events)
+			// and /api/status shutting_down=true, giving it a brief window to window.close().
+			if panel != nil {
+				panel.NotifyShuttingDown()
+				if graceDelay <= 0 && !isRunningUnderGoTest() {
+					graceDelay = 250 * time.Millisecond
+				}
+				if graceDelay > 0 {
+					time.Sleep(graceDelay)
+				}
+			}
+			// Layer 2: Win32 precise WM_CLOSE fallback for standalone panel windows only.
+			if closePanelFn != nil {
+				closePanelFn()
+			} else if !isRunningUnderGoTest() {
+				ClosePanelWindows()
+			}
 		}
-		a.compute.Stop()
-	}
-	if a.computeGateway != nil {
-		a.computeGateway.Stop()
-	}
-	if a.aiFacade != nil {
-		a.aiFacade.Stop()
-	}
-	if a.keepAwake != nil {
-		_ = a.keepAwake.SetActive(false)
-	}
-	if a.preflight != nil {
-		a.preflight.Stop()
-	}
-	if a.deviceEnv != nil {
-		a.deviceEnv.Stop()
-	}
-	if a.procTel != nil {
-		a.procTel.Stop()
-	}
-	if a.purity != nil {
-		a.purity.Stop()
-	}
-	if a.roaming != nil {
-		a.roaming.Stop()
-	}
-	if a.selfUpdate != nil {
-		a.selfUpdate.Stop()
-	}
-	if a.assistantEngine != nil && a.assistantEngine.KB() != nil {
-		a.assistantEngine.KB().Stop()
-	}
-	if a.roamingIngress != nil {
-		a.roamingIngress.StopHeartbeat()
-		a.roamingIngress.ResetActiveProtectedConns()
-	}
-	if a.roamingTunnel != nil {
-		if isSelfUpdateHandoff {
-			a.roamingTunnel.StopForSelfUpdate()
-		} else {
-			a.roamingTunnel.Stop()
+
+		a.stopTunnelExitProbeTimer()
+		if a.resumeHeal != nil {
+			a.resumeHeal.Stop()
 		}
-	}
-	// Best-effort disarm of any service-side WFP rules when user explicitly exits CairnHelper.
-	// During self-update handoff, the newly spawned CairnHelper owns CairnRoamingSvc's tunnel & WFP guard.
-	if !isSelfUpdateHandoff {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		if disarmFn != nil {
-			disarmFn(ctx)
-		} else {
-			_, _ = NewRoamingServiceClient("", "").DisarmGuard(ctx)
+		if a.rdpBridge != nil {
+			a.rdpBridge.CloseAll()
 		}
-		cancel()
-	}
-	if a.remoteLan != nil {
-		a.remoteLan.Stop()
-	}
-	if a.workspaces != nil {
-		a.workspaces.Shutdown()
-	}
-	a.stopStage3Services()
+		if pairCancel != nil {
+			pairCancel()
+		}
+		if bgCancel != nil {
+			bgCancel()
+		}
+
+		if panel != nil {
+			panel.Close()
+		}
+
+		// Wait for all controller-spawned async tasks (catalog sync, roaming check, policy sync, heartbeats)
+		// before stopping child managers so no late task writes to disk or restarts a stopped manager.
+		a.bgWG.Wait()
+
+		if a.sentinel != nil {
+			a.sentinel.Stop()
+		}
+		if a.sseClient != nil {
+			a.sseClient.Stop()
+		}
+		if a.handshakeMgr != nil {
+			a.handshakeMgr.Stop()
+		}
+		if a.feed != nil {
+			a.feed.Stop()
+		}
+		if a.compute != nil {
+			if !isSelfUpdateHandoff {
+				drainCtx, drainCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+				_ = a.compute.NotifyPowerDraining(drainCtx, "app_exit")
+				drainCancel()
+			}
+			a.compute.Stop()
+		}
+		if a.computeGateway != nil {
+			a.computeGateway.Stop()
+		}
+		if a.aiFacade != nil {
+			a.aiFacade.Stop()
+		}
+		if a.keepAwake != nil {
+			_ = a.keepAwake.SetActive(false)
+		}
+		if a.preflight != nil {
+			a.preflight.Stop()
+		}
+		if a.deviceEnv != nil {
+			a.deviceEnv.Stop()
+		}
+		if a.procTel != nil {
+			a.procTel.Stop()
+		}
+		if a.purity != nil {
+			a.purity.Stop()
+		}
+		if a.roaming != nil {
+			a.roaming.Stop()
+		}
+		if a.selfUpdate != nil {
+			a.selfUpdate.Stop()
+		}
+		if a.assistantEngine != nil && a.assistantEngine.KB() != nil {
+			a.assistantEngine.KB().Stop()
+		}
+		if a.roamingIngress != nil {
+			a.roamingIngress.StopHeartbeat()
+			a.roamingIngress.ResetActiveProtectedConns()
+		}
+		if a.roamingTunnel != nil {
+			if isSelfUpdateHandoff {
+				a.roamingTunnel.StopForSelfUpdate()
+			} else {
+				a.roamingTunnel.Stop()
+			}
+		}
+		// Best-effort disarm of any service-side WFP rules when user explicitly exits CairnHelper.
+		// During self-update handoff, the newly spawned CairnHelper owns CairnRoamingSvc's tunnel & WFP guard.
+		if !isSelfUpdateHandoff {
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			if disarmFn != nil {
+				disarmFn(ctx)
+			} else {
+				_, _ = NewRoamingServiceClient("", "").DisarmGuard(ctx)
+			}
+			cancel()
+		}
+		if a.remoteLan != nil {
+			a.remoteLan.Stop()
+		}
+		if a.workspaces != nil {
+			a.workspaces.Shutdown()
+		}
+		a.stopStage3Services()
+	})
 }
 
 // activeTunnelEntryForCurrentRouter returns the active roaming tunnel unified entry URL

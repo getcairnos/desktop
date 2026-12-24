@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -109,6 +110,7 @@ func cmdAuth(args []string, stdout, stderr io.Writer) error {
 		Target:         target,
 		BindIP:         effectiveBind,
 		Timeout:        time.Duration(*timeoutSec) * time.Second,
+		Stdin:          os.Stdin,
 		Stdout:         safeOut,
 		Stderr:         safeErr,
 		OnAuthURL:      onAuthURL,

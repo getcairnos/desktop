@@ -158,8 +158,8 @@ func TestADR034CopyDeBrandingInvariant(t *testing.T) {
 	}
 
 	// 2. Identity anchors must remain intact.
-	if !strings.Contains(panelHeadCSS, `<title>AI 电脑助手</title>`) {
-		t.Fatalf("panelHeadCSS missing required identity anchor <title>AI 电脑助手</title>")
+	if !strings.Contains(panelHeadCSS, `<title>成蹊 CairnOS · AI 电脑助手</title>`) {
+		t.Fatalf("panelHeadCSS missing required identity anchor <title>成蹊 CairnOS · AI 电脑助手</title>")
 	}
 	for _, anchor := range []string{
 		`<div class="router-name" id="routerDisplayName">成蹊 CairnOS</div>`,

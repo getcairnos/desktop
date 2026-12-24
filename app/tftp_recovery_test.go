@@ -159,3 +159,103 @@ func TestTFTPRecoveryUACDeclineFallbackAndLocalSHA(t *testing.T) {
 		t.Fatalf("expected ManualFallback guidance on UAC decline, got %+v", st)
 	}
 }
+
+func TestTFTPRecoveryOneClickAndAutoRestoreProbe(t *testing.T) {
+	tmp := t.TempDir()
+	stockBytes := []byte("TR3600-ONE-CLICK-STOCK-FIRMWARE-PAYLOAD")
+	sum := sha256.Sum256(stockBytes)
+	stockSHA := hex.EncodeToString(sum[:])
+
+	manifest := OnboardFirmwareManifest{
+		SchemaVersion: 1,
+		Devices: map[string]OnboardDeviceManifest{
+			"cudy_tr3600_v1": {
+				Status:      "available",
+				DisplayName: "Cudy TR3600 v1",
+				StockRecovery: &OnboardStockRecoveryManifest{
+					Version:      "2.5.19",
+					Type:         "tftp_recovery",
+					Filename:     "TR3600-stock.bin",
+					URL:          "https://cos.example.com/TR3600-stock.bin",
+					SHA256:       stockSHA,
+					SizeBytes:    int64(len(stockBytes)),
+					TFTPFilename: "recovery.bin",
+					TFTPServerIP: "192.168.1.88",
+					TFTPClientIP: "192.168.1.112",
+				},
+			},
+		},
+	}
+	manifestRaw, _ := json.Marshal(manifest)
+
+	var prepCount, restoreCount int
+	nicIP := "192.168.10.2"
+	stockUp := false
+
+	td := &onboardToolDeps{
+		internalCacheDir: func() string { return filepath.Join(tmp, "cache") },
+		collectNICs: func(_ context.Context) []OnboardNICInfo {
+			return []OnboardNICInfo{
+				{Name: "以太网", Type: "ethernet", Status: "up", IPv4: nicIP},
+			}
+		},
+		cosHTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.URL.Path, "manifest.json") {
+					return httpResp(200, string(manifestRaw), nil), nil
+				}
+				return httpResp(200, string(stockBytes), nil), nil
+			}),
+		},
+		lanTransport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if stockUp && r.URL.Host == "192.168.10.1" && r.URL.Path == "/" {
+				return httpResp(200, `<html><title>Cudy TR3600</title><body>cudy.com luci-static/cudy</body></html>`, nil), nil
+			}
+			return httpResp(404, "", nil), nil
+		}),
+	}
+
+	eng := newTFTPRecoveryEngineWithDeps(tftpRecoveryDeps{
+		toolDeps:             td,
+		netPrepFn:            func(_ string) error { prepCount++; nicIP = "192.168.1.88"; return nil },
+		netRestoreFn:         func(_ string) error { restoreCount++; nicIP = "192.168.10.100"; stockUp = true; return nil },
+		backupPathFn:         func() string { return filepath.Join(tmp, "backup.json") },
+		listenAddr:           "127.0.0.1:0",
+		countdownSec:         10,
+		tickInterval:         20 * time.Millisecond,
+		postTransferSettle:   30 * time.Millisecond,
+		probeInterval:        20 * time.Millisecond,
+		probeManualHintAfter: 5 * time.Second,
+		platformStr:          "windows",
+	})
+	defer eng.StopServer()
+
+	// One-click runs 1.prepare -> 2.net-prep -> 3.start TFTP
+	st := eng.OneClickStart(context.Background(), TFTPRecoveryOneClickRequest{Model: "cudy_tr3600_v1"})
+	if !st.OK || !st.FirmwareReady || !st.NetworkPrepared || !st.ServerRunning || prepCount != 1 {
+		t.Fatalf("OneClickStart failed: %+v (prepCount=%d)", st, prepCount)
+	}
+	// Verify NIC dropdown IP refreshed immediately to 192.168.1.88
+	cur := eng.Status(context.Background())
+	if len(cur.EthernetAdapters) != 1 || cur.EthernetAdapters[0].IPv4 != "192.168.1.88" {
+		t.Fatalf("expected EthernetAdapters refreshed to 192.168.1.88, got %+v", cur.EthernetAdapters)
+	}
+
+	// Simulate 100% TFTP transfer -> auto settle -> auto stop TFTP -> auto restore DHCP -> auto probe stock ready
+	got, errCode, errMsg := tftpClientDownload(t, eng.server.Addr(), "recovery.bin", 1468, true)
+	if errCode != 0 || !bytes.Equal(got, stockBytes) {
+		t.Fatalf("TFTP transfer failed: %d %s", errCode, errMsg)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cur = eng.Status(context.Background())
+		if cur.Phase == "restored" && cur.StockVerified {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if cur.Phase != "restored" || !cur.StockVerified || cur.ServerRunning || !cur.AutoRestoreDone || restoreCount != 1 {
+		t.Fatalf("expected auto-stop TFTP + auto-restore DHCP + auto-verified restored state, got %+v (restoreCount=%d)", cur, restoreCount)
+	}
+}

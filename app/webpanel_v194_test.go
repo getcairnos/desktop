@@ -94,7 +94,7 @@ func TestV194FiveTabContractAndUXPolish(t *testing.T) {
 		`请联系管理员在路由器后台切换备用模型`,
 		`查看本机 AI 引擎状态`,
 		`/api/router/open-admin`,
-		`data-ai-open-router-hash="#plugins/ai-service"`,
+		`data-ai-open-router-hash="#aiservice/models"`,
 	} {
 		if !strings.Contains(html, must) {
 			t.Fatalf("v1.9.4 AI 429 attribution / deep-link missing %q", must)
@@ -110,7 +110,9 @@ func TestV194SanitizeRouterAdminHashAllowlist(t *testing.T) {
 		{"", ""},
 		{"#ai", "#ai"},
 		{"ai", "#ai"},
-		{"#plugins/ai-service", "#plugins/ai-service"},
+		{"#aiservice", "#aiservice"},
+		{"#aiservice/models", "#aiservice/models"},
+		{"#aiservice/clients", "#aiservice/clients"},
 		{"#remote/mesh", "#remote/mesh"},
 		{"#settings", "#settings"},
 		{"#devices", "#devices"},
@@ -126,7 +128,8 @@ func TestV194SanitizeRouterAdminHashAllowlist(t *testing.T) {
 		"https://evil.example.com",
 		"//evil.example.com",
 		"#https://evil.example.com",
-		"#plugins/ai-service?redirect=https://evil.com",
+		"#aiservice/models?redirect=https://evil.com",
+		"#plugins/ai-service",
 		"#../../etc/passwd",
 		"#unknown-page",
 		"#ai\r\nLocation: evil",
@@ -177,7 +180,7 @@ func TestV194RouterOpenAdminRBACAndHashValidation(t *testing.T) {
 	}
 
 	// 1. Unpaired -> 401
-	r1, _ := postOpen("#plugins/ai-service")
+	r1, _ := postOpen("#aiservice/models")
 	if r1.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unpaired expected 401, got %d", r1.StatusCode)
 	}
@@ -194,7 +197,7 @@ func TestV194RouterOpenAdminRBACAndHashValidation(t *testing.T) {
 	}
 	app.mu.Unlock()
 
-	r2, out2 := postOpen("#plugins/ai-service")
+	r2, out2 := postOpen("#aiservice/models")
 	if r2.StatusCode != http.StatusForbidden || out2["code"] != "FORBIDDEN_READONLY" {
 		t.Fatalf("member expected 403 FORBIDDEN_READONLY, got %d %+v", r2.StatusCode, out2)
 	}
@@ -218,11 +221,11 @@ func TestV194RouterOpenAdminRBACAndHashValidation(t *testing.T) {
 	}
 
 	// 4. Admin + allowlisted hash -> 200 and exact controlled URL
-	r4, out4 := postOpen("#plugins/ai-service")
+	r4, out4 := postOpen("#aiservice/models")
 	if r4.StatusCode != http.StatusOK || out4["ok"] != true {
 		t.Fatalf("admin allowlisted hash expected 200 ok, got %d %+v", r4.StatusCode, out4)
 	}
-	wantURL := "http://192.168.103.1/#plugins/ai-service"
+	wantURL := "http://192.168.103.1/#aiservice/models"
 	if out4["url"] != wantURL || len(opened) != 1 || opened[0] != wantURL {
 		t.Fatalf("expected opened URL %q, got resp=%v opened=%v", wantURL, out4["url"], opened)
 	}

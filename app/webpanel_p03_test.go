@@ -30,7 +30,7 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 
 	// 1. Brand copy & forbidden legacy/pinyin strings (ADR-001 / ADR-016)
 	for _, must := range []string{
-		`<title>AI 电脑助手</title>`,
+		`<title>成蹊 CairnOS · AI 电脑助手</title>`,
 		`id="popoverTopbar"`,
 		`id="brandFaviconLink"`,
 		`/favicon.png?v=cairn3`,
@@ -52,18 +52,22 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 		}
 	}
 
-	// 2. ADR-016 / v1.3.8 Cairn Family Neutral Carbon Light + Dark CSS tokens & 3-tier typography
+	// 2. Router WebUI 1:1 Design Tokens (app_tokens.css) Light + Dark palettes & 4-tier typography scale
 	for _, tok := range []string{
 		`--font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC"`,
 		`text-rendering: optimizeLegibility;`,
-		`--text-title: 14px;`,
-		`--text-action: 13px;`,
-		`--text-body: 12.5px;`,
-		`--text-badge: 11.5px;`,
+		`--text-l1: 14px;`,
+		`--text-l2: 13px;`,
+		`--text-l3: 12px;`,
+		`--text-l4: 11.5px;`,
+		`--text-title: var(--text-l1);`,
+		`--text-action: var(--text-l2);`,
+		`--text-body: var(--text-l2);`,
+		`--text-badge: var(--text-l4);`,
 		`--h-pill: 22px;`,
 		`--h-btn: 34px;`,
-		`--radius: 10px;`,
-		`--radius-md: 7px;`,
+		`--radius: 12px;`,
+		`--radius-md: 6px;`,
 		`--bg: #f1f5f9;`,
 		`--topbar-bg: rgba(255, 255, 255, 0.96);`,
 		`--card: #ffffff;`,
@@ -73,9 +77,11 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 		`--divider: #e2e8f0;`,
 		`--text: #0f172b;`,
 		`--text-2: #2d384d;`,
+		`--text-sub: #2d384d;`,
 		`--muted: #526075;`,
 		`--primary: #2563eb;`,
 		`--primary-btn: #2563eb;`,
+		`--primary-btn-text: #ffffff;`,
 		`--primary-hover: #1d4ed8;`,
 		`--green: #30a46c;`,
 		`--green-text: #047857;`,
@@ -87,27 +93,28 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 		`--input-bg: #ffffff;`,
 		`html[data-theme="dark"]`,
 		`html:not([data-theme="light"])`,
-		`--bg: #09090b;`,
-		`--topbar-bg: rgba(17, 17, 20, 0.96);`,
-		`--card: #111114;`,
-		`--card-alt: #18181b;`,
-		`--border: rgba(255, 255, 255, 0.09);`,
-		`--border-strong: rgba(255, 255, 255, 0.14);`,
-		`--divider: rgba(255, 255, 255, 0.08);`,
-		`--text: #f4f4f5;`,
-		`--text-2: #d4d4d8;`,
-		`--muted: #a1a1aa;`,
+		`--bg: #070708;`,
+		`--topbar-bg: rgba(13, 15, 20, 0.94);`,
+		`--card: #111318;`,
+		`--card-alt: #191d26;`,
+		`--border: #283042;`,
+		`--border-strong: #374158;`,
+		`--divider: #283042;`,
+		`--text: #ffffff;`,
+		`--text-2: #e2e8f0;`,
+		`--text-sub: #e2e8f0;`,
+		`--muted: #b4bed2;`,
 		`--primary: #4d8eff;`,
-		`--primary-btn: #2563eb;`,
-		`--primary-hover: #1d4ed8;`,
+		`--primary-btn: #2f71e3;`,
+		`--primary-hover: #6fa6ff;`,
 		`--green-text: #57c26c;`,
 		`--amber-text: #ffc53d;`,
 		`--red-text: #ff6369;`,
-		`--btn-sec-bg: #18181b;`,
+		`--btn-sec-bg: #27272a;`,
 		`--input-bg: #09090b;`,
 	} {
 		if !strings.Contains(html, tok) {
-			t.Fatalf("P0-3 CSS missing required ADR-016/v1.3.8 token %q", tok)
+			t.Fatalf("P0-3 CSS missing required router-aligned design token %q", tok)
 		}
 	}
 	if strings.Contains(html, `-webkit-font-smoothing: antialiased`) {
@@ -116,8 +123,8 @@ func TestWebPanelP03VisualTokensAndSingleScreenIA(t *testing.T) {
 	if strings.Contains(html, `#0b0f17`) || strings.Contains(html, `#131a26`) || strings.Contains(html, `linear-gradient(180deg, #3b82f6`) {
 		t.Fatalf("v1.3.8 CSS must not retain legacy blue-tinted dark surfaces or gradient primary button")
 	}
-	if got := strings.Count(html, `--tab-active-bg: #18181b;`); got != 2 {
-		t.Fatalf("v1.3.8 CSS must define --tab-active-bg: #18181b; in both explicit and prefers-color-scheme dark blocks, got %d", got)
+	if got := strings.Count(html, `--tab-active-bg: #191d26;`); got != 2 {
+		t.Fatalf("CSS must define --tab-active-bg: #191d26; in both explicit and prefers-color-scheme dark blocks, got %d", got)
 	}
 
 	// 3. First-paint Zero-CLS / Anti-FOUC synchronous script in <head>

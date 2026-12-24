@@ -1136,7 +1136,7 @@ func (m *RoamingGuardManager) SyncEasyTierConfigFromRouter(ctx context.Context) 
 		return nil, &RoamingSyncError{
 			StatusCode: http.StatusUnauthorized,
 			Code:       "NOT_PAIRED",
-			Message:    "尚未连接成蹊路由器，请先完成配对后再一键同步配置",
+			Message:    "尚未连接 AI 路由器，请先完成配对后再一键同步配置",
 		}
 	}
 	token := strings.TrimSpace(creds.McpToken)

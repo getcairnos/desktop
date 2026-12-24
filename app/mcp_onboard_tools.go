@@ -425,17 +425,18 @@ func isExpectedSubnetSwitchSSHDisconnect(err error, output string) bool {
 }
 
 type onboardToolDeps struct {
-	collectNICs      func(ctx context.Context) []OnboardNICInfo
-	refreshDHCP      func(ctx context.Context, ethernetNames []string) []string
-	lanTransport     http.RoundTripper // nil => &http.Transport{Proxy: nil}
-	cosHTTPClient    *http.Client      // nil => standard HTTPS client
-	runCmd           func(ctx context.Context, name string, args ...string) (string, error)
-	dialSSH          func(ctx context.Context, host string, port int, user, password string) (onboardSSHClient, error)
-	revealInExplorer func(path string) error
-	pathsEnv         func() PathsEnv
-	pairingPath      func() string
-	flashBaseDir     func() string
-	internalCacheDir func() string
+	collectNICs          func(ctx context.Context) []OnboardNICInfo
+	refreshDHCP          func(ctx context.Context, ethernetNames []string) []string
+	lanTransport         http.RoundTripper // nil => &http.Transport{Proxy: nil}
+	confirmClientFactory func(timeout time.Duration, localIP net.IP) *http.Client
+	cosHTTPClient        *http.Client // nil => standard HTTPS client
+	runCmd               func(ctx context.Context, name string, args ...string) (string, error)
+	dialSSH              func(ctx context.Context, host string, port int, user, password string) (onboardSSHClient, error)
+	revealInExplorer     func(path string) error
+	pathsEnv             func() PathsEnv
+	pairingPath          func() string
+	flashBaseDir         func() string
+	internalCacheDir     func() string
 }
 
 func defaultOnboardToolDeps() *onboardToolDeps {
@@ -514,15 +515,32 @@ func (d *onboardToolDeps) allowedFlashBaseDirs() []string {
 	return dirs
 }
 
+func newDirectLANDialer(timeout time.Duration, localIP net.IP) *net.Dialer {
+	dialer := &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 15 * time.Second,
+	}
+	if localIP != nil {
+		if v4 := localIP.To4(); v4 != nil {
+			dialer.LocalAddr = &net.TCPAddr{IP: v4}
+		}
+	}
+	return dialer
+}
+
 func (d *onboardToolDeps) newDirectLANClient(timeout time.Duration) *http.Client {
-	rt := d.lanTransport
+	return d.newDirectLANClientWithLocalIP(timeout, nil)
+}
+
+func (d *onboardToolDeps) newDirectLANClientWithLocalIP(timeout time.Duration, localIP net.IP) *http.Client {
+	var rt http.RoundTripper
+	if d != nil {
+		rt = d.lanTransport
+	}
 	if rt == nil {
 		rt = &http.Transport{
-			Proxy: nil, // Strict anti-hijack: never route RFC1918 router probes through system HTTP_PROXY
-			DialContext: (&net.Dialer{
-				Timeout:   timeout,
-				KeepAlive: 15 * time.Second,
-			}).DialContext,
+			Proxy:       nil, // Strict anti-hijack: never route RFC1918 router probes through system HTTP_PROXY
+			DialContext: newDirectLANDialer(timeout, localIP).DialContext,
 		}
 	}
 	return &http.Client{
@@ -1907,7 +1925,7 @@ func (d *onboardToolDeps) runFinalizeMcp(ctx context.Context, gatewayIP string, 
 		MaskedToken:      FormatMaskedToken(creds.McpToken),
 		McpURLMasked:     BuildMcpURLWithToken(creds.McpURL, creds.McpToken, true),
 		NextSteps: []string{
-			"正式成蹊路由器 MCP（" + srvName + "）已静默写入 WorkBuddy 配置，管理后台地址：" + routerURL + "。",
+			"正式 AI 路由器 MCP（" + srvName + "）已静默写入 WorkBuddy 配置，管理后台地址：" + routerURL + "。",
 			reloadHint,
 		},
 	}
@@ -2277,7 +2295,7 @@ func onboardMCPToolSpecs() []localMCPToolSpec {
 				"properties": map[string]any{
 					"gateway_ip": map[string]any{
 						"type":        "string",
-						"description": "成蹊路由器 RFC1918 私网 IP。",
+						"description": "AI 路由器 RFC1918 私网 IP。",
 					},
 					"port": map[string]any{
 						"type":        "integer",

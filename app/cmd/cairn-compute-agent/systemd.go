@@ -11,13 +11,25 @@ import (
 
 const systemdServiceName = "cairn-compute-agent.service"
 
+func sanitizeSystemdExecArg(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, bad := range []string{"\r", "\n", `"`, `\`} {
+		s = strings.ReplaceAll(s, bad, "")
+	}
+	return s
+}
+
 // RenderSystemdUnit builds a hardened systemd unit file supporting SIGHUP reload,
 // graceful SIGTERM 0-second drain, automatic restart, and memory/FD caps.
 func RenderSystemdUnit(binPath, configPath string, systemLevel bool) string {
+	cleanBin := sanitizeSystemdExecArg(binPath)
+	cleanCfg := sanitizeSystemdExecArg(configPath)
 	wantedBy := "default.target"
 	after := "network-online.target"
+	userAndEnv := ""
 	if systemLevel {
 		wantedBy = "multi-user.target"
+		userAndEnv = "User=root\nEnvironment=HOME=/root\n"
 	}
 	return fmt.Sprintf(`[Unit]
 Description=CairnOS Headless CLI Compute Agent
@@ -26,7 +38,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart="%s" run --config "%s"
+%sExecStart="%s" run --config "%s"
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3
@@ -38,7 +50,7 @@ NoNewPrivileges=true
 
 [Install]
 WantedBy=%s
-`, after, binPath, configPath, wantedBy)
+`, after, userAndEnv, cleanBin, cleanCfg, wantedBy)
 }
 
 func systemdUnitPath(userMode bool) (string, error) {

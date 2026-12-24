@@ -66,7 +66,7 @@ func TestAssistantL0TwelveColloquialIntentsZeroAI(t *testing.T) {
 		},
 		{
 			name:       "5. VPS onboard",
-			queries:    []string{"一键接入VPS", "买了服务器怎么连", "配置出口线路"},
+			queries:    []string{"一键接入VPS", "买了服务器怎么连", "配置出口线路", "接 VPS", "接VPS", "接云主机", "接入云主机"},
 			wantAction: "open_vps_onboard",
 		},
 		{

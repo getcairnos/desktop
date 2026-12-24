@@ -400,16 +400,16 @@ func InspectAICLIExitConsistencyWith(
 	if hasThirdPartyProxy && !paired {
 		res.Consistent = false
 		res.Severity = "warn"
-		res.Mismatches = append(res.Mismatches, "终端检测到本地代理环境变量，且尚未配对成蹊路由器固定出口")
+		res.Mismatches = append(res.Mismatches, "终端检测到本地代理环境变量，且尚未配对 AI 路由器固定出口")
 		res.Summary = "终端存在本地代理环境变量（未配对路由器）"
-		res.Guidance = "建议配对成蹊路由器并清理本地代理环境变量，避免多代理叠层或出口跳变。"
+		res.Guidance = "建议配对 AI 路由器并清理本地代理环境变量，避免多代理叠层或出口跳变。"
 		return res
 	}
 
 	if !paired {
 		res.Consistent = false
 		res.Severity = "warn"
-		res.Mismatches = append(res.Mismatches, "尚未配对成蹊路由器，终端 CLI 当前直连本机默认网络")
+		res.Mismatches = append(res.Mismatches, "尚未配对 AI 路由器，终端 CLI 当前直连本机默认网络")
 		res.Summary = "尚未配对路由器，待建立统一固定出口"
 		res.Guidance = "完成路由器配对并锁定固定云出口后，Web 与终端 AI CLI 将自动统一出口。"
 		return res

@@ -44,8 +44,8 @@ func TestV1145VersionAndUXAssets(t *testing.T) {
 		`id="vpsCollapseBar"`,
 		`id="btnVPSExpandForm"`,
 		`id="vpsFormCollapsible"`,
-		`EasyTier 加密隧道（推荐）`,
-		`标准 HTTPS 固定出口`,
+		`加密直连隧道（推荐）`,
+		`HTTPS 固定出口`,
 		`接入另一台云服务器 ▾`,
 	} {
 		if !strings.Contains(panelBodyHTML, want) {

@@ -27,6 +27,7 @@ var (
 	procEnumWindows           = modUser32.NewProc("EnumWindows")
 	procGetWindowTextW        = modUser32.NewProc("GetWindowTextW")
 	procGetClassNameW         = modUser32.NewProc("GetClassNameW")
+	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
 	procIsWindowVisible       = modUser32.NewProc("IsWindowVisible")
 	procIsIconic              = modUser32.NewProc("IsIconic")
 	procIsZoomed              = modUser32.NewProc("IsZoomed")
@@ -46,6 +47,7 @@ const (
 	trayWndClassName               = "CairnHelperTrayWnd"
 	singleMutexName                = "Local\\CairnHelper_SingleInstance_v1"
 
+	wmClose             = 0x0010
 	swRestore           = 9
 	swpNoZOrder         = 0x0004
 	swpNoActivate       = 0x0010
@@ -274,8 +276,22 @@ var normalBrowserTitleSuffixes = []string{
 	"— mozilla firefox",
 }
 
-// isPanelWindowTitle strictly matches ONLY the standalone --app window title ("成蹊电脑助手").
-// Regular browser tab windows (e.g. "成蹊电脑助手 - Google Chrome" or "成蹊电脑助手 - Microsoft Edge")
+func hasNormalBrowserTitleSuffix(title string) bool {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(title), "\u200b", "")
+	lower := strings.ToLower(cleaned)
+	if lower == "" {
+		return false
+	}
+	for _, suffix := range normalBrowserTitleSuffixes {
+		if strings.Contains(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPanelWindowTitle strictly matches ONLY the standalone --app window title ("成蹊 CairnOS · AI 电脑助手" / "AI 电脑助手").
+// Regular browser tab windows (e.g. "成蹊 CairnOS · AI 电脑助手 - Google Chrome" or "AI 电脑助手 - Microsoft Edge")
 // MUST NEVER match, otherwise clicking the tray icon would focus a full browser tab instead of
 // launching/focusing the standalone 436x580 desktop app window.
 func isPanelWindowTitle(title string) bool {
@@ -283,13 +299,114 @@ func isPanelWindowTitle(title string) bool {
 	if t == "" {
 		return false
 	}
-	lower := strings.ToLower(t)
-	for _, suffix := range normalBrowserTitleSuffixes {
-		if strings.Contains(lower, suffix) {
-			return false
+	if hasNormalBrowserTitleSuffix(t) {
+		return false
+	}
+	return t == PanelWindowTitle || t == AppNameCN
+}
+
+// splitWindowsCmdLineArgs tokenizes a Windows command line into arguments,
+// preserving spaces inside double-quoted segments and stripping outer quotes.
+func splitWindowsCmdLineArgs(cmdLine string) []string {
+	var args []string
+	var cur strings.Builder
+	inQuotes := false
+	hasToken := false
+	for i := 0; i < len(cmdLine); i++ {
+		ch := cmdLine[i]
+		switch ch {
+		case '"':
+			inQuotes = !inQuotes
+			hasToken = true
+		case ' ', '\t', '\r', '\n':
+			if inQuotes {
+				cur.WriteByte(ch)
+			} else if hasToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+		default:
+			cur.WriteByte(ch)
+			hasToken = true
 		}
 	}
-	return t == AppNameCN
+	if hasToken {
+		args = append(args, cur.String())
+	}
+	return args
+}
+
+func normalizeWinPathForCompare(p string) string {
+	s := strings.Trim(strings.TrimSpace(p), `"`)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "/", `\`)
+	s = filepath.Clean(s)
+	s = strings.TrimRight(s, `\`)
+	return strings.ToLower(s)
+}
+
+func extractUserDataDirFromCmdLine(cmdLine string) string {
+	args := splitWindowsCmdLineArgs(cmdLine)
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		low := strings.ToLower(tok)
+		const prefix = "--user-data-dir="
+		if strings.HasPrefix(low, prefix) {
+			return strings.Trim(strings.TrimSpace(tok[len(prefix):]), `"`)
+		}
+		if low == "--user-data-dir" && i+1 < len(args) {
+			return strings.Trim(strings.TrimSpace(args[i+1]), `"`)
+		}
+	}
+	return ""
+}
+
+func hasMatchingPanelProfileFlag(cmdLine, profileDir string) bool {
+	want := normalizeWinPathForCompare(profileDir)
+	if want == "" {
+		return false
+	}
+	got := normalizeWinPathForCompare(extractUserDataDirFromCmdLine(cmdLine))
+	if got == "" {
+		return false
+	}
+	// Belt-and-suspenders guard: never match AI Vault or Workspace profiles.
+	if strings.Contains(got, `\aivaults`) || strings.Contains(got, `\workspaces`) {
+		return false
+	}
+	return got == want
+}
+
+// shouldClosePanelWindow strictly determines whether a top-level Win32 window belongs
+// to CairnHelper's dedicated standalone --app panel and is safe to close with WM_CLOSE.
+// It NEVER matches normal browser tabs (Chrome/Edge/Firefox/etc.) or AI Vault / Workspace windows.
+func shouldClosePanelWindow(cls, title, cmdLine, profileDir string) bool {
+	if cls != panelBrowserWndClassName {
+		return false
+	}
+	trimmedTitle := strings.TrimSpace(title)
+	if trimmedTitle == "" {
+		return false
+	}
+	if hasNormalBrowserTitleSuffix(trimmedTitle) {
+		return false
+	}
+	trimmedCmd := strings.TrimSpace(cmdLine)
+	if trimmedCmd != "" {
+		if normalizeWinPathForCompare(profileDir) != "" {
+			return hasMatchingPanelProfileFlag(trimmedCmd, profileDir)
+		}
+		lowCmd := strings.ToLower(trimmedCmd)
+		if strings.Contains(lowCmd, "aivaults") || strings.Contains(lowCmd, "workspaces") {
+			return false
+		}
+		return isPanelWindowTitle(trimmedTitle) && strings.Contains(lowCmd, "--app=")
+	}
+	// Fallback when PEB command line cannot be read: require exact standalone --app title (zero browser suffix).
+	return isPanelWindowTitle(trimmedTitle)
 }
 
 const panelBrowserWndClassName = "Chrome_WidgetWin_1"
@@ -328,7 +445,64 @@ var (
 		}
 		return 1
 	})
+
+	enumClosePanelTargets    []uintptr
+	enumClosePanelProfileDir string
+	enumClosePanelWindowCB   = syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+		vis, _, _ := procIsWindowVisible.Call(hwnd)
+		iconic, _, _ := procIsIconic.Call(hwnd)
+		if vis == 0 && iconic == 0 {
+			return 1
+		}
+		var clsBuf [128]uint16
+		nCls, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&clsBuf[0])), uintptr(len(clsBuf)))
+		if nCls == 0 {
+			return 1
+		}
+		cls := syscall.UTF16ToString(clsBuf[:nCls])
+		if cls != panelBrowserWndClassName {
+			return 1
+		}
+		var titleBuf [256]uint16
+		nTitle, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&titleBuf[0])), uintptr(len(titleBuf)))
+		if nTitle == 0 {
+			return 1
+		}
+		title := syscall.UTF16ToString(titleBuf[:nTitle])
+		if hasNormalBrowserTitleSuffix(title) {
+			return 1
+		}
+		var pid uint32
+		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		cmdLine := readProcessCommandLineInMemory(pid)
+		if shouldClosePanelWindow(cls, title, cmdLine, enumClosePanelProfileDir) {
+			enumClosePanelTargets = append(enumClosePanelTargets, hwnd)
+		}
+		return 1
+	})
 )
+
+func findAllPanelWindowsToClose(profileDir string) []uintptr {
+	enumPanelWindowMu.Lock()
+	defer enumPanelWindowMu.Unlock()
+	enumClosePanelTargets = nil
+	enumClosePanelProfileDir = profileDir
+	_, _, _ = procEnumWindows.Call(enumClosePanelWindowCB, 0)
+	targets := append([]uintptr(nil), enumClosePanelTargets...)
+	enumClosePanelTargets = nil
+	enumClosePanelProfileDir = ""
+	return targets
+}
+
+// ClosePanelWindows gracefully closes all open CairnHelper standalone --app panel windows
+// by posting Win32 WM_CLOSE. Regular browser windows and AI Vault windows are strictly excluded.
+func ClosePanelWindows() int {
+	targets := findAllPanelWindowsToClose(getPanelProfileDir())
+	for _, hwnd := range targets {
+		_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
+	}
+	return len(targets)
+}
 
 func findExistingPanelWindow() uintptr {
 	return findPanelWindowExcluding(0)

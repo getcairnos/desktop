@@ -103,7 +103,7 @@ type DualNICDNSFixOps interface {
 
 var errElevationRequired = errors.New("requires administrator elevation")
 
-const adminElevationHintText = "修改网卡静态 DNS 需要管理员权限。请右键点击成蹊电脑助手图标，选择「以管理员身份运行」后再重试，或点击「打开网络连接面板」手动将 IPv4 DNS 设为自动获取。"
+const adminElevationHintText = "修改网卡静态 DNS 需要管理员权限。请右键点击 AI 电脑助手图标，选择「以管理员身份运行」后再重试，或点击「打开网络连接面板」手动将 IPv4 DNS 设为自动获取。"
 
 // validateNetshArg validates an interface name, Wi-Fi profile, or SSID before passing it to netsh.
 // Rejects control characters and shell/netsh metacharacters to prevent argument/command injection.
@@ -492,7 +492,7 @@ func AnalyzeDualNICDNSConflict(routerIP string, nics []ActiveNICDNSInfo) DualNIC
 	if err != nil {
 		return DualNICDNSStatus{
 			CheckedAt: now,
-			Summary:   "尚未配对成蹊路由器，暂不执行双网卡 DNS 冲突检测。",
+			Summary:   "尚未配对 AI 路由器，暂不执行双网卡 DNS 冲突检测。",
 		}
 	}
 
@@ -542,7 +542,7 @@ func AnalyzeDualNICDNSConflict(routerIP string, nics []ActiveNICDNSInfo) DualNIC
 			st.ConflictType = "single_nic_foreign"
 			st.CanAutoFix = false
 			st.SafetyBlocked = true
-			st.SafetyReason = fmt.Sprintf("当前电脑未检测到已连接成蹊路由器（%s）的主网卡，为防止误断唯一上网通道，已禁止自动断开任何网卡。请先用网线或 Wi-Fi 连接到成蹊路由器后再试。", cleanRouterIP)
+			st.SafetyReason = fmt.Sprintf("当前电脑未检测到已连接 AI 路由器（%s）的主网卡，为防止误断唯一上网通道，已禁止自动断开任何网卡。请先用网线或 Wi-Fi 连接到 AI 路由器后再试。", cleanRouterIP)
 			st.Summary = st.SafetyReason
 		} else {
 			st.Summary = "未检测到活跃网卡 DNS 冲突。"
@@ -593,7 +593,7 @@ func AnalyzeDualNICDNSConflict(routerIP string, nics []ActiveNICDNSInfo) DualNIC
 
 	if !hasStatic && !hasWiFi && !hasNonRevWiFi && !hasWired {
 		st.HasConflict = false
-		st.Summary = fmt.Sprintf("本机 DNS 仅指向成蹊路由器（%s），未检测到双网卡或异网段 DNS 冲突。", cleanRouterIP)
+		st.Summary = fmt.Sprintf("本机 DNS 仅指向 AI 路由器（%s），未检测到双网卡或异网段 DNS 冲突。", cleanRouterIP)
 		return st
 	}
 

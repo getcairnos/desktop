@@ -33,7 +33,13 @@ var (
 	httpsURLRegex           = regexp.MustCompile(`https://[^\s"'<>` + "`" + `\)\]]+`)
 	directLoopbackURLRegex  = regexp.MustCompile(`(?i)https?://(?:127\.0\.0\.1|localhost|\[::1\]):(\d{4,5})(/[^\s"'<>` + "`" + `\)\]]*)?`)
 	encodedRedirectURIRegex = regexp.MustCompile(`(?i)redirect_uri=https?%3a%2f%2f(?:127\.0\.0\.1|localhost|%5b::1%5d)%3a(\d{4,5})((?:%2f|/)[^&\s"'<>` + "`" + `\)\]]*)?`)
+	sensitiveQueryParamRe   = regexp.MustCompile(`(?i)([?&](?:code|access_token|refresh_token|id_token|client_secret)=)[^&\s"'<>]+`)
 )
+
+func sanitizeHeadlessAuthLine(line string) string {
+	clean := StripANSIEscapes(line)
+	return sensitiveQueryParamRe.ReplaceAllString(clean, "${1}[REDACTED]")
+}
 
 // ValidateHeadlessAuthTarget enforces a strict whitelist for `cairn-compute-agent auth <target>`.
 // Only "claude", "gemini", and "codex" are permitted (zero command injection).
@@ -205,13 +211,33 @@ func StartLoopbackCallbackForwarder(
 		graceDelay = defaultCallbackGraceDelay
 	}
 
-	preferredAddr := net.JoinHostPort(cleanBindIP, strconv.Itoa(targetLocalPort))
-	ln, err := net.Listen("tcp", preferredAddr)
-	if err != nil {
-		// Fall back to an ephemeral port on the same validated private/mesh bindIP.
+	var ln net.Listener
+	// When bindIP is loopback (127.0.0.1 / ::1), never attempt to bind targetLocalPort so we cannot
+	// race with or steal the child CLI's own 127.0.0.1:<targetLocalPort> callback listener.
+	bindParsed := net.ParseIP(cleanBindIP)
+	if bindParsed != nil && bindParsed.IsLoopback() {
 		ln, err = net.Listen("tcp", net.JoinHostPort(cleanBindIP, "0"))
 		if err != nil {
-			return nil, fmt.Errorf("在私网地址 %s 上启动回调转发监听失败: %w", cleanBindIP, err)
+			return nil, fmt.Errorf("在回环地址 %s 上启动回调转发监听失败: %w", cleanBindIP, err)
+		}
+		if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port == targetLocalPort {
+			// Extremely unlikely collision with targetLocalPort: grab a second ephemeral port first, then release the colliding one.
+			altLn, altErr := net.Listen("tcp", net.JoinHostPort(cleanBindIP, "0"))
+			_ = ln.Close()
+			if altErr != nil {
+				return nil, fmt.Errorf("在回环地址 %s 上分配独立回调转发端口失败: %w", cleanBindIP, altErr)
+			}
+			ln = altLn
+		}
+	} else {
+		preferredAddr := net.JoinHostPort(cleanBindIP, strconv.Itoa(targetLocalPort))
+		ln, err = net.Listen("tcp", preferredAddr)
+		if err != nil {
+			// Fall back to an ephemeral port on the same validated private/mesh bindIP.
+			ln, err = net.Listen("tcp", net.JoinHostPort(cleanBindIP, "0"))
+			if err != nil {
+				return nil, fmt.Errorf("在私网地址 %s 上启动回调转发监听失败: %w", cleanBindIP, err)
+			}
 		}
 	}
 
@@ -384,6 +410,7 @@ type HeadlessAuthOptions struct {
 	CallbackGraceDelay  time.Duration
 	PostCallbackWait    time.Duration
 	HomeDir             string
+	Stdin               io.Reader
 	Stdout              io.Writer
 	Stderr              io.Writer
 	OnAuthURL           func(target, authURL string)
@@ -412,7 +439,7 @@ func defaultHeadlessAuthCommand(ctx context.Context, target string) (*exec.Cmd, 
 	case "claude":
 		args = []string{"auth", "login"}
 	case "gemini":
-		args = nil
+		args = []string{"-p", "hi"}
 	case "codex":
 		args = []string{"login"}
 	default:
@@ -421,12 +448,28 @@ func defaultHeadlessAuthCommand(ctx context.Context, target string) (*exec.Cmd, 
 	return exec.CommandContext(ctx, binPath, args...), nil
 }
 
-func headlessAuthEnv(base []string) []string {
-	overrides := map[string]string{
-		"BROWSER":         "echo",
-		"DISPLAY":         "",
-		"WAYLAND_DISPLAY": "",
-		"NO_BROWSER":      "1",
+func headlessAuthEnv(base []string, target string) []string {
+	var overrides map[string]string
+	var stripKeys map[string]bool
+	if strings.EqualFold(strings.TrimSpace(target), "gemini") {
+		// Gemini CLI 0.74.1 requires GOOGLE_GENAI_USE_GCA=true and a non-empty DISPLAY (without NO_BROWSER=1)
+		// to enter authWithWeb() loopback OAuth callback mode in headless environments.
+		overrides = map[string]string{
+			"GOOGLE_GENAI_USE_GCA": "true",
+			"DISPLAY":              ":99",
+			"BROWSER":              "echo",
+		}
+		stripKeys = map[string]bool{
+			"NO_BROWSER":      true,
+			"WAYLAND_DISPLAY": true,
+		}
+	} else {
+		overrides = map[string]string{
+			"BROWSER":         "echo",
+			"DISPLAY":         "",
+			"WAYLAND_DISPLAY": "",
+			"NO_BROWSER":      "1",
+		}
 	}
 	out := make([]string, 0, len(base)+len(overrides))
 	for _, kv := range base {
@@ -435,6 +478,9 @@ func headlessAuthEnv(base []string) []string {
 			k = kv[:idx]
 		}
 		if _, replaced := overrides[k]; replaced {
+			continue
+		}
+		if stripKeys[k] {
 			continue
 		}
 		out = append(out, kv)
@@ -506,7 +552,25 @@ func RunHeadlessAuth(ctx context.Context, opts HeadlessAuthOptions) (*HeadlessAu
 	if len(baseEnv) == 0 {
 		baseEnv = os.Environ()
 	}
-	cmd.Env = headlessAuthEnv(baseEnv)
+	cmd.Env = headlessAuthEnv(baseEnv, target)
+	var stdinPipe io.WriteCloser
+	if target == "gemini" {
+		sp, spErr := cmd.StdinPipe()
+		if spErr != nil {
+			return nil, fmt.Errorf("创建 stdin 管道失败: %w", spErr)
+		}
+		stdinPipe = sp
+	} else if opts.Stdin != nil {
+		if _, isFile := opts.Stdin.(*os.File); isFile {
+			cmd.Stdin = opts.Stdin
+		} else {
+			sp, spErr := cmd.StdinPipe()
+			if spErr != nil {
+				return nil, fmt.Errorf("创建 stdin 管道失败: %w", spErr)
+			}
+			stdinPipe = sp
+		}
+	}
 	ConfigureSubprocess(cmd)
 
 	outPipe, err := cmd.StdoutPipe()
@@ -520,6 +584,20 @@ func RunHeadlessAuth(ctx context.Context, opts HeadlessAuthOptions) (*HeadlessAu
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 %s 登录进程失败: %w", target, err)
+	}
+	if stdinPipe != nil {
+		defer func() { _ = stdinPipe.Close() }()
+		if target == "gemini" {
+			_, _ = io.WriteString(stdinPipe, "y\n")
+		}
+		if opts.Stdin != nil {
+			go func() {
+				_, _ = io.Copy(stdinPipe, opts.Stdin)
+				_ = stdinPipe.Close()
+			}()
+		} else {
+			_ = stdinPipe.Close()
+		}
 	}
 
 	var (
@@ -575,9 +653,15 @@ func RunHeadlessAuth(ctx context.Context, opts HeadlessAuthOptions) (*HeadlessAu
 		}
 	}
 
-	handleLine := func(line string) {
+	handleLine := func(line string, dst io.Writer) {
 		mu.Lock()
 		defer mu.Unlock()
+
+		if dst != nil {
+			if sanitized := sanitizeHeadlessAuthLine(line); strings.TrimSpace(sanitized) != "" {
+				fmt.Fprintln(dst, sanitized)
+			}
+		}
 
 		if u := ExtractOAuthURL(line); u != "" {
 			if authURL == "" || (!IsLikelyOAuthURL(authURL) && IsLikelyOAuthURL(u)) {
@@ -640,17 +724,17 @@ func RunHeadlessAuth(ctx context.Context, opts HeadlessAuthOptions) (*HeadlessAu
 	}
 
 	var scanWG sync.WaitGroup
-	scanPipe := func(r io.Reader) {
+	scanPipe := func(r io.Reader, dst io.Writer) {
 		defer scanWG.Done()
 		sc := bufio.NewScanner(r)
 		sc.Buffer(make([]byte, 0, 64*1024), 256*1024)
 		for sc.Scan() {
-			handleLine(sc.Text())
+			handleLine(sc.Text(), dst)
 		}
 	}
 	scanWG.Add(2)
-	go scanPipe(outPipe)
-	go scanPipe(errPipe)
+	go scanPipe(outPipe, stdout)
+	go scanPipe(errPipe, stderr)
 
 	waitCh := make(chan error, 1)
 	go func() {

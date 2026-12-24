@@ -14,7 +14,7 @@ func TestWebPanelV184NarrowViewportCardHeaderWrap(t *testing.T) {
 		{"section-head-title flex-wrap", ".section-head-title {\n  display: flex;\n  flex-wrap: wrap;"},
 		{"section-head-actions flex-wrap", ".section-head-actions {\n  display: flex;\n  flex-wrap: wrap;"},
 		{"autopilot-actions flex-wrap", ".autopilot-actions {\n  display: flex;\n  flex-wrap: wrap;"},
-		{"btn-xs nowrap", ".btn-xs { height: 25px; padding: 0 9px; font-size: var(--text-badge); border-radius: var(--radius-md); white-space: nowrap; flex-shrink: 0; }"},
+		{"btn-xs nowrap", ".btn-xs { height: 25px; padding: 0 9px; font-size: var(--text-l3); border-radius: var(--radius-md); white-space: nowrap; flex-shrink: 0; }"},
 		{"guard-subhead flex-wrap", ".guard-subhead {\n  display: flex;\n  flex-wrap: wrap;"},
 	}
 	normCSS := strings.ReplaceAll(panelHeadCSS, "\r\n", "\n")

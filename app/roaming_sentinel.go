@@ -119,8 +119,8 @@ func (s *RoamingSentinel) Evaluate(in RoamingSentinelInput) RoamingSentinelStatu
 			ExitConsistent: false,
 			AlertActive:    false,
 			Severity:       "ok",
-			Title:          "尚未配对成蹊路由器",
-			Message:        "配对公司或家庭成蹊路由器后，外出移动时可锁定原固定出口 IP，保护强风控 AI 账号安全。",
+			Title:          "尚未配对 AI 路由器",
+			Message:        "配对公司或家庭 AI 路由器后，外出移动时可锁定原固定出口 IP，保护强风控 AI 账号安全。",
 			CheckedAt:      checkedAt,
 		}
 
@@ -132,7 +132,7 @@ func (s *RoamingSentinel) Evaluate(in RoamingSentinelInput) RoamingSentinelStatu
 			AlertActive:    false,
 			Severity:       "ok",
 			Title:          "局域网直连 · 固定出口一致",
-			Message:        "当前位于原成蹊路由器局域网内，AI 工具固定出口 IP 保持一致，账号环境稳定安全。",
+			Message:        "当前位于原 AI 路由器局域网内，AI 工具固定出口 IP 保持一致，账号环境稳定安全。",
 			CheckedAt:      checkedAt,
 		}
 
@@ -145,7 +145,7 @@ func (s *RoamingSentinel) Evaluate(in RoamingSentinelInput) RoamingSentinelStatu
 				AlertActive:       true,
 				Severity:          "warn",
 				Title:             "外出护航 · 防抢跑熔断保护中",
-				Message:           "已离开原成蹊路由器局域网，随身 AI 护航通道暂未连通，已自动阻断直连避免出口 IP 漂移，请检查网络后重连原路由器。",
+				Message:           "已离开原 AI 路由器局域网，随身 AI 护航通道暂未连通，已自动阻断直连避免出口 IP 漂移，请检查网络后重连原路由器。",
 				RecommendedAction: "enable_roaming_guard",
 				CheckedAt:         checkedAt,
 			}
@@ -157,7 +157,7 @@ func (s *RoamingSentinel) Evaluate(in RoamingSentinelInput) RoamingSentinelStatu
 				AlertActive:    false,
 				Severity:       "ok",
 				Title:          "随身 AI 护航已锁定固定出口",
-				Message:        "已离开原路由器局域网，当前通过随身 AI 护航回连原成蹊路由器，固定出口 IP 保持一致。",
+				Message:        "已离开原路由器局域网，当前通过随身 AI 护航回连原 AI 路由器，固定出口 IP 保持一致。",
 				CheckedAt:      checkedAt,
 			}
 		}
@@ -174,8 +174,8 @@ func (s *RoamingSentinel) Evaluate(in RoamingSentinelInput) RoamingSentinelStatu
 			ExitConsistent:    false,
 			AlertActive:       true,
 			Severity:          "high",
-			Title:             "已离开成蹊路由器 · 固定出口未锁定",
-			Message:           fmt.Sprintf("检测到电脑已离开原成蹊路由器局域网%s且随身 AI 护航未开启。直接访问强风控 AI 账号可能因出口 IP 突变触发风控，请立即开启「随身 AI 护航」锁定回原路由器固定出口 IP。", netHint),
+			Title:             "已离开 AI 路由器 · 固定出口未锁定",
+			Message:           fmt.Sprintf("检测到电脑已离开原 AI 路由器局域网%s且随身 AI 护航未开启。直接访问强风控 AI 账号可能因出口 IP 突变触发风控，请立即开启「随身 AI 护航」锁定回原路由器固定出口 IP。", netHint),
 			RecommendedAction: "enable_roaming_guard",
 			CheckedAt:         checkedAt,
 		}
@@ -196,7 +196,7 @@ func (s *RoamingSentinel) Evaluate(in RoamingSentinelInput) RoamingSentinelStatu
 				st.AutoTriggered = true
 				st.Severity = "warn"
 				st.Title = "已自动拉起随身 AI 护航"
-				st.Message = "检测到离开原成蹊路由器局域网，已自动开启「随身 AI 护航」锁定回原路由器固定出口 IP，保护强风控 AI 账号安全。"
+				st.Message = "检测到离开原 AI 路由器局域网，已自动开启「随身 AI 护航」锁定回原路由器固定出口 IP，保护强风控 AI 账号安全。"
 			}
 		}
 	}

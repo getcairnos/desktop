@@ -566,3 +566,182 @@ func TestOnboardWizardFrontendMarkupContracts(t *testing.T) {
 		}
 	}
 }
+
+func TestWizardZeroInterruptAutoPasscodeAndSubnetSwitch(t *testing.T) {
+	tmp := t.TempDir()
+	passStorePath := filepath.Join(tmp, "router_passcode.dat")
+	needsOnboard := true
+	var gotSetupPass string
+	var gotConfirmPass string
+	var pairedCreds PairingCache
+
+	td := &onboardToolDeps{
+		collectNICs: func(_ context.Context) []OnboardNICInfo {
+			return []OnboardNICInfo{{Name: "以太网", Type: "ethernet", Status: "up", IPv4: "192.168.1.100", Gateway: "192.168.1.1"}}
+		},
+		lanTransport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "192.168.1.1" && r.URL.Path == "/api/session" {
+				return httpResp(200, `{"ok":true,"authenticated":false,"needs_onboarding":true,"version":"1.9.0"}`, nil), nil
+			}
+			return httpResp(404, "", nil), nil
+		}),
+	}
+
+	eng := newOnboardWizardEngineWithDeps(onboardWizardDeps{
+		toolDeps:            td,
+		passcodeStorePathFn: func() string { return passStorePath },
+		setupRouterPassword: func(_ context.Context, _ string, _ int, password string) ([]*http.Cookie, error) {
+			gotSetupPass = password
+			return []*http.Cookie{{Name: "cairn_sid", Value: "sid-auto-1"}}, nil
+		},
+		tryAutoPair: func(_ context.Context, gw string, port int, _ string) (PairingCache, bool, error) {
+			return PairingCache{RouterIP: gw, RouterPort: port, McpToken: "tok-auto-1"}, false, nil
+		},
+		switchDefaultLANSubnet: func(_ context.Context, oldIP string, _ int, cookies []*http.Cookie, _ string, confirmPasscode string) (string, bool, string) {
+			gotConfirmPass = confirmPasscode
+			if len(cookies) == 0 || cookies[0].Name != "cairn_sid" {
+				return oldIP, false, "missing session cookie"
+			}
+			return "192.168.123.1", true, "已自动将新装路由器网段从 192.168.1.1 切换至 192.168.123.1/24（避免与光猫冲突）"
+		},
+		onPaired: func(creds PairingCache) { pairedCreds = creds },
+	})
+
+	_ = needsOnboard
+	eng.Start(OnboardWizardStartRequest{AcceptCompliance: true, AutoSetupRouter: true})
+
+	deadline := time.Now().Add(3 * time.Second)
+	var final OnboardWizardStatus
+	for time.Now().Before(deadline) {
+		final = eng.Status()
+		if final.State == wizardStateDone || final.State == wizardStateError || final.State == wizardStateNeedRouterSetup {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if final.State != wizardStateDone {
+		t.Fatalf("expected zero-interrupt done state, got %+v", final)
+	}
+	if !strings.HasPrefix(gotSetupPass, "Cairn-") || len(gotSetupPass) != 15 {
+		t.Fatalf("expected auto-generated Cairn-XXXX-XXXX passcode, got %q", gotSetupPass)
+	}
+	if gotConfirmPass != gotSetupPass {
+		t.Fatalf("expected switchDefaultLANSubnet to receive confirmPasscode=%q, got %q", gotSetupPass, gotConfirmPass)
+	}
+	if pairedCreds.RouterIP != "192.168.123.1" || final.GatewayIP != "192.168.123.1" {
+		t.Fatalf("expected router_ip updated to 192.168.123.1, got paired=%q final=%q", pairedCreds.RouterIP, final.GatewayIP)
+	}
+	if !final.PasscodeSaved || final.PasscodeSavedPath != passStorePath {
+		t.Fatalf("expected PasscodeSaved=true with path %q, got %+v", passStorePath, final)
+	}
+	// Verify saved file content & updated gateway IP
+	rec, err := ReadRouterPasscodeAt(passStorePath)
+	if err != nil || rec.Passcode != gotSetupPass || rec.GatewayIP != "192.168.123.1" {
+		t.Fatalf("unexpected saved router_passcode.dat: %+v err=%v", rec, err)
+	}
+	// Verify passcode NEVER leaks into wizard logs or messages
+	joinedLogs := strings.Join(final.Logs, "\n") + "\n" + final.Message + "\n" + final.ErrorDetail
+	if strings.Contains(joinedLogs, gotSetupPass) {
+		t.Fatalf("security violation: auto-generated passcode leaked into wizard status/logs!")
+	}
+}
+
+func TestDefaultWizardSwitchDefaultLANSubnet_SuccessAndNon200NeverSwallowed(t *testing.T) {
+	const secretPass = "Cairn-Ab34-Xy89"
+
+	t.Run("success passes confirm_passcode, X-Cairn-Confirm, cookies and targeted renew", func(t *testing.T) {
+		var gotConfirmHeader, gotConfirmBody, gotCookie string
+		var renewedAdapters []string
+		var confirmCalls int
+
+		td := &onboardToolDeps{
+			collectNICs: func(_ context.Context) []OnboardNICInfo {
+				return []OnboardNICInfo{
+					{Name: "以太网-直连", Type: "ethernet", Status: "up", IPv4: "192.168.1.50", Gateway: "192.168.1.1"},
+					{Name: "以太网-其他", Type: "ethernet", Status: "up", IPv4: "10.0.0.5", Gateway: "10.0.0.1"},
+					{Name: "Wi-Fi", Type: "wifi", Status: "up", IPv4: "192.168.50.10", Gateway: "192.168.50.1"},
+				}
+			},
+			refreshDHCP: func(_ context.Context, names []string) []string {
+				renewedAdapters = append(renewedAdapters, names...)
+				return names
+			},
+			lanTransport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Host == "192.168.1.1" && r.URL.Path == "/api/network/safe-apply":
+					gotConfirmHeader = r.Header.Get("X-Cairn-Confirm")
+					if c, err := r.Cookie("cairn_sid"); err == nil {
+						gotCookie = c.Value
+					}
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					gotConfirmBody, _ = body["confirm_passcode"].(string)
+					return httpResp(200, `{"ok":true,"id":"chg-1","confirm_token":"tok-confirm-1"}`, nil), nil
+				case r.URL.Host == "192.168.123.1" && r.URL.Path == "/api/network/safe-confirm":
+					confirmCalls++
+					if confirmCalls < 2 {
+						return httpResp(503, `reloading`, nil), nil
+					}
+					return httpResp(200, `{"ok":true}`, nil), nil
+				case r.URL.Host == "192.168.123.1" && r.URL.Path == "/api/network/lan-transition/finish":
+					return httpResp(200, `{"ok":true}`, nil), nil
+				}
+				return httpResp(404, "not found", nil), nil
+			}),
+		}
+
+		newIP, switched, note := defaultWizardSwitchDefaultLANSubnetWithTimings(
+			context.Background(),
+			td,
+			"192.168.1.1",
+			80,
+			[]*http.Cookie{{Name: "cairn_sid", Value: "sid-xyz"}},
+			"mcp-tok",
+			secretPass,
+			10*time.Millisecond,
+			10*time.Millisecond,
+			5,
+		)
+		if !switched || newIP != "192.168.123.1" {
+			t.Fatalf("expected switch to 192.168.123.1, got ip=%q switched=%v note=%q", newIP, switched, note)
+		}
+		if gotConfirmHeader != secretPass || gotConfirmBody != secretPass || gotCookie != "sid-xyz" {
+			t.Fatalf("missing auth fields: header=%q body=%q cookie=%q", gotConfirmHeader, gotConfirmBody, gotCookie)
+		}
+		if len(renewedAdapters) != 1 || renewedAdapters[0] != "以太网-直连" {
+			t.Fatalf("expected targeted renew ONLY for direct router ethernet adapter, got %v", renewedAdapters)
+		}
+		if strings.Contains(note, secretPass) {
+			t.Fatalf("passcode leaked into note: %q", note)
+		}
+	})
+
+	t.Run("non-200 safe-apply is NEVER silently swallowed and redacts passcode", func(t *testing.T) {
+		td := &onboardToolDeps{
+			lanTransport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return httpResp(403, `{"ok":false,"error":"invalid confirm_passcode `+secretPass+`"}`, nil), nil
+			}),
+		}
+		newIP, switched, note := defaultWizardSwitchDefaultLANSubnetWithTimings(
+			context.Background(),
+			td,
+			"192.168.1.1",
+			80,
+			nil,
+			"mcp-tok",
+			secretPass,
+			10*time.Millisecond,
+			10*time.Millisecond,
+			3,
+		)
+		if switched || newIP != "192.168.1.1" {
+			t.Fatalf("expected switched=false on 403, got ip=%q switched=%v", newIP, switched)
+		}
+		if strings.TrimSpace(note) == "" || !strings.Contains(note, "HTTP 403") {
+			t.Fatalf("expected explicit non-empty HTTP 403 diagnostic note (never silently swallowed), got %q", note)
+		}
+		if strings.Contains(note, secretPass) {
+			t.Fatalf("passcode must be redacted from error note: %q", note)
+		}
+	})
+}

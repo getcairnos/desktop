@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,31 +39,35 @@ const (
 // OnboardWizardStartRequest is the optional JSON body for POST /api/onboard/wizard/start.
 // CudyPassword is kept strictly in process memory, never persisted to disk, and never logged.
 type OnboardWizardStartRequest struct {
-	CudyPassword string `json:"cudy_password,omitempty"`
-	Model        string `json:"model,omitempty"`
-	PairCode     string `json:"pair_code,omitempty"`
+	CudyPassword     string `json:"cudy_password,omitempty"`
+	Model            string `json:"model,omitempty"`
+	PairCode         string `json:"pair_code,omitempty"`
+	AcceptCompliance bool   `json:"accept_compliance,omitempty"`
+	AutoSetupRouter  bool   `json:"auto_setup_router,omitempty"`
 }
 
 // OnboardWizardStatus is the structured state snapshot returned by GET /api/onboard/wizard/status.
 type OnboardWizardStatus struct {
-	OK             bool     `json:"ok"`
-	State          string   `json:"state"`
-	Step           int      `json:"step"`
-	StepTitle      string   `json:"step_title"`
-	ProgressPct    int      `json:"progress_pct"`
-	Message        string   `json:"message"`
-	Logs           []string `json:"logs"`
-	RouterURL      string   `json:"router_url,omitempty"`
-	DetectedStage  string   `json:"detected_stage,omitempty"`
-	DisconnectRisk bool     `json:"disconnect_risk"`
-	ErrorDetail    string   `json:"error_detail,omitempty"`
-	NeedsPairCode  bool     `json:"needs_pair_code,omitempty"`
-	DeviceModel      string   `json:"device_model,omitempty"`
-	GatewayIP        string   `json:"gateway_ip,omitempty"`
-	FallbackAction   string   `json:"fallback_action,omitempty"`
-	IntermediatePath string   `json:"intermediate_path,omitempty"`
-	DefaultWiFiInfo  string   `json:"default_wifi_info,omitempty"`
-	UpdatedAt        string   `json:"updated_at,omitempty"`
+	OK                bool     `json:"ok"`
+	State             string   `json:"state"`
+	Step              int      `json:"step"`
+	StepTitle         string   `json:"step_title"`
+	ProgressPct       int      `json:"progress_pct"`
+	Message           string   `json:"message"`
+	Logs              []string `json:"logs"`
+	RouterURL         string   `json:"router_url,omitempty"`
+	DetectedStage     string   `json:"detected_stage,omitempty"`
+	DisconnectRisk    bool     `json:"disconnect_risk"`
+	ErrorDetail       string   `json:"error_detail,omitempty"`
+	NeedsPairCode     bool     `json:"needs_pair_code,omitempty"`
+	DeviceModel       string   `json:"device_model,omitempty"`
+	GatewayIP         string   `json:"gateway_ip,omitempty"`
+	FallbackAction    string   `json:"fallback_action,omitempty"`
+	IntermediatePath  string   `json:"intermediate_path,omitempty"`
+	DefaultWiFiInfo   string   `json:"default_wifi_info,omitempty"`
+	PasscodeSaved     bool     `json:"passcode_saved,omitempty"`
+	PasscodeSavedPath string   `json:"passcode_saved_path,omitempty"`
+	UpdatedAt         string   `json:"updated_at,omitempty"`
 }
 
 type OnboardWizardSetupRouterRequest struct {
@@ -69,33 +78,39 @@ type OnboardWizardSetupRouterRequest struct {
 }
 
 type onboardWizardDeps struct {
-	toolDeps            *onboardToolDeps
-	probeFirstBoot      func(ctx context.Context, gatewayIP string, port int) (bool, error)
-	tryFirstBootAutoSet func(ctx context.Context, gatewayIP string, port int, password string) (bool, string)
-	setupRouterPassword    func(ctx context.Context, gatewayIP string, port int, password string) ([]*http.Cookie, error)
-	onRouterCookies        func(baseURL string, cookies []*http.Cookie)
-	switchDefaultLANSubnet func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string) (newIP string, switched bool, note string)
-	tryAutoPair            func(ctx context.Context, gatewayIP string, port int, pairCode string) (PairingCache, bool, error)
-	onPaired            func(creds PairingCache)
-	onTelemetryOutcome  func(payload OnboardOutcomePayload)
-	openWrtPollEvery    time.Duration
-	openWrtTimeout      time.Duration
-	cairnPollEvery      time.Duration
-	cairnTimeout        time.Duration
-	setupPollEvery      time.Duration
-	setupTimeout        time.Duration
-	nowFn               func() time.Time
+	toolDeps                 *onboardToolDeps
+	probeFirstBoot           func(ctx context.Context, gatewayIP string, port int) (bool, error)
+	tryFirstBootAutoSet      func(ctx context.Context, gatewayIP string, port int, password string) (bool, string)
+	setupRouterPassword      func(ctx context.Context, gatewayIP string, port int, password string) ([]*http.Cookie, error)
+	onRouterCookies          func(baseURL string, cookies []*http.Cookie)
+	switchDefaultLANSubnet   func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string, confirmPasscode string) (newIP string, switched bool, note string)
+	tryAutoPair              func(ctx context.Context, gatewayIP string, port int, pairCode string) (PairingCache, bool, error)
+	onPaired                 func(creds PairingCache)
+	onTelemetryOutcome       func(payload OnboardOutcomePayload)
+	passcodeStorePathFn      func() string
+	generatePasscode         func() (string, error)
+	openWrtPollEvery         time.Duration
+	openWrtTimeout           time.Duration
+	cairnPollEvery           time.Duration
+	cairnTimeout             time.Duration
+	setupPollEvery           time.Duration
+	setupTimeout             time.Duration
+	subnetWaitBeforeRenew    time.Duration
+	subnetConfirmPollEvery   time.Duration
+	subnetConfirmMaxAttempts int
+	nowFn                    func() time.Time
 }
 
 // OnboardWizardEngine orchestrates the deterministic 6-step native flashing & pairing flow
 // with zero external AI / WorkBuddy dependencies.
 type OnboardWizardEngine struct {
-	mu          sync.Mutex
-	deps        onboardWizardDeps
-	status      OnboardWizardStatus
-	cancel      context.CancelFunc
-	runSeq      uint64
-	memPassword string // in-memory only; never written to disk or logs
+	mu                 sync.Mutex
+	deps               onboardWizardDeps
+	status             OnboardWizardStatus
+	cancel             context.CancelFunc
+	runSeq             uint64
+	memPassword        string // in-memory only; never written to disk or logs
+	acceptedCompliance bool
 }
 
 func NewOnboardWizardEngine(app *AppController) *OnboardWizardEngine {
@@ -126,8 +141,13 @@ func NewOnboardWizardEngine(app *AppController) *OnboardWizardEngine {
 	e.deps.setupRouterPassword = func(ctx context.Context, gatewayIP string, port int, password string) ([]*http.Cookie, error) {
 		return defaultWizardSetupRouterPassword(ctx, e.deps.toolDeps, gatewayIP, port, password)
 	}
-	e.deps.switchDefaultLANSubnet = func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string) (string, bool, string) {
-		return defaultWizardSwitchDefaultLANSubnet(ctx, e.deps.toolDeps, oldIP, port, cookies, mcpToken)
+	e.deps.passcodeStorePathFn = GetRouterPasscodeStorePath
+	e.deps.generatePasscode = GenerateAutoRouterPasscode
+	e.deps.subnetWaitBeforeRenew = 3 * time.Second
+	e.deps.subnetConfirmPollEvery = 2 * time.Second
+	e.deps.subnetConfirmMaxAttempts = 15
+	e.deps.switchDefaultLANSubnet = func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string, confirmPasscode string) (string, bool, string) {
+		return defaultWizardSwitchDefaultLANSubnetWithTimings(ctx, e.deps.toolDeps, oldIP, port, cookies, mcpToken, confirmPasscode, e.deps.subnetWaitBeforeRenew, e.deps.subnetConfirmPollEvery, e.deps.subnetConfirmMaxAttempts)
 	}
 	e.deps.tryAutoPair = func(ctx context.Context, gatewayIP string, port int, pairCode string) (PairingCache, bool, error) {
 		return defaultWizardTryAutoPair(ctx, e.deps.toolDeps, gatewayIP, port, pairCode)
@@ -165,10 +185,28 @@ func newOnboardWizardEngineWithDeps(deps onboardWizardDeps) *OnboardWizardEngine
 			return defaultWizardSetupRouterPassword(ctx, td, gatewayIP, port, password)
 		}
 	}
+	if deps.passcodeStorePathFn == nil {
+		deps.passcodeStorePathFn = GetRouterPasscodeStorePath
+	}
+	if deps.generatePasscode == nil {
+		deps.generatePasscode = GenerateAutoRouterPasscode
+	}
+	if deps.subnetWaitBeforeRenew <= 0 {
+		deps.subnetWaitBeforeRenew = 3 * time.Second
+	}
+	if deps.subnetConfirmPollEvery <= 0 {
+		deps.subnetConfirmPollEvery = 2 * time.Second
+	}
+	if deps.subnetConfirmMaxAttempts <= 0 {
+		deps.subnetConfirmMaxAttempts = 15
+	}
 	if deps.switchDefaultLANSubnet == nil {
 		td := deps.toolDeps
-		deps.switchDefaultLANSubnet = func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string) (string, bool, string) {
-			return defaultWizardSwitchDefaultLANSubnet(ctx, td, oldIP, port, cookies, mcpToken)
+		waitBefore := deps.subnetWaitBeforeRenew
+		pollEvery := deps.subnetConfirmPollEvery
+		maxAtt := deps.subnetConfirmMaxAttempts
+		deps.switchDefaultLANSubnet = func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string, confirmPasscode string) (string, bool, string) {
+			return defaultWizardSwitchDefaultLANSubnetWithTimings(ctx, td, oldIP, port, cookies, mcpToken, confirmPasscode, waitBefore, pollEvery, maxAtt)
 		}
 	}
 	if deps.tryAutoPair == nil {
@@ -259,6 +297,9 @@ func (e *OnboardWizardEngine) Start(req OnboardWizardStartRequest) OnboardWizard
 	if pw != "" {
 		e.memPassword = pw
 	}
+	if req.AcceptCompliance {
+		e.acceptedCompliance = true
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e.cancel = cancel
@@ -299,11 +340,31 @@ func (e *OnboardWizardEngine) Cancel() OnboardWizardStatus {
 	}
 	e.runSeq++
 	e.memPassword = ""
+	e.acceptedCompliance = false
 	e.status = e.initialIdleStatus()
 	e.status.Message = "已取消自动装机，随时可重新点击开始。"
 	snap := cloneWizardStatus(e.status)
 	e.mu.Unlock()
 	return snap
+}
+
+// ResetToIdle safely resets a non-running wizard (e.g. done/error/paused) back to a clean idle state.
+// If a wizard run is currently active (state == running), it preserves the active run untouched.
+func (e *OnboardWizardEngine) ResetToIdle() OnboardWizardStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.status.State == wizardStateRunning {
+		return cloneWizardStatus(e.status)
+	}
+	if e.cancel != nil {
+		e.cancel()
+		e.cancel = nil
+	}
+	e.runSeq++
+	e.memPassword = ""
+	e.acceptedCompliance = false
+	e.status = e.initialIdleStatus()
+	return cloneWizardStatus(e.status)
 }
 
 func redactWizardSecrets(text string, secrets ...string) string {
@@ -941,6 +1002,82 @@ func (e *OnboardWizardEngine) runStep6SetupAndPair(ctx context.Context, seq uint
 	routerURL := RouterBaseURL(gatewayIP, 80) + "/"
 	wasFreshOnboarding := fp.NeedsOnboarding != nil && *fp.NeedsOnboarding
 
+	var setupCookies []*http.Cookie
+	var activePasscode string
+	var savedPasscodePath string
+	var passcodeSaved bool
+
+	e.mu.Lock()
+	preAccepted := e.acceptedCompliance
+	curModel := e.status.DeviceModel
+	e.mu.Unlock()
+
+	if wasFreshOnboarding && preAccepted {
+		// Zero-interrupt automatic password generation + router onboarding + local 0600 save
+		if !e.updateLocked(seq, func(s *OnboardWizardStatus) {
+			s.State = wizardStateRunning
+			s.Step = 6
+			s.StepTitle = "自动设密与静默配对"
+			s.ProgressPct = 92
+			s.GatewayIP = gatewayIP
+			s.RouterURL = routerURL
+			s.DetectedStage = "cairnos_ready"
+			s.NeedsPairCode = false
+			s.ErrorDetail = ""
+			s.Message = "路由器已上线！正在自动生成本机专属强密码、完成初始化设密与静默配对（全程免人工输入）..."
+		}, "检测到新装路由器未初始化，已提前同意协议，正在自动生成每机唯一强密码并提交初始化") {
+			return
+		}
+
+		genPass, genErr := e.deps.generatePasscode()
+		if genErr == nil {
+			cookies, setupErr := e.deps.setupRouterPassword(ctx, gatewayIP, 80, genPass)
+			if ctx.Err() != nil {
+				return
+			}
+			if setupErr == nil {
+				setupCookies = cookies
+				activePasscode = genPass
+				if e.deps.onRouterCookies != nil && len(cookies) > 0 {
+					e.deps.onRouterCookies(RouterBaseURL(gatewayIP, 80), cookies)
+				}
+				storePath := strings.TrimSpace(e.deps.passcodeStorePathFn())
+				var passcodeSaveWarn string
+				if storePath != "" {
+					if saveErr := SaveRouterPasscodeAt(storePath, SavedRouterPasscode{
+						Passcode:  genPass,
+						GatewayIP: gatewayIP,
+						Model:     curModel,
+						UpdatedAt: e.now().UTC().Format(time.RFC3339),
+					}); saveErr == nil {
+						passcodeSaved = true
+						savedPasscodePath = storePath
+					} else {
+						passcodeSaveWarn = redactWizardSecrets(saveErr.Error(), genPass)
+					}
+				}
+				setupLog := "路由器自动初始化设密成功（专属强密码已 0600 安全落盘本机，零日志输出），触发静默配对"
+				setupMsg := "已自动为路由器设置专属强密码并安全保存在本机，正在完成静默配对..."
+				if passcodeSaveWarn != "" {
+					setupLog = "路由器自动初始化设密成功，但本地落盘保存密码失败（" + passcodeSaveWarn + "），请检查本机用户目录写入权限；正在继续静默配对"
+					setupMsg = "路由器已设密，但本地自动存档失败（请检查目录写入权限），正在继续静默配对..."
+				}
+				e.updateLocked(seq, func(s *OnboardWizardStatus) {
+					s.ProgressPct = 95
+					s.PasscodeSaved = passcodeSaved
+					s.PasscodeSavedPath = savedPasscodePath
+					s.Message = setupMsg
+				}, setupLog, genPass)
+				wasFreshOnboarding = false // completed automatically; proceed directly to auto-pair & subnet switch
+			} else {
+				safeErr := redactWizardSecrets(setupErr.Error(), genPass)
+				e.updateLocked(seq, func(_ *OnboardWizardStatus) {}, "自动初始化设密未能完成（已回退手动设密兜底）："+safeErr, genPass)
+			}
+		} else {
+			e.updateLocked(seq, func(_ *OnboardWizardStatus) {}, "生成随机强密码失败（已回退手动设密兜底）："+genErr.Error())
+		}
+	}
+
 	if wasFreshOnboarding {
 		if !e.updateLocked(seq, func(s *OnboardWizardStatus) {
 			s.State = wizardStateNeedRouterSetup
@@ -995,7 +1132,7 @@ func (e *OnboardWizardEngine) runStep6SetupAndPair(ctx context.Context, seq uint
 		s.GatewayIP = gatewayIP
 		s.RouterURL = routerURL
 		s.Message = "正在与路由器建立安全配对..."
-	}, "正在执行本地自动配对") {
+	}, "正在执行本地自动配对", activePasscode) {
 		return
 	}
 
@@ -1005,18 +1142,36 @@ func (e *OnboardWizardEngine) runStep6SetupAndPair(ctx context.Context, seq uint
 	}
 	if err == nil && strings.TrimSpace(creds.McpToken) != "" {
 		var subnetSwitchNote string
-		if wasFreshOnboarding && strings.TrimSpace(gatewayIP) == wizardCollisionSubnetOldIP && e.deps.switchDefaultLANSubnet != nil {
+		var subnetFallbackNote string
+		shouldSwitchSubnet := (fp.NeedsOnboarding != nil && *fp.NeedsOnboarding) && strings.TrimSpace(gatewayIP) == wizardCollisionSubnetOldIP
+		if shouldSwitchSubnet && e.deps.switchDefaultLANSubnet != nil {
 			e.updateLocked(seq, func(s *OnboardWizardStatus) {
 				s.ProgressPct = 98
 				s.Message = "正在将新装路由器网段从 192.168.1.1 安全切换至 192.168.123.1/24（防与光猫冲突）..."
-			}, "检测到新装路由器仍处于默认 192.168.1.1，开始安全切换至 192.168.123.1/24")
-			if newIP, switched, note := e.deps.switchDefaultLANSubnet(ctx, gatewayIP, 80, nil, creds.McpToken); switched && newIP != "" {
+			}, "检测到新装路由器仍处于默认 192.168.1.1，开始安全切换至 192.168.123.1/24", activePasscode)
+			if newIP, switched, note := e.deps.switchDefaultLANSubnet(ctx, gatewayIP, 80, setupCookies, creds.McpToken, activePasscode); switched && newIP != "" {
 				creds = rewritePairingCredsRouterIP(creds, newIP, 80)
 				gatewayIP = newIP
 				routerURL = RouterBaseURL(newIP, 80) + "/"
 				subnetSwitchNote = note
-			} else if note != "" {
-				e.updateLocked(seq, func(_ *OnboardWizardStatus) {}, note)
+				if e.deps.onRouterCookies != nil && len(setupCookies) > 0 {
+					e.deps.onRouterCookies(RouterBaseURL(newIP, 80), setupCookies)
+				}
+				if passcodeSaved && savedPasscodePath != "" && activePasscode != "" {
+					_ = SaveRouterPasscodeAt(savedPasscodePath, SavedRouterPasscode{
+						Passcode:  activePasscode,
+						GatewayIP: newIP,
+						Model:     curModel,
+						UpdatedAt: e.now().UTC().Format(time.RFC3339),
+					})
+				}
+			} else {
+				fallbackMsg := strings.TrimSpace(note)
+				if fallbackMsg == "" {
+					fallbackMsg = "未自动切至 192.168.123.1，已安全保留 192.168.1.1（稍后可在路由器后台手动调整 LAN 网段）"
+				}
+				subnetFallbackNote = fallbackMsg
+				e.updateLocked(seq, func(_ *OnboardWizardStatus) {}, fallbackMsg, activePasscode)
 			}
 		}
 		if e.deps.onPaired != nil {
@@ -1027,6 +1182,9 @@ func (e *OnboardWizardEngine) runStep6SetupAndPair(ctx context.Context, seq uint
 		if subnetSwitchNote != "" {
 			doneMsg = fmt.Sprintf("已成功刷入成蹊 CairnOS（管理地址已自动切至 %s 防光猫撞 IP），默认 Wi-Fi：OpenWrt / OpenWrt-5G（12345678）。", routerURL)
 			doneLog = subnetSwitchNote + "；" + doneLog
+		} else if subnetFallbackNote != "" {
+			doneMsg = fmt.Sprintf("已成功刷入成蹊 CairnOS（当前仍使用 %s；网段自动切换回退：%s），默认 Wi-Fi：OpenWrt / OpenWrt-5G（12345678）。", routerURL, subnetFallbackNote)
+			doneLog = subnetFallbackNote + "；" + doneLog
 		}
 		e.updateLocked(seq, func(s *OnboardWizardStatus) {
 			s.State = wizardStateDone
@@ -1039,8 +1197,12 @@ func (e *OnboardWizardEngine) runStep6SetupAndPair(ctx context.Context, seq uint
 			s.FallbackAction = ""
 			s.ErrorDetail = ""
 			s.DefaultWiFiInfo = wizardDefaultWiFiInfo
+			if passcodeSaved {
+				s.PasscodeSaved = true
+				s.PasscodeSavedPath = savedPasscodePath
+			}
 			s.Message = doneMsg
-		}, doneLog)
+		}, doneLog, activePasscode)
 		return
 	}
 
@@ -1248,40 +1410,343 @@ func rewritePairingCredsRouterIP(creds PairingCache, newIP string, port int) Pai
 	return creds
 }
 
+// refreshEthernetDHCPWithRunner runs ipconfig /release + /renew ONLY for the specified
+// physical ethernet adapter names so Windows sends a fresh DHCPDISCOVER on LAN subnet changes.
+// It never touches Wi-Fi or unrelated adapters.
+func refreshEthernetDHCPWithRunner(
+	ctx context.Context,
+	ethernetNames []string,
+	runCmd func(ctx context.Context, name string, args ...string) (string, error),
+) []string {
+	if runCmd == nil {
+		return []string{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	refreshed := make([]string, 0, len(ethernetNames))
+	seen := make(map[string]struct{}, len(ethernetNames))
+	for _, rawName := range ethernetNames {
+		name := strings.TrimSpace(rawName)
+		if name == "" || strings.ContainsAny(name, "\r\n\x00*?") || strings.HasPrefix(name, "/") || strings.HasPrefix(name, "-") {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		relCtx, relCancel := context.WithTimeout(ctx, 8*time.Second)
+		_, _ = runCmd(relCtx, "ipconfig", "/release", name)
+		relCancel()
+		renCtx, renCancel := context.WithTimeout(ctx, 12*time.Second)
+		_, err := runCmd(renCtx, "ipconfig", "/renew", name)
+		renCancel()
+		if err == nil {
+			refreshed = append(refreshed, name)
+		}
+	}
+	return refreshed
+}
+
+// ipv4Slash24Prefix returns "a.b.c." for a valid IPv4 string, or "" otherwise.
+func ipv4Slash24Prefix(ipStr string) string {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return ""
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return ""
+	}
+	return fmt.Sprintf("%d.%d.%d.", v4[0], v4[1], v4[2])
+}
+
+// findDirectRouterEthernetAdapters captures the exact physical ethernet adapter name(s)
+// connected to oldIP (matching Gateway == oldIP or same /24 prefix) BEFORE safe-apply.
+// It strictly ignores Wi-Fi and unrelated adapter types.
+func findDirectRouterEthernetAdapters(ctx context.Context, td *onboardToolDeps, oldIP string) []string {
+	if td == nil || td.collectNICs == nil {
+		return nil
+	}
+	nics := td.collectNICs(ctx)
+	cleanOldIP := strings.TrimSpace(oldIP)
+	prefix := ipv4Slash24Prefix(cleanOldIP)
+	var targeted []string
+	var fallbackUpEth []string
+	seen := make(map[string]struct{})
+	addUnique := func(dst *[]string, name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		*dst = append(*dst, name)
+	}
+	for _, nic := range nics {
+		if nic.Type != "ethernet" || strings.TrimSpace(nic.Name) == "" {
+			continue
+		}
+		if strings.TrimSpace(nic.Gateway) == cleanOldIP || (prefix != "" && strings.HasPrefix(strings.TrimSpace(nic.IPv4), prefix)) {
+			addUnique(&targeted, nic.Name)
+		} else if nic.Status == "up" {
+			fallbackUpEth = append(fallbackUpEth, strings.TrimSpace(nic.Name))
+		}
+	}
+	if len(targeted) > 0 {
+		return targeted
+	}
+	var out []string
+	for _, name := range fallbackUpEth {
+		addUnique(&out, name)
+	}
+	return out
+}
+
+// findEthernetIPv4InSubnet locates an IPv4 address in targetGatewayIP's /24 subnet on one of the
+// targeted physical ethernet adapters (or, as a secondary match, any physical ethernet adapter in
+// that /24). It never returns Wi-Fi or non-ethernet IPv4 addresses.
+func findEthernetIPv4InSubnet(ctx context.Context, td *onboardToolDeps, preferredNames []string, targetGatewayIP string) net.IP {
+	if td == nil || td.collectNICs == nil {
+		return nil
+	}
+	prefix := ipv4Slash24Prefix(targetGatewayIP)
+	if prefix == "" {
+		return nil
+	}
+	preferredSet := make(map[string]struct{}, len(preferredNames))
+	for _, n := range preferredNames {
+		if tn := strings.TrimSpace(n); tn != "" {
+			preferredSet[tn] = struct{}{}
+		}
+	}
+	nics := td.collectNICs(ctx)
+	var fallbackIP net.IP
+	for _, nic := range nics {
+		if nic.Type != "ethernet" {
+			continue
+		}
+		ipStr := strings.TrimSpace(nic.IPv4)
+		if !strings.HasPrefix(ipStr, prefix) {
+			continue
+		}
+		parsed := net.ParseIP(ipStr)
+		if parsed == nil {
+			continue
+		}
+		v4 := parsed.To4()
+		if v4 == nil || v4.String() == strings.TrimSpace(targetGatewayIP) {
+			continue
+		}
+		if _, ok := preferredSet[strings.TrimSpace(nic.Name)]; ok {
+			return v4
+		}
+		if fallbackIP == nil {
+			fallbackIP = v4
+		}
+	}
+	return fallbackIP
+}
+
+func buildBoundConfirmClient(td *onboardToolDeps, timeout time.Duration, localIP net.IP) *http.Client {
+	if td != nil && td.confirmClientFactory != nil {
+		if c := td.confirmClientFactory(timeout, localIP); c != nil {
+			return c
+		}
+	}
+	if td != nil {
+		return td.newDirectLANClientWithLocalIP(timeout, localIP)
+	}
+	return (&onboardToolDeps{}).newDirectLANClientWithLocalIP(timeout, localIP)
+}
+
+// renewDirectRouterEthernetDHCP renews DHCP ONLY on the physical ethernet adapter connected
+// to oldIP (matching Gateway == oldIP or same /24 prefix), avoiding slow full-NIC iteration.
+func renewDirectRouterEthernetDHCP(ctx context.Context, td *onboardToolDeps, oldIP string) {
+	if td == nil || td.refreshDHCP == nil {
+		return
+	}
+	targeted := findDirectRouterEthernetAdapters(ctx, td, oldIP)
+	if len(targeted) > 0 {
+		_ = td.refreshDHCP(ctx, targeted)
+	}
+}
+
+const (
+	wizardSafeApplyDialTimeout    = 3 * time.Second
+	wizardSafeApplyRequestTimeout = 8 * time.Second
+)
+
+// newSafeApplyHTTPClient builds the direct-LAN HTTP client for POST /api/network/safe-apply.
+// Keeping dial timeout (3s) strictly shorter than the overall request timeout (8s) ensures:
+//   - unreachable hosts fail fast during dial (Op=="dial") and are NOT treated as post-send disconnects;
+//   - a router that accepts safe-apply and immediately reloads br-lan times out within 8s instead of
+//     hanging 30s and missing the 90s safe-confirm watchdog window.
+func newSafeApplyHTTPClient(td *onboardToolDeps) *http.Client {
+	if td != nil && td.lanTransport != nil {
+		return td.newDirectLANClient(wizardSafeApplyRequestTimeout)
+	}
+	return &http.Client{
+		Timeout: wizardSafeApplyRequestTimeout,
+		Transport: &http.Transport{
+			Proxy:       nil, // Direct LAN only; never route through system/VPN proxy
+			DialContext: newDirectLANDialer(wizardSafeApplyDialTimeout, nil).DialContext,
+		},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// isSafeApplyExpectedDisconnectErr distinguishes a post-request transport disconnect/timeout
+// (expected when the router immediately reloads br-lan from 192.168.1.1 to 192.168.123.1) from
+// a failure to connect to the router at all (connection refused, no route, dial timeout, cancel).
+func isSafeApplyExpectedDisconnectErr(err error, requestSent bool) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && strings.EqualFold(opErr.Op, "dial") {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, neverConnectSig := range []string{
+		"connection refused",
+		"connectex",
+		"no route to host",
+		"network is unreachable",
+		"host is unreachable",
+		"no such host",
+		"dial tcp",
+		"dial udp",
+	} {
+		if strings.Contains(msg, neverConnectSig) {
+			return false
+		}
+	}
+	if requestSent {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if opErr != nil {
+		switch strings.ToLower(opErr.Op) {
+		case "read", "readfrom", "write":
+			return true
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	for _, disconnectSig := range []string{
+		"wsarecv",
+		"connection aborted",
+		"connection reset",
+		"broken pipe",
+		"an established connection was aborted",
+		"forcibly closed",
+		"server closed idle connection",
+		"client.timeout exceeded",
+		"awaiting headers",
+		"use of closed network connection",
+		"eof",
+	} {
+		if strings.Contains(msg, disconnectSig) {
+			return true
+		}
+	}
+	return false
+}
+
 // defaultWizardSwitchDefaultLANSubnet safely migrates a freshly-installed CairnOS router
 // off the default 192.168.1.1 subnet (which collides with Chinese ISP optical modems) onto
 // 192.168.123.1/24 via CairnOS's dual-address watchdog API (/api/network/safe-apply + safe-confirm).
 // Strict safety guard: ONLY executes when oldIP == "192.168.1.1"; any other IP is a guaranteed no-op.
-// If safe-apply is rejected (e.g. WAN overlap or older firmware) or safe-confirm cannot reach
-// 192.168.123.1, it returns switched=false cleanly and the router's 90s watchdog auto-reverts.
-func defaultWizardSwitchDefaultLANSubnet(ctx context.Context, td *onboardToolDeps, oldIP string, port int, cookies []*http.Cookie, mcpToken string) (string, bool, string) {
+// Never silently swallows errors: any non-200 status, JSON error, or timeout returns a clear
+// redacted diagnostic note for the wizard log (never containing the passcode).
+func defaultWizardSwitchDefaultLANSubnet(ctx context.Context, td *onboardToolDeps, oldIP string, port int, cookies []*http.Cookie, mcpToken string, confirmPasscode string) (string, bool, string) {
+	return defaultWizardSwitchDefaultLANSubnetWithTimings(ctx, td, oldIP, port, cookies, mcpToken, confirmPasscode, 4500*time.Millisecond, 2*time.Second, 15)
+}
+
+func defaultWizardSwitchDefaultLANSubnetWithTimings(
+	ctx context.Context,
+	td *onboardToolDeps,
+	oldIP string,
+	port int,
+	cookies []*http.Cookie,
+	mcpToken string,
+	confirmPasscode string,
+	waitBeforeRenew time.Duration,
+	pollEvery time.Duration,
+	maxAttempts int,
+) (string, bool, string) {
 	if strings.TrimSpace(oldIP) != wizardCollisionSubnetOldIP {
 		return oldIP, false, ""
 	}
 	if port <= 0 {
 		port = 80
 	}
+	if waitBeforeRenew <= 0 {
+		waitBeforeRenew = 4500 * time.Millisecond
+	}
+	if pollEvery <= 0 {
+		pollEvery = 2 * time.Second
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 15
+	}
 	oldBase := RouterBaseURL(wizardCollisionSubnetOldIP, port)
 	newBase := RouterBaseURL(wizardTargetSafeLANIP, port)
-	client := newRouterManageHTTPClient(10 * time.Second)
 
-	applyPayload, err := json.Marshal(map[string]any{
+	// Capture the exact physical Ethernet adapter(s) connected to 192.168.1.1 BEFORE safe-apply
+	// reloads netifd/dnsmasq, so we strictly release/renew ONLY those Ethernet NIC(s) and never Wi-Fi.
+	targetedEthNames := findDirectRouterEthernetAdapters(ctx, td, oldIP)
+
+	client := newSafeApplyHTTPClient(td)
+	defer client.CloseIdleConnections()
+
+	applyBody := map[string]any{
 		"action": "lan",
 		"payload": map[string]any{
 			"ipaddr":  wizardTargetSafeLANIP,
 			"netmask": wizardTargetSafeLANMask,
 		},
-	})
-	if err != nil {
-		return oldIP, false, ""
 	}
-	applyReq, err := http.NewRequestWithContext(ctx, http.MethodPost, oldBase+"/api/network/safe-apply", bytes.NewReader(applyPayload))
+	if strings.TrimSpace(confirmPasscode) != "" {
+		applyBody["confirm_passcode"] = confirmPasscode
+	}
+	applyPayload, err := json.Marshal(applyBody)
 	if err != nil {
-		return oldIP, false, ""
+		return oldIP, false, "构造网段切换请求失败，已安全保留 192.168.1.1"
+	}
+	var applyRequestSent atomic.Bool
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				applyRequestSent.Store(true)
+			}
+		},
+	})
+	applyReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, oldBase+"/api/network/safe-apply", bytes.NewReader(applyPayload))
+	if err != nil {
+		return oldIP, false, "创建网段切换请求失败，已安全保留 192.168.1.1"
 	}
 	applyReq.Header.Set("Content-Type", "application/json")
 	applyReq.Header.Set("Origin", oldBase)
 	applyReq.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
+	if strings.TrimSpace(confirmPasscode) != "" {
+		applyReq.Header.Set("X-Cairn-Confirm", confirmPasscode)
+	}
 	for _, c := range cookies {
 		if c != nil {
 			applyReq.AddCookie(c)
@@ -1291,72 +1756,164 @@ func defaultWizardSwitchDefaultLANSubnet(ctx context.Context, td *onboardToolDep
 		applyReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(mcpToken))
 	}
 
+	applyDisconnected := false
+	var confirmPayload []byte
+
 	applyResp, err := client.Do(applyReq)
 	if err != nil {
-		return oldIP, false, ""
-	}
-	applyRaw, _ := io.ReadAll(io.LimitReader(applyResp.Body, 32*1024))
-	applyResp.Body.Close()
-	if applyResp.StatusCode != http.StatusOK {
-		return oldIP, false, ""
-	}
-	var applyDoc map[string]any
-	if json.Unmarshal(applyRaw, &applyDoc) != nil {
-		return oldIP, false, ""
-	}
-	changeID := extractJSONString(applyDoc, "id")
-	confirmToken := extractJSONString(applyDoc, "confirm_token")
-	if changeID == "" || confirmToken == "" {
-		return oldIP, false, ""
+		if isSafeApplyExpectedDisconnectErr(err, applyRequestSent.Load()) {
+			applyDisconnected = true
+			confirmPayload = []byte(`{}`)
+			log.Printf("[onboard] safe-apply 发出后旧连接断开（%s）：路由器已开始切换网段导致旧连接中断，继续执行以太网 DHCP 续租与 192.168.123.1 确认", redactWizardSecrets(err.Error(), confirmPasscode))
+		} else {
+			return oldIP, false, redactWizardSecrets(fmt.Sprintf("请求切换 192.168.123.1 失败（%v），已安全保留 192.168.1.1", err), confirmPasscode)
+		}
+	} else {
+		applyRaw, readErr := io.ReadAll(io.LimitReader(applyResp.Body, 32*1024))
+		applyResp.Body.Close()
+		if applyResp.StatusCode != http.StatusOK {
+			var errDoc map[string]any
+			_ = json.Unmarshal(applyRaw, &errDoc)
+			reason := extractJSONString(errDoc, "error")
+			if reason == "" {
+				reason = cudyResponseSnippet(string(applyRaw), 120)
+			}
+			reason = redactWizardSecrets(reason, confirmPasscode)
+			if reason != "" {
+				return oldIP, false, fmt.Sprintf("路由器拒绝切换 192.168.123.1（HTTP %d：%s），已安全保留 192.168.1.1", applyResp.StatusCode, reason)
+			}
+			return oldIP, false, fmt.Sprintf("路由器拒绝切换 192.168.123.1（HTTP %d），已安全保留 192.168.1.1", applyResp.StatusCode)
+		}
+		if readErr != nil && isSafeApplyExpectedDisconnectErr(readErr, true) {
+			applyDisconnected = true
+			confirmPayload = []byte(`{}`)
+			log.Printf("[onboard] safe-apply 响应体读取阶段旧连接断开（%s）：路由器已开始切换网段，继续执行以太网 DHCP 续租与 192.168.123.1 确认", redactWizardSecrets(readErr.Error(), confirmPasscode))
+		} else {
+			var applyDoc map[string]any
+			if err := json.Unmarshal(applyRaw, &applyDoc); err != nil {
+				return oldIP, false, fmt.Sprintf("解析 safe-apply 响应 JSON 失败（%v），已安全保留 192.168.1.1", err)
+			}
+			changeID := extractJSONString(applyDoc, "id")
+			confirmToken := extractJSONString(applyDoc, "confirm_token")
+			if changeID == "" || confirmToken == "" {
+				return oldIP, false, "safe-apply 响应缺少 id 或 confirm_token，已安全保留 192.168.1.1"
+			}
+			confirmPayload, err = json.Marshal(map[string]any{
+				"id":            changeID,
+				"confirm_token": confirmToken,
+			})
+			if err != nil {
+				return oldIP, false, "构造 safe-confirm 请求失败，已安全保留 192.168.1.1"
+			}
+		}
 	}
 
-	confirmPayload, err := json.Marshal(map[string]any{
-		"id":            changeID,
-		"confirm_token": confirmToken,
-	})
-	if err != nil {
-		return oldIP, false, ""
+	// Wait ~4.5s for router netifd/dnsmasq reload, then release+renew ONLY the targeted ethernet NIC(s).
+	waitTimer := time.NewTimer(waitBeforeRenew)
+	select {
+	case <-ctx.Done():
+		waitTimer.Stop()
+		return oldIP, false, "网段切换等待阶段被取消或超时，已安全保留 192.168.1.1"
+	case <-waitTimer.C:
 	}
 
-	confirmClient := newRouterManageHTTPClient(3 * time.Second)
+	refreshTargetedEthernet := func() {
+		if td == nil || td.refreshDHCP == nil {
+			return
+		}
+		if len(targetedEthNames) > 0 {
+			_ = td.refreshDHCP(ctx, targetedEthNames)
+			return
+		}
+		renewDirectRouterEthernetDHCP(ctx, td, oldIP)
+	}
+	refreshTargetedEthernet()
+
+	boundLocalIP := findEthernetIPv4InSubnet(ctx, td, targetedEthNames, wizardTargetSafeLANIP)
+	confirmClient := buildBoundConfirmClient(td, 3*time.Second, boundLocalIP)
+	defer func() {
+		if confirmClient != nil {
+			confirmClient.CloseIdleConnections()
+		}
+	}()
+	retriedDHCP := false
+	retryDHCPAttempt := 3
+	if maxAttempts <= 4 {
+		retryDHCPAttempt = 1
+	}
+
 	confirmed := false
-	for attempt := 0; attempt < 5; attempt++ {
+	lastConfirmErr := ""
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx.Err() != nil {
+			lastConfirmErr = ctx.Err().Error()
 			break
 		}
-		if attempt == 2 && td != nil {
-			_ = td.runNetInspect(ctx, true)
+		if boundLocalIP == nil {
+			if attempt >= retryDHCPAttempt && !retriedDHCP {
+				retriedDHCP = true
+				refreshTargetedEthernet()
+			}
+			if ethIP := findEthernetIPv4InSubnet(ctx, td, targetedEthNames, wizardTargetSafeLANIP); ethIP != nil {
+				boundLocalIP = ethIP
+				if confirmClient != nil {
+					confirmClient.CloseIdleConnections()
+				}
+				confirmClient = buildBoundConfirmClient(td, 3*time.Second, boundLocalIP)
+			}
 		}
 		cReq, cErr := http.NewRequestWithContext(ctx, http.MethodPost, newBase+"/api/network/safe-confirm", bytes.NewReader(confirmPayload))
 		if cErr == nil {
 			cReq.Header.Set("Content-Type", "application/json")
-			cReq.Header.Set("Origin", oldBase)
+			if applyDisconnected {
+				// When safe-apply disconnected before returning id/confirm_token, confirm via
+				// CairnOS's same-origin authenticated session path (handleNetworkSafeConfirm).
+				cReq.Header.Set("Origin", newBase)
+				for _, c := range cookies {
+					if c != nil {
+						cReq.AddCookie(c)
+					}
+				}
+				if len(cookies) == 0 && strings.TrimSpace(mcpToken) != "" {
+					cReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(mcpToken))
+				}
+			} else {
+				cReq.Header.Set("Origin", oldBase)
+			}
 			cReq.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
 			if cResp, dErr := confirmClient.Do(cReq); dErr == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(cResp.Body, 8*1024))
+				cRaw, _ := io.ReadAll(io.LimitReader(cResp.Body, 8*1024))
 				cResp.Body.Close()
 				if cResp.StatusCode == http.StatusOK {
 					confirmed = true
 					break
 				}
+				lastConfirmErr = fmt.Sprintf("HTTP %d %s", cResp.StatusCode, cudyResponseSnippet(string(cRaw), 80))
+			} else {
+				lastConfirmErr = dErr.Error()
 			}
 		}
-		if attempt < 4 {
-			t := time.NewTimer(1500 * time.Millisecond)
+		if attempt < maxAttempts-1 {
+			t := time.NewTimer(pollEvery)
 			select {
 			case <-ctx.Done():
 				t.Stop()
-				return oldIP, false, ""
+				return oldIP, false, "轮询确认 192.168.123.1 超时，已安全保留 192.168.1.1（路由器看门狗将自动回滚）"
 			case <-t.C:
 			}
 		}
 	}
 
 	if !confirmed {
+		detail := redactWizardSecrets(strings.TrimSpace(lastConfirmErr), confirmPasscode)
+		if detail != "" {
+			return oldIP, false, fmt.Sprintf("新网段 192.168.123.1 在 %d 次探测后未确认（%s），已安全保留 192.168.1.1（路由器看门狗将自动保持原网段连通）", maxAttempts, detail)
+		}
 		return oldIP, false, "新网段 192.168.123.1 暂未完成确认，已安全保留 192.168.1.1（路由器看门狗将自动保持原网段连通）"
 	}
 
 	// Best-effort finish transition so the old 192.168.1.1 secondary address is cleaned up promptly.
+	// Reuses the LocalAddr-bound confirmClient so dual-NIC Windows never leaks this call out Wi-Fi.
 	if finReq, fErr := http.NewRequestWithContext(ctx, http.MethodPost, newBase+"/api/network/lan-transition/finish", bytes.NewReader([]byte(`{}`))); fErr == nil {
 		finReq.Header.Set("Content-Type", "application/json")
 		finReq.Header.Set("Origin", newBase)
@@ -1460,6 +2017,23 @@ func (e *OnboardWizardEngine) SetupRouterAndPair(ctx context.Context, req Onboar
 		e.deps.onRouterCookies(RouterBaseURL(cleanIP, 80), cookies)
 	}
 
+	passcodeSaved := false
+	savedPasscodePath := ""
+	e.mu.Lock()
+	curModel := e.status.DeviceModel
+	e.mu.Unlock()
+	if storePath := strings.TrimSpace(e.deps.passcodeStorePathFn()); storePath != "" {
+		if saveErr := SaveRouterPasscodeAt(storePath, SavedRouterPasscode{
+			Passcode:  pass,
+			GatewayIP: cleanIP,
+			Model:     curModel,
+			UpdatedAt: e.now().UTC().Format(time.RFC3339),
+		}); saveErr == nil {
+			passcodeSaved = true
+			savedPasscodePath = storePath
+		}
+	}
+
 	e.updateLocked(seq, func(s *OnboardWizardStatus) {
 		s.State = wizardStateRunning
 		s.Step = 6
@@ -1467,19 +2041,22 @@ func (e *OnboardWizardEngine) SetupRouterAndPair(ctx context.Context, req Onboar
 		s.ProgressPct = 96
 		s.GatewayIP = cleanIP
 		s.RouterURL = routerURL
+		s.PasscodeSaved = passcodeSaved
+		s.PasscodeSavedPath = savedPasscodePath
 		s.ErrorDetail = ""
 		s.Message = "路由器管理密码设置成功，正在自动完成本机配对..."
-	}, "路由器管理密码设置成功，触发自动静默配对")
+	}, "路由器管理密码设置成功，触发自动静默配对", pass)
 
 	creds, needsPairCode, pairErr := e.deps.tryAutoPair(ctx, cleanIP, 80, "")
 	if pairErr == nil && strings.TrimSpace(creds.McpToken) != "" {
 		var subnetSwitchNote string
+		var subnetFallbackNote string
 		if cleanIP == wizardCollisionSubnetOldIP && e.deps.switchDefaultLANSubnet != nil {
 			e.updateLocked(seq, func(s *OnboardWizardStatus) {
 				s.ProgressPct = 98
 				s.Message = "配对成功，正在将新装路由器网段从 192.168.1.1 安全切换至 192.168.123.1/24（防与光猫冲突）..."
-			}, "检测到新装路由器仍处于默认 192.168.1.1，开始安全切换至 192.168.123.1/24")
-			if newIP, switched, note := e.deps.switchDefaultLANSubnet(ctx, cleanIP, 80, cookies, creds.McpToken); switched && newIP != "" {
+			}, "检测到新装路由器仍处于默认 192.168.1.1，开始安全切换至 192.168.123.1/24", pass)
+			if newIP, switched, note := e.deps.switchDefaultLANSubnet(ctx, cleanIP, 80, cookies, creds.McpToken, pass); switched && newIP != "" {
 				creds = rewritePairingCredsRouterIP(creds, newIP, 80)
 				cleanIP = newIP
 				routerURL = RouterBaseURL(newIP, 80) + "/"
@@ -1487,8 +2064,21 @@ func (e *OnboardWizardEngine) SetupRouterAndPair(ctx context.Context, req Onboar
 				if e.deps.onRouterCookies != nil && len(cookies) > 0 {
 					e.deps.onRouterCookies(RouterBaseURL(newIP, 80), cookies)
 				}
-			} else if note != "" {
-				e.updateLocked(seq, func(_ *OnboardWizardStatus) {}, note)
+				if passcodeSaved && savedPasscodePath != "" {
+					_ = SaveRouterPasscodeAt(savedPasscodePath, SavedRouterPasscode{
+						Passcode:  pass,
+						GatewayIP: newIP,
+						Model:     curModel,
+						UpdatedAt: e.now().UTC().Format(time.RFC3339),
+					})
+				}
+			} else {
+				fallbackMsg := strings.TrimSpace(note)
+				if fallbackMsg == "" {
+					fallbackMsg = "未自动切至 192.168.123.1，已安全保留 192.168.1.1（稍后可在路由器后台手动调整 LAN 网段）"
+				}
+				subnetFallbackNote = fallbackMsg
+				e.updateLocked(seq, func(_ *OnboardWizardStatus) {}, fallbackMsg, pass)
 			}
 		}
 		if e.deps.onPaired != nil {
@@ -1499,6 +2089,9 @@ func (e *OnboardWizardEngine) SetupRouterAndPair(ctx context.Context, req Onboar
 		if subnetSwitchNote != "" {
 			doneMsg = "全部 6 步自动装机与配对已完成！管理地址已自动切至 " + cleanIP + "（防光猫撞 IP），" + wizardDefaultWiFiInfo + "。"
 			doneLog = subnetSwitchNote + "；" + doneLog
+		} else if subnetFallbackNote != "" {
+			doneMsg = "全部 6 步自动装机与配对已完成！当前仍使用 " + cleanIP + "（网段自动切换回退：" + subnetFallbackNote + "），" + wizardDefaultWiFiInfo + "。"
+			doneLog = subnetFallbackNote + "；" + doneLog
 		}
 		e.updateLocked(seq, func(s *OnboardWizardStatus) {
 			s.State = wizardStateDone
@@ -1573,7 +2166,7 @@ func (wp *WebPanelServer) handleOnboardWizardSetupRouter(w http.ResponseWriter, 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 格式不正确"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 75*time.Second)
 	defer cancel()
 	st, code, setupErr := wp.wizardEngine().SetupRouterAndPair(ctx, req)
 	if setupErr != nil {

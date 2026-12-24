@@ -197,26 +197,11 @@ func probeQuickInternetOK(ctx context.Context) bool {
 	return false
 }
 
-// refreshEthernetDHCPPlatform renews DHCP leases ONLY for the specified physical ethernet adapter names.
+// refreshEthernetDHCPPlatform releases and renews DHCP leases ONLY for the specified physical
+// ethernet adapter names (forcing a fresh DHCPDISCOVER when the router switches LAN subnet).
 // It never touches Wi-Fi or USB tethering adapters.
 func refreshEthernetDHCPPlatform(ctx context.Context, ethernetNames []string) []string {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	refreshed := make([]string, 0, len(ethernetNames))
-	for _, rawName := range ethernetNames {
-		name := strings.TrimSpace(rawName)
-		if name == "" || strings.ContainsAny(name, "\r\n\x00") {
-			continue
-		}
-		cmdCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, err := runHiddenCmd(cmdCtx, "ipconfig", "/renew", name)
-		cancel()
-		if err == nil {
-			refreshed = append(refreshed, name)
-		}
-	}
-	return refreshed
+	return refreshEthernetDHCPWithRunner(ctx, ethernetNames, runHiddenCmd)
 }
 
 // revealInExplorerPlatform highlights a verified local firmware file in Windows Explorer

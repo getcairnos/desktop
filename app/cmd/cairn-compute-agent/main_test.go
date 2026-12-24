@@ -160,6 +160,8 @@ func TestAgentRunnerGracefulShutdownSendsZeroSecondOffline(t *testing.T) {
 func TestRenderSystemdUnitHardening(t *testing.T) {
 	unit := RenderSystemdUnit("/usr/local/bin/cairn-compute-agent", "/etc/cairn-compute-agent/config.json", true)
 	for _, needle := range []string{
+		"User=root",
+		"Environment=HOME=/root",
 		"Restart=always",
 		"RestartSec=3",
 		"LimitNOFILE=65536",
@@ -170,6 +172,17 @@ func TestRenderSystemdUnitHardening(t *testing.T) {
 		if !strings.Contains(unit, needle) {
 			t.Fatalf("systemd unit missing %q:\n%s", needle, unit)
 		}
+	}
+
+	userUnit := RenderSystemdUnit("/usr/local/bin/cairn-compute-agent\nUser=evil", "/home/u/config.json", false)
+	if strings.Contains(userUnit, "\nUser=") {
+		t.Fatalf("user-level systemd unit must not emit User= directive:\n%s", userUnit)
+	}
+	if !strings.Contains(userUnit, `ExecStart="/usr/local/bin/cairn-compute-agentUser=evil"`) {
+		t.Fatalf("expected newline injection to be stripped from ExecStart:\n%s", userUnit)
+	}
+	if !strings.Contains(userUnit, "WantedBy=default.target") {
+		t.Fatalf("user-level systemd unit missing WantedBy=default.target:\n%s", userUnit)
 	}
 }
 

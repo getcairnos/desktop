@@ -377,11 +377,14 @@ func probeClaudeCLI(ctx context.Context, opts ComputeScannerOptions) ComputeEngi
 	exclude := "anthropicclaude"
 	binPath := ResolveCLIBinaryPathWithOptions("claude", opts, exclude)
 
-	credFile := filepath.Join(env.UserProfile, ".claude", ".credentials.json")
-	legacyCfg := filepath.Join(env.UserProfile, ".claude.json")
-	authReady := nonEmptyJSONFile(credFile) ||
-		jsonFileHasAnyKey(legacyCfg, "oauthAccount", "primaryApiKey", "claudeAiOauth", "apiKeyHelper") ||
-		getEnvWithOverride(opts, "ANTHROPIC_API_KEY") != ""
+	home := strings.TrimSpace(env.UserProfile)
+	authReady := getEnvWithOverride(opts, "ANTHROPIC_API_KEY") != ""
+	if !authReady && home != "" {
+		credFile := filepath.Join(home, ".claude", ".credentials.json")
+		legacyCfg := filepath.Join(home, ".claude.json")
+		authReady = nonEmptyJSONFile(credFile) ||
+			jsonFileHasAnyKey(legacyCfg, "oauthAccount", "primaryApiKey", "claudeAiOauth", "apiKeyHelper")
+	}
 
 	installCmd := "curl -fsSL https://claude.ai/install.sh | bash"
 	if scannerGOOS(opts) == "windows" {
@@ -418,8 +421,12 @@ func probeClaudeCLI(ctx context.Context, opts ComputeScannerOptions) ComputeEngi
 func probeCodexCLI(ctx context.Context, opts ComputeScannerOptions) ComputeEngineInfo {
 	env := opts.Env
 	binPath := ResolveCLIBinaryPathWithOptions("codex", opts, "")
-	authFile := filepath.Join(env.UserProfile, ".codex", "auth.json")
-	authReady := nonEmptyJSONFile(authFile) || getEnvWithOverride(opts, "OPENAI_API_KEY") != ""
+	home := strings.TrimSpace(env.UserProfile)
+	authReady := getEnvWithOverride(opts, "OPENAI_API_KEY") != ""
+	if !authReady && home != "" {
+		authFile := filepath.Join(home, ".codex", "auth.json")
+		authReady = nonEmptyJSONFile(authFile)
+	}
 
 	info := ComputeEngineInfo{
 		ID:             "codex-cli",
@@ -450,12 +457,14 @@ func probeCodexCLI(ctx context.Context, opts ComputeScannerOptions) ComputeEngin
 func probeGeminiCLI(ctx context.Context, opts ComputeScannerOptions) ComputeEngineInfo {
 	env := opts.Env
 	binPath := ResolveCLIBinaryPathWithOptions("gemini", opts, "")
-	oauthFile := filepath.Join(env.UserProfile, ".gemini", "oauth_creds.json")
-	acctFile := filepath.Join(env.UserProfile, ".gemini", "google_accounts.json")
-	authReady := nonEmptyJSONFile(oauthFile) ||
-		nonEmptyJSONFile(acctFile) ||
-		getEnvWithOverride(opts, "GEMINI_API_KEY") != "" ||
+	home := strings.TrimSpace(env.UserProfile)
+	authReady := getEnvWithOverride(opts, "GEMINI_API_KEY") != "" ||
 		getEnvWithOverride(opts, "GOOGLE_API_KEY") != ""
+	if !authReady && home != "" {
+		oauthFile := filepath.Join(home, ".gemini", "oauth_creds.json")
+		acctFile := filepath.Join(home, ".gemini", "google_accounts.json")
+		authReady = nonEmptyJSONFile(oauthFile) || nonEmptyJSONFile(acctFile)
+	}
 
 	info := ComputeEngineInfo{
 		ID:             "gemini-cli",

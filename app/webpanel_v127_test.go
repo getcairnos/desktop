@@ -235,7 +235,7 @@ func TestWebPanelThreeTabLayoutAndStickyFooter(t *testing.T) {
 		`closeRiskDrawer()`,
 		`ev.key === 'Escape'`,
 		`--primary: #2563eb;`,
-		`--bg: #09090b;`,
+		`--bg: #070708;`,
 		`--primary: #4d8eff;`,
 		`font-variant-numeric: tabular-nums`,
 		`flex: 1;`,

@@ -1482,6 +1482,28 @@ func (vm *VaultManager) RunVaultPreflight(ctx context.Context, vault *AIVault) V
 	return res
 }
 
+// validateSafeVaultLaunchURL strictly permits only clean https:// URLs without control chars or
+// flag-like prefixes so passing it as a Chrome positional argument can never inject flags or schemes.
+func validateSafeVaultLaunchURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(s, "-") || strings.ContainsAny(s, " \t\r\n") {
+		return "", errors.New("目标链接包含非法空白或参数前缀")
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("目标链接包含非法控制字符")
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" || u.User != nil {
+		return "", errors.New("安全舱仅允许打开合法的 HTTPS 链接")
+	}
+	return s, nil
+}
+
 // LaunchVault executes the full Fail-Closed launch lifecycle:
 // 1) Preflight gate -> block & optionally open panel if any check fails
 // 2) Harden Chrome Profile (Preferences + Local State)
@@ -1489,9 +1511,19 @@ func (vm *VaultManager) RunVaultPreflight(ctx context.Context, vault *AIVault) V
 // 4) Launch isolated original Chrome
 // 5) Watch Chrome process tree until full exit -> silently restore original Windows TZ within 1s
 func (vm *VaultManager) LaunchVault(ctx context.Context, vaultID string, openPanelOnBlock bool) VaultLaunchResult {
+	return vm.LaunchVaultWithURL(ctx, vaultID, "", openPanelOnBlock)
+}
+
+// LaunchVaultWithURL launches (or focuses an already-running) AI Vault and optionally opens a
+// strictly validated https:// URL inside that isolated vault profile.
+func (vm *VaultManager) LaunchVaultWithURL(ctx context.Context, vaultID, targetURL string, openPanelOnBlock bool) VaultLaunchResult {
 	id := strings.TrimSpace(vaultID)
 	if id == "" {
 		return VaultLaunchResult{OK: false, Blocked: true, Error: "缺少安全舱 ID"}
+	}
+	cleanURL, urlErr := validateSafeVaultLaunchURL(targetURL)
+	if urlErr != nil {
+		return VaultLaunchResult{OK: false, VaultID: id, Blocked: true, Error: urlErr.Error()}
 	}
 
 	vm.mu.RLock()
@@ -1554,6 +1586,9 @@ func (vm *VaultManager) LaunchVault(ctx context.Context, vaultID string, openPan
 		chromePath := strings.TrimSpace(vm.findChromeFn())
 		acceptLangs := resolveVaultAcceptLanguages(preflight.ExitProfile)
 		args := BuildVaultChromeArgsWithLocale(target.ProfileDir, acceptLangs)
+		if cleanURL != "" {
+			args = append(args, cleanURL)
+		}
 		if vm.activateRunningChromeFn != nil && chromePath != "" {
 			_ = vm.activateRunningChromeFn(chromePath, args)
 		}
@@ -1625,6 +1660,9 @@ func (vm *VaultManager) LaunchVault(ctx context.Context, vaultID string, openPan
 	// Step 4: Launch original Chrome with isolated --user-data-dir and aligned --lang/--accept-lang
 	chromePath := strings.TrimSpace(vm.findChromeFn())
 	args := BuildVaultChromeArgsWithLocale(target.ProfileDir, acceptLangs)
+	if cleanURL != "" {
+		args = append(args, cleanURL)
+	}
 	pid, waitFn, err := vm.launchChromeFn(chromePath, args, launchEnv)
 	if err != nil {
 		// Roll back Windows timezone if Chrome failed to launch!
@@ -1685,6 +1723,57 @@ func (vm *VaultManager) LaunchVault(ctx context.Context, vaultID string, openPan
 		Message:               launchMsg,
 		Preflight:             &preflight,
 	}
+}
+
+// OpenURLInPreferredVault opens a strictly validated https:// URL in a running AI Vault (if any),
+// or launches the most recently used AI Vault with that URL. Returns openedInVault=false with a
+// user-friendly note when no vault exists or preflight blocks launch so the caller can fall back
+// to the system default browser cleanly.
+func (vm *VaultManager) OpenURLInPreferredVault(ctx context.Context, targetURL string) (openedInVault bool, vaultName string, note string) {
+	if vm == nil {
+		return false, "", "AI 安全舱模块未初始化，已回退使用系统默认浏览器打开授权页"
+	}
+	cleanURL, err := validateSafeVaultLaunchURL(targetURL)
+	if err != nil || cleanURL == "" {
+		return false, "", "授权链接未通过安全校验"
+	}
+
+	vm.mu.RLock()
+	vaults := vm.loadVaultsLocked()
+	var chosen *AIVault
+	for i := range vaults {
+		v := vaults[i]
+		if vm.running[v.ID] || (vm.isChromeRunningFn != nil && vm.isChromeRunningFn(v.ProfileDir)) {
+			cp := v
+			chosen = &cp
+			break
+		}
+	}
+	if chosen == nil && len(vaults) > 0 {
+		bestIdx := 0
+		for i := 1; i < len(vaults); i++ {
+			if vaults[i].LastLaunchedAt > vaults[bestIdx].LastLaunchedAt {
+				bestIdx = i
+			}
+		}
+		cp := vaults[bestIdx]
+		chosen = &cp
+	}
+	vm.mu.RUnlock()
+
+	if chosen == nil {
+		return false, "", "尚未创建 AI 安全舱，已回退使用系统默认浏览器打开授权页（建议在「随身」页创建 AI 安全舱以保持固定出口）"
+	}
+
+	res := vm.LaunchVaultWithURL(ctx, chosen.ID, cleanURL, false)
+	if res.OK {
+		return true, res.VaultName, fmt.Sprintf("已在 AI 安全舱「%s」打开官方授权页（同固定出口 IP 与独立隔离环境）", res.VaultName)
+	}
+	reason := strings.TrimSpace(res.Error)
+	if reason == "" {
+		reason = "安全舱前置体检未通过"
+	}
+	return false, chosen.Name, fmt.Sprintf("AI 安全舱「%s」暂未就绪（%s），已回退使用系统默认浏览器打开授权页", chosen.Name, reason)
 }
 
 func (vm *VaultManager) watchVaultProcessAndRestore(vaultID, profileDir string, waitFn func() error) {

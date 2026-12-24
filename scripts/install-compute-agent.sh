@@ -816,7 +816,7 @@ is_valid_cairnos_session_body() {
     return 1
   fi
   # Must contain recognizable CairnOS /api/session JSON fields
-  if grep -Eq '"(authenticated|auth_enabled|brand|capabilities|setup_required)"[[:space:]]*:' "$body_file" 2>/dev/null; then
+  if grep -Eq '"(authenticated|auth_enabled|brand|capabilities|setup_required|needs_onboarding)"[[:space:]]*:' "$body_file" 2>/dev/null; then
     return 0
   fi
   return 1
@@ -928,6 +928,105 @@ parse_rfc1918_slash24_gateways_from_route() {
   '
 }
 
+# Parse online non-local private IPv4 peers from `easytier-cli route` table output.
+# Used as a Level-2 fallback when proxy_cidrs is empty (e.g., router in running_egress_only mode).
+# Strictly allows RFC1918 and CGNAT (100.64.0.0/10) canonical IPv4s and rejects leading-zero octets.
+parse_easytier_peer_ipv4s_from_route() {
+  local exclude_ip="${1:-}"
+  awk -v ex_ip="$exclude_ip" '
+    function trim(s) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+      return s
+    }
+    function is_valid_octet(s) {
+      if (s !~ /^[0-9]+$/) return 0
+      if (length(s) > 3) return 0
+      if (length(s) > 1 && substr(s, 1, 1) == "0") return 0
+      if ((s + 0) > 255) return 0
+      return 1
+    }
+    function parse_private_ipv4(raw,    ip, octs, o1, o2, o3, o4) {
+      ip = raw
+      sub(/\/.*/, "", ip)
+      if (ip !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) return ""
+      split(ip, octs, ".")
+      if (!is_valid_octet(octs[1]) || !is_valid_octet(octs[2]) || !is_valid_octet(octs[3]) || !is_valid_octet(octs[4])) return ""
+      o1 = octs[1] + 0; o2 = octs[2] + 0; o3 = octs[3] + 0; o4 = octs[4] + 0
+      if (o1 == 10 || (o1 == 172 && o2 >= 16 && o2 <= 31) || (o1 == 192 && o2 == 168) || (o1 == 100 && o2 >= 64 && o2 <= 127)) {
+        return sprintf("%d.%d.%d.%d", o1, o2, o3, o4)
+      }
+      return ""
+    }
+    BEGIN {
+      FS = "|"
+      ip_col = 0
+      cost_col = 0
+      nh_ip_col = 0
+      nh_host_col = 0
+      count = 0
+    }
+    /^\|/ {
+      if (ip_col == 0) {
+        for (i = 1; i <= NF; i++) {
+          h = tolower(trim($i))
+          if (h == "ipv4") ip_col = i
+          if (h == "cost") cost_col = i
+          if (h == "next_hop_ipv4") nh_ip_col = i
+          if (h == "next_hop_hostname") nh_host_col = i
+        }
+        next
+      }
+      if (ip_col > NF) next
+      if (cost_col > 0 && cost_col <= NF && tolower(trim($cost_col)) == "local") next
+      if (nh_ip_col > 0 && nh_ip_col <= NF && tolower(trim($nh_ip_col)) == "local") next
+      if (nh_host_col > 0 && nh_host_col <= NF && tolower(trim($nh_host_col)) == "local") next
+      peer_ip = parse_private_ipv4(trim($ip_col))
+      if (peer_ip == "" || (ex_ip != "" && peer_ip == ex_ip)) next
+      if (!(peer_ip in seen)) {
+        seen[peer_ip] = 1
+        print peer_ip
+        count++
+        if (count >= 16) exit
+      }
+    }
+  '
+}
+
+probe_candidate_ips_for_router() {
+  local orig_scheme="$1"
+  local orig_port="$2"
+  local candidates="$3"
+  local label="$4"
+  local tmp_dir="$5"
+  local cand_ip=""
+
+  while IFS= read -r cand_ip; do
+    if [[ -z "$cand_ip" ]]; then
+      continue
+    fi
+    local probe_urls=()
+    if [[ -n "$orig_port" ]]; then
+      probe_urls+=("${orig_scheme}://${cand_ip}:${orig_port}")
+      if [[ "$orig_scheme" == "http" && "$orig_port" != "80" ]]; then
+        probe_urls+=("http://${cand_ip}")
+      fi
+    else
+      probe_urls+=("${orig_scheme}://${cand_ip}")
+    fi
+    local cand_url=""
+    for cand_url in "${probe_urls[@]}"; do
+      echo "  -> 探测候选${label}: ${cand_url}/api/session ..." >&2
+      if probe_cairnos_router_session "$cand_url" "$tmp_dir"; then
+        printf '%s' "$cand_url"
+        return 0
+      fi
+    done
+  done <<EOF
+${candidates}
+EOF
+  return 1
+}
+
 resolve_reachable_router_url() {
   local orig_router="$1"
   local install_dir="$2"
@@ -953,7 +1052,7 @@ resolve_reachable_router_url() {
     return 0
   fi
 
-  echo "[ROUTER] 传入地址 ${orig_router} 当前不可达（可能路由器处于 --no-tun 代理子网模式），尝试从 EasyTier 路由表探测 LAN 网关..."
+  echo "[ROUTER] 传入地址 ${orig_router} 当前不可达（可能路由器处于 --no-tun 代理子网或仅加密出口隧道模式），尝试从 EasyTier 路由表探测可达地址..."
   local route_out=""
   route_out="$("$et_cli" -p 127.0.0.1:15888 route 2>/dev/null || true)"
   if [[ -z "$route_out" ]]; then
@@ -965,51 +1064,34 @@ resolve_reachable_router_url() {
   orig_host="$(extract_url_host "$orig_router")"
   local orig_port=""
   orig_port="$(extract_url_port "$orig_router")"
-  local gw_ip=""
+  local found_url=""
+
+  # Level-1 fallback: RFC1918 /24 proxy_cidrs gateways
   local candidates=""
   candidates="$(printf '%s\n' "$route_out" | parse_rfc1918_slash24_gateways_from_route "$orig_host" || true)"
-  if [[ -z "$candidates" ]]; then
-    echo "[ROUTER] EasyTier 路由表中未发现 RFC1918 /24 proxy_cidrs，保持原地址 ${orig_router}" >&2
-    return 0
-  fi
-
-  # Preserve original scheme (never downgrade https:// to plaintext http://) and try explicit port first
-  local found_url=""
-  while IFS= read -r gw_ip; do
-    if [[ -z "$gw_ip" ]]; then
-      continue
-    fi
-    local probe_urls=()
-    if [[ -n "$orig_port" ]]; then
-      probe_urls+=("${orig_scheme}://${gw_ip}:${orig_port}")
-      if [[ "$orig_scheme" == "http" && "$orig_port" != "80" ]]; then
-        probe_urls+=("http://${gw_ip}")
-      fi
-    else
-      probe_urls+=("${orig_scheme}://${gw_ip}")
-    fi
-    local cand_url=""
-    for cand_url in "${probe_urls[@]}"; do
-      echo "  -> 探测候选 LAN 网关: ${cand_url}/api/session ..."
-      if probe_cairnos_router_session "$cand_url" "$tmp_dir"; then
-        found_url="$cand_url"
-        break
-      fi
-    done
+  if [[ -n "$candidates" ]]; then
+    found_url="$(probe_candidate_ips_for_router "$orig_scheme" "$orig_port" "$candidates" " LAN 网关" "$tmp_dir" || true)"
     if [[ -n "$found_url" ]]; then
-      break
+      echo "[ROUTER] [OK] 已验证 CairnOS 路由器（GET ${found_url}/api/session HTTP 200），自动回退配对地址：${orig_router} -> ${found_url}"
+      ROUTER="$found_url"
+      return 0
     fi
-  done <<EOF
-${candidates}
-EOF
-
-  if [[ -n "$found_url" ]]; then
-    echo "[ROUTER] [OK] 已验证 CairnOS 路由器（GET ${found_url}/api/session HTTP 200），自动回退配对地址：${orig_router} -> ${found_url}"
-    ROUTER="$found_url"
-    return 0
   fi
 
-  echo "[ROUTER] 所有候选 LAN 网关均未通过 CairnOS /api/session 校验，保持原地址 ${orig_router}（绝不向未验证地址发送配对码）" >&2
+  # Level-2 fallback: online non-local EasyTier virtual peer IPv4s (e.g., running_egress_only mode)
+  local peer_candidates=""
+  peer_candidates="$(printf '%s\n' "$route_out" | parse_easytier_peer_ipv4s_from_route "$orig_host" || true)"
+  if [[ -n "$peer_candidates" ]]; then
+    echo "[ROUTER] proxy_cidrs 未命中，尝试二级回退：探测 EasyTier 在线对端虚拟 IP..."
+    found_url="$(probe_candidate_ips_for_router "$orig_scheme" "$orig_port" "$peer_candidates" "隧道对端" "$tmp_dir" || true)"
+    if [[ -n "$found_url" ]]; then
+      echo "[ROUTER] [OK] 已验证 CairnOS 路由器加密直连隧道地址（GET ${found_url}/api/session HTTP 200），自动回退配对地址：${orig_router} -> ${found_url}"
+      ROUTER="$found_url"
+      return 0
+    fi
+  fi
+
+  echo "[ROUTER] 所有候选地址均未通过 CairnOS /api/session 校验，保持原地址 ${orig_router}（绝不向未验证地址发送配对码）" >&2
   return 0
 }
 

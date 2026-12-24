@@ -123,12 +123,18 @@ func TestStandaloneAppWindowInvariant(t *testing.T) {
 
 	// 3. Verify isPanelWindowTitle strictly matches ONLY the standalone app window
 	// and rejects regular browser tabs (Chrome/Edge/Chromium/Brave/Firefox).
+	if !isPanelWindowTitle(PanelWindowTitle) {
+		t.Fatalf("expected isPanelWindowTitle(%q) == true", PanelWindowTitle)
+	}
 	if !isPanelWindowTitle(AppNameCN) {
 		t.Fatalf("expected isPanelWindowTitle(%q) == true", AppNameCN)
 	}
 	rejectedTitles := []string{
 		"",
 		"   ",
+		PanelWindowTitle + " - Google Chrome",
+		PanelWindowTitle + " - Microsoft Edge",
+		PanelWindowTitle + " — Microsoft Edge",
 		AppNameCN + " - Google Chrome",
 		AppNameCN + " - Microsoft Edge",
 		AppNameCN + " — Microsoft Edge",

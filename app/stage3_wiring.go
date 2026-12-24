@@ -911,7 +911,7 @@ func (wp *WebPanelServer) handleProfileRoamBackup(w http.ResponseWriter, r *http
 	}
 	baseURL, creds, err := wp.app.resolveRouterEndpointForAI()
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请先配对成蹊路由器后再备份漫游配置"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请先配对 AI 路由器后再备份漫游配置"})
 		return
 	}
 	wp.app.mu.RLock()
@@ -978,7 +978,7 @@ func (wp *WebPanelServer) handleProfileRoamRestore(w http.ResponseWriter, r *htt
 	if len(raw) == 0 {
 		baseURL, creds, err := wp.app.resolveRouterEndpointForAI()
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请先配对成蹊路由器或提供漫游配置 JSON"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请先配对 AI 路由器或提供漫游配置 JSON"})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)

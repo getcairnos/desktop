@@ -242,7 +242,7 @@ func defaultFallbackVPSPickCatalog() VPSPickCatalog {
 			{
 				ID:                "google-cloud",
 				Name:              "Google Cloud（Compute Engine）",
-				ShortName:         "Google Cloud",
+				ShortName:         "GCP",
 				Category:          "global",
 				MatchDomains:      []string{"cloud.google.com", "console.cloud.google.com"},
 				MatchKeywords:     []string{"gcp", "google cloud", "googlecloud", "谷歌云"},

@@ -41,6 +41,12 @@ func TestV1143VersionAndUIContracts(t *testing.T) {
 }
 
 func TestV1143Feature1_FreshInstallAutoSwitch19216811To1231AndNon11Guard(t *testing.T) {
+	// Isolate user config dirs so SetupRouterAndPair never pollutes real %LOCALAPPDATA%\CairnHelper\router_passcode.dat
+	tmpEnv := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmpEnv)
+	t.Setenv("XDG_CONFIG_HOME", tmpEnv)
+	t.Setenv("HOME", tmpEnv)
+
 	// Case A: Fresh install on 192.168.1.1 -> switches to 192.168.123.1 and updates saved creds
 	var switchCalls atomic.Int32
 	var pairedCreds PairingCache
@@ -62,7 +68,7 @@ func TestV1143Feature1_FreshInstallAutoSwitch19216811To1231AndNon11Guard(t *test
 				BusURL:     BusEndpointURL(gatewayIP, port),
 			}, false, nil
 		},
-		switchDefaultLANSubnet: func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string) (string, bool, string) {
+		switchDefaultLANSubnet: func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string, confirmPasscode string) (string, bool, string) {
 			switchCalls.Add(1)
 			if oldIP != "192.168.1.1" {
 				t.Errorf("expected oldIP 192.168.1.1, got %q", oldIP)
@@ -109,7 +115,7 @@ func TestV1143Feature1_FreshInstallAutoSwitch19216811To1231AndNon11Guard(t *test
 				McpToken:   "tok-custom-103",
 			}, false, nil
 		},
-		switchDefaultLANSubnet: func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string) (string, bool, string) {
+		switchDefaultLANSubnet: func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string, confirmPasscode string) (string, bool, string) {
 			customSwitchCalls.Add(1)
 			return "192.168.123.1", true, ""
 		},
@@ -132,7 +138,7 @@ func TestV1143Feature1_FreshInstallAutoSwitch19216811To1231AndNon11Guard(t *test
 
 	// Case C: Direct guard in defaultWizardSwitchDefaultLANSubnet rejects non-192.168.1.1 IPs
 	for _, nonDefaultIP := range []string{"192.168.123.1", "192.168.101.1", "192.168.103.1", "10.0.0.1", ""} {
-		ip, switched, _ := defaultWizardSwitchDefaultLANSubnet(context.Background(), nil, nonDefaultIP, 80, nil, "tok")
+		ip, switched, _ := defaultWizardSwitchDefaultLANSubnet(context.Background(), nil, nonDefaultIP, 80, nil, "tok", "")
 		if switched || ip != nonDefaultIP {
 			t.Fatalf("defaultWizardSwitchDefaultLANSubnet(%q) must be no-op, got (%q, %v)", nonDefaultIP, ip, switched)
 		}

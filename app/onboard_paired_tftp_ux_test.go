@@ -70,7 +70,7 @@ func TestPairedSettingsMaintenanceFlashAndTFTPEntriesSingleSourceOfTruth(t *test
 		`id="btnSettingsOpenOnboardQuickStart"`,
 		`id="btnSettingsOpenTFTPRecovery"`,
 		`新路由一键刷机`,
-		`刷回原厂 / TFTP 救砖`,
+		`刷回原厂 / 救砖恢复`,
 	} {
 		if !strings.Contains(rmHTML, needle) {
 			t.Fatalf("routerManageCard missing %q", needle)

@@ -37,9 +37,10 @@ const (
 	vpsDefaultTunnelPort         = 11010
 	vpsTunnelLoopbackPort        = 15889
 	vpsTunnelDefaultDHCPExitIP   = "10.144.144.1"
-	vpsTunnelPinnedSlotID        = "slot_pin_native_remote_lan_egress_socks5"
-	vpsTunnelSlotPollMaxAttempts = 10
-	vpsTunnelSlotPollInterval    = 1500 * time.Millisecond
+	vpsTunnelPinnedSlotID         = "slot_pin_native_remote_lan_egress_socks5"
+	vpsTunnelSlotPollMaxAttempts  = 24
+	vpsTunnelSlotPollInterval     = 1500 * time.Millisecond
+	vpsExitProfilePollMaxAttempts = 6
 	vpsDefaultCredFile    = "/etc/cairn-egress/import-uri.txt"
 	vpsSetupScriptCOSURL  = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/setup.sh"
 	vpsSetupScriptGHURL   = "https://raw.githubusercontent.com/getcairnos/apps/main/scripts/setup.sh"
@@ -128,50 +129,554 @@ type OnboardVPSStatus struct {
 	UpdatedAt    string                  `json:"updated_at,omitempty"`
 }
 
+const (
+	vpsSSHKeepaliveInterval = 15 * time.Second
+	vpsSSHCloseGraceTimeout = 2 * time.Second
+	vpsSSHMaxStreamLineLen  = 4096
+)
+
 type vpsSSHRunner interface {
 	Run(ctx context.Context, cmd string) (stdout string, stderr string, err error)
 	Close() error
 }
 
+type vpsStreamingSSHRunner interface {
+	RunStreaming(ctx context.Context, cmd string, onLine func(line string)) (stdout string, stderr string, err error)
+}
+
+// vpsInteractiveSession represents a live interactive SSH command session with stdin write support
+// and bounded-time teardown.
+type vpsInteractiveSession interface {
+	WriteStdin(p []byte) (int, error)
+	CloseStdin() error
+	Wait() error
+	Close() error
+}
+
+// vpsAuthSSHRunner extends vpsSSHRunner with interactive session execution and SSH TCP forwarding
+// (used exclusively for 127.0.0.1:<port> loopback OAuth callback forwarding).
+type vpsAuthSSHRunner interface {
+	vpsSSHRunner
+	StartInteractive(ctx context.Context, cmd string, usePTY bool, onLine func(line string)) (vpsInteractiveSession, error)
+	DialTCP(network, addr string) (net.Conn, error)
+}
+
+func runVPSSSHStreaming(ctx context.Context, runner vpsSSHRunner, cmd string, onLine func(line string)) (string, string, error) {
+	if sr, ok := runner.(vpsStreamingSSHRunner); ok {
+		return sr.RunStreaming(ctx, cmd, onLine)
+	}
+	stdout, stderr, err := runner.Run(ctx, cmd)
+	if onLine != nil {
+		for _, line := range strings.Split(stdout+"\n"+stderr, "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				onLine(trimmed)
+			}
+		}
+	}
+	return stdout, stderr, err
+}
+
 type realVPSSSHRunner struct {
-	client *ssh.Client
+	client            *ssh.Client
+	rawConn           net.Conn
+	closeOnce         sync.Once
+	stopKA            chan struct{}
+	kaDone            chan struct{}
+	keepaliveInterval time.Duration
+	closeGraceTimeout time.Duration
+}
+
+func newRealVPSSSHRunner(client *ssh.Client, rawConn net.Conn) *realVPSSSHRunner {
+	r := &realVPSSSHRunner{
+		client:            client,
+		rawConn:           rawConn,
+		stopKA:            make(chan struct{}),
+		kaDone:            make(chan struct{}),
+		keepaliveInterval: vpsSSHKeepaliveInterval,
+		closeGraceTimeout: vpsSSHCloseGraceTimeout,
+	}
+	go r.keepaliveLoop()
+	return r
+}
+
+func (r *realVPSSSHRunner) keepaliveLoop() {
+	defer close(r.kaDone)
+	if r == nil || r.client == nil {
+		return
+	}
+	interval := r.keepaliveInterval
+	if interval <= 0 {
+		interval = vpsSSHKeepaliveInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.stopKA:
+			return
+		case <-ticker.C:
+			kaErrCh := make(chan error, 1)
+			go func() {
+				_, _, err := r.client.SendRequest("keepalive@openssh.com", true, nil)
+				kaErrCh <- err
+			}()
+			select {
+			case <-r.stopKA:
+				return
+			case err := <-kaErrCh:
+				if err != nil {
+					return
+				}
+			case <-time.After(interval):
+				// Half-open TCP detected: force-close underlying socket so blocked sessions unblock.
+				_ = r.Close()
+				return
+			}
+		}
+	}
+}
+
+func (r *realVPSSSHRunner) forceCloseConn() error {
+	if r.rawConn != nil {
+		_ = r.rawConn.SetDeadline(time.Now())
+		_ = r.rawConn.Close()
+	}
+	if r.client != nil {
+		return r.client.Close()
+	}
+	return nil
 }
 
 func (r *realVPSSSHRunner) Run(ctx context.Context, cmd string) (string, string, error) {
+	return r.RunStreaming(ctx, cmd, nil)
+}
+
+func (r *realVPSSSHRunner) RunStreaming(ctx context.Context, cmd string, onLine func(line string)) (string, string, error) {
 	if r == nil || r.client == nil {
 		return "", "", errors.New("SSH 连接尚未建立")
 	}
-	sess, err := r.client.NewSession()
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", "", err
 	}
-	defer sess.Close()
+
+	type newSessResult struct {
+		sess *ssh.Session
+		err  error
+	}
+	sessCh := make(chan newSessResult, 1)
+	go func() {
+		s, err := r.client.NewSession()
+		sessCh <- newSessResult{sess: s, err: err}
+	}()
+
+	var sess *ssh.Session
+	select {
+	case <-ctx.Done():
+		_ = r.Close()
+		go func() {
+			if res := <-sessCh; res.sess != nil {
+				_ = res.sess.Close()
+			}
+		}()
+		return "", "", ctx.Err()
+	case res := <-sessCh:
+		if res.err != nil {
+			return "", "", res.err
+		}
+		sess = res.sess
+	}
 
 	stdoutBuf := &vpsLimitedBuffer{max: 256 * 1024}
 	stderrBuf := &vpsLimitedBuffer{max: 128 * 1024}
-	sess.Stdout = stdoutBuf
-	sess.Stderr = stderrBuf
+
+	var stdoutStream, stderrStream *vpsLineStreamWriter
+	if onLine != nil {
+		var lineMu sync.Mutex
+		stdoutStream = newVPSLineStreamWriter(stdoutBuf, onLine, &lineMu)
+		stderrStream = newVPSLineStreamWriter(stderrBuf, onLine, &lineMu)
+		sess.Stdout = stdoutStream
+		sess.Stderr = stderrStream
+	} else {
+		sess.Stdout = stdoutBuf
+		sess.Stderr = stderrBuf
+	}
 
 	done := make(chan error, 1)
 	go func() {
 		done <- sess.Run(cmd)
 	}()
 
+	grace := r.closeGraceTimeout
+	if grace <= 0 {
+		grace = vpsSSHCloseGraceTimeout
+	}
+
 	select {
 	case <-ctx.Done():
-		_ = sess.Signal(ssh.SIGKILL)
-		_ = sess.Close()
-		return "", "", ctx.Err()
+		cleanupDone := make(chan struct{})
+		go func() {
+			defer close(cleanupDone)
+			_ = sess.Signal(ssh.SIGKILL)
+			_ = sess.Close()
+		}()
+		select {
+		case <-cleanupDone:
+		case <-time.After(grace):
+			_ = r.Close()
+			select {
+			case <-cleanupDone:
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+			_ = r.Close()
+		}
+		if stdoutStream != nil {
+			stdoutStream.Stop()
+		}
+		if stderrStream != nil {
+			stderrStream.Stop()
+		}
+		return stdoutBuf.String(), stderrBuf.String(), ctx.Err()
 	case runErr := <-done:
+		_ = sess.Close()
+		if stdoutStream != nil {
+			stdoutStream.Flush()
+		}
+		if stderrStream != nil {
+			stderrStream.Flush()
+		}
 		return stdoutBuf.String(), stderrBuf.String(), runErr
 	}
 }
 
-func (r *realVPSSSHRunner) Close() error {
+func (r *realVPSSSHRunner) DialTCP(network, addr string) (net.Conn, error) {
 	if r == nil || r.client == nil {
+		return nil, errors.New("SSH 连接尚未建立")
+	}
+	return r.client.Dial(network, addr)
+}
+
+type realVPSInteractiveSession struct {
+	runner       *realVPSSSHRunner
+	ctx          context.Context
+	sess         *ssh.Session
+	stdinMu      sync.Mutex
+	stdin        io.WriteCloser
+	stdoutStream *vpsLineStreamWriter
+	stderrStream *vpsLineStreamWriter
+	waitDone     chan error
+	closeOnce    sync.Once
+}
+
+func (s *realVPSInteractiveSession) WriteStdin(p []byte) (int, error) {
+	if s == nil {
+		return 0, errors.New("交互会话未初始化")
+	}
+	s.stdinMu.Lock()
+	defer s.stdinMu.Unlock()
+	if s.stdin == nil {
+		return 0, errors.New("交互会话标准输入已关闭")
+	}
+	return s.stdin.Write(p)
+}
+
+func (s *realVPSInteractiveSession) CloseStdin() error {
+	if s == nil {
 		return nil
 	}
-	return r.client.Close()
+	s.stdinMu.Lock()
+	defer s.stdinMu.Unlock()
+	if s.stdin == nil {
+		return nil
+	}
+	err := s.stdin.Close()
+	s.stdin = nil
+	return err
+}
+
+func (s *realVPSInteractiveSession) Close() error {
+	if s == nil {
+		return nil
+	}
+	var closeErr error
+	s.closeOnce.Do(func() {
+		_ = s.CloseStdin()
+		if s.stdoutStream != nil {
+			s.stdoutStream.Stop()
+		}
+		if s.stderrStream != nil {
+			s.stderrStream.Stop()
+		}
+		if s.sess != nil {
+			_ = s.sess.Signal(ssh.SIGTERM)
+			time.Sleep(50 * time.Millisecond)
+			_ = s.sess.Signal(ssh.SIGKILL)
+			closeErr = s.sess.Close()
+		}
+	})
+	return closeErr
+}
+
+func (s *realVPSInteractiveSession) Wait() error {
+	if s == nil {
+		return errors.New("交互会话未初始化")
+	}
+	grace := vpsSSHCloseGraceTimeout
+	if s.runner != nil && s.runner.closeGraceTimeout > 0 {
+		grace = s.runner.closeGraceTimeout
+	}
+	select {
+	case <-s.ctx.Done():
+		cleanupDone := make(chan struct{})
+		go func() {
+			defer close(cleanupDone)
+			_ = s.Close()
+		}()
+		select {
+		case <-cleanupDone:
+		case <-time.After(grace):
+			if s.runner != nil {
+				_ = s.runner.Close()
+			}
+			select {
+			case <-cleanupDone:
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+		select {
+		case <-s.waitDone:
+		case <-time.After(200 * time.Millisecond):
+			if s.runner != nil {
+				_ = s.runner.Close()
+			}
+		}
+		return s.ctx.Err()
+	case err := <-s.waitDone:
+		_ = s.CloseStdin()
+		if s.stdoutStream != nil {
+			s.stdoutStream.Flush()
+		}
+		if s.stderrStream != nil {
+			s.stderrStream.Flush()
+		}
+		if s.sess != nil {
+			_ = s.sess.Close()
+		}
+		return err
+	}
+}
+
+func (r *realVPSSSHRunner) StartInteractive(ctx context.Context, cmd string, usePTY bool, onLine func(line string)) (vpsInteractiveSession, error) {
+	if r == nil || r.client == nil {
+		return nil, errors.New("SSH 连接尚未建立")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	type newSessResult struct {
+		sess *ssh.Session
+		err  error
+	}
+	sessCh := make(chan newSessResult, 1)
+	go func() {
+		s, err := r.client.NewSession()
+		sessCh <- newSessResult{sess: s, err: err}
+	}()
+
+	var sess *ssh.Session
+	select {
+	case <-ctx.Done():
+		_ = r.Close()
+		go func() {
+			if res := <-sessCh; res.sess != nil {
+				_ = res.sess.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	case res := <-sessCh:
+		if res.err != nil {
+			return nil, res.err
+		}
+		sess = res.sess
+	}
+
+	if usePTY {
+		modes := ssh.TerminalModes{
+			ssh.ECHO:          0,
+			ssh.TTY_OP_ISPEED: 14400,
+			ssh.TTY_OP_OSPEED: 14400,
+		}
+		if err := sess.RequestPty("xterm", 40, 120, modes); err != nil {
+			_ = sess.Close()
+			return nil, fmt.Errorf("申请交互终端 PTY 失败: %w", err)
+		}
+	}
+
+	stdinPipe, err := sess.StdinPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, fmt.Errorf("创建 SSH 标准输入管道失败: %w", err)
+	}
+
+	stdoutBuf := &vpsLimitedBuffer{max: 256 * 1024}
+	stderrBuf := &vpsLimitedBuffer{max: 128 * 1024}
+	var stdoutStream, stderrStream *vpsLineStreamWriter
+	if onLine != nil {
+		var lineMu sync.Mutex
+		stdoutStream = newVPSLineStreamWriter(stdoutBuf, onLine, &lineMu)
+		stderrStream = newVPSLineStreamWriter(stderrBuf, onLine, &lineMu)
+		sess.Stdout = stdoutStream
+		sess.Stderr = stderrStream
+	} else {
+		sess.Stdout = stdoutBuf
+		sess.Stderr = stderrBuf
+	}
+
+	if err := sess.Start(cmd); err != nil {
+		_ = stdinPipe.Close()
+		_ = sess.Close()
+		return nil, err
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- sess.Wait()
+	}()
+
+	return &realVPSInteractiveSession{
+		runner:       r,
+		ctx:          ctx,
+		sess:         sess,
+		stdin:        stdinPipe,
+		stdoutStream: stdoutStream,
+		stderrStream: stderrStream,
+		waitDone:     waitDone,
+	}, nil
+}
+
+func (r *realVPSSSHRunner) Close() error {
+	if r == nil {
+		return nil
+	}
+	var closeErr error
+	r.closeOnce.Do(func() {
+		if r.stopKA != nil {
+			close(r.stopKA)
+		}
+		closeErr = r.forceCloseConn()
+	})
+	return closeErr
+}
+
+type vpsLineStreamWriter struct {
+	buf     *vpsLimitedBuffer
+	onLine  func(string)
+	lineMu  *sync.Mutex
+	mu      sync.Mutex
+	closed  bool
+	pending bytes.Buffer
+	maxLine int
+}
+
+func newVPSLineStreamWriter(buf *vpsLimitedBuffer, onLine func(string), lineMu *sync.Mutex) *vpsLineStreamWriter {
+	return &vpsLineStreamWriter{
+		buf:     buf,
+		onLine:  onLine,
+		lineMu:  lineMu,
+		maxLine: vpsSSHMaxStreamLineLen,
+	}
+}
+
+func (w *vpsLineStreamWriter) Stop() {
+	if w == nil {
+		return
+	}
+	if w.lineMu != nil {
+		w.lineMu.Lock()
+		defer w.lineMu.Unlock()
+	}
+	w.mu.Lock()
+	w.closed = true
+	w.pending.Reset()
+	w.mu.Unlock()
+}
+
+func (w *vpsLineStreamWriter) emit(line string) {
+	trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
+	if trimmed == "" || w.onLine == nil {
+		return
+	}
+	if w.lineMu != nil {
+		w.lineMu.Lock()
+		defer w.lineMu.Unlock()
+	}
+	w.mu.Lock()
+	stopped := w.closed
+	w.mu.Unlock()
+	if stopped {
+		return
+	}
+	w.onLine(trimmed)
+}
+
+func (w *vpsLineStreamWriter) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	if w.onLine == nil {
+		return n, err
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return n, err
+	}
+	rem := p
+	var ready []string
+	for len(rem) > 0 {
+		idx := bytes.IndexByte(rem, '\n')
+		if idx < 0 {
+			if w.pending.Len() < w.maxLine {
+				take := w.maxLine - w.pending.Len()
+				if len(rem) < take {
+					take = len(rem)
+				}
+				_, _ = w.pending.Write(rem[:take])
+			}
+			break
+		}
+		chunk := rem[:idx]
+		if w.pending.Len() < w.maxLine {
+			take := w.maxLine - w.pending.Len()
+			if len(chunk) < take {
+				take = len(chunk)
+			}
+			_, _ = w.pending.Write(chunk[:take])
+		}
+		ready = append(ready, w.pending.String())
+		w.pending.Reset()
+		rem = rem[idx+1:]
+	}
+	w.mu.Unlock()
+	for _, line := range ready {
+		w.emit(line)
+	}
+	return n, err
+}
+
+func (w *vpsLineStreamWriter) Flush() {
+	if w == nil || w.onLine == nil {
+		return
+	}
+	w.mu.Lock()
+	leftover := w.pending.String()
+	w.pending.Reset()
+	w.mu.Unlock()
+	if leftover != "" {
+		w.emit(leftover)
+	}
 }
 
 type vpsLimitedBuffer struct {
@@ -218,6 +723,7 @@ type onboardVPSWizardDeps struct {
 	step2Timeout      time.Duration
 	step3Timeout              time.Duration
 	exitProfileRetry          time.Duration
+	exitProfileMaxAttempts    int
 	tunnelSlotPollInterval    time.Duration
 	tunnelSlotPollMaxAttempts int
 	nowFn                     func() time.Time
@@ -242,8 +748,9 @@ func NewOnboardVPSWizardEngine(app *AppController) *OnboardVPSWizardEngine {
 		sshDialTimeout:   15 * time.Second,
 		step1Timeout:     45 * time.Second,
 		step2Timeout:     180 * time.Second,
-		step3Timeout:              45 * time.Second,
+		step3Timeout:              75 * time.Second,
 		exitProfileRetry:          1200 * time.Millisecond,
+		exitProfileMaxAttempts:    vpsExitProfilePollMaxAttempts,
 		tunnelSlotPollInterval:    vpsTunnelSlotPollInterval,
 		tunnelSlotPollMaxAttempts: vpsTunnelSlotPollMaxAttempts,
 		nowFn:                     time.Now,
@@ -262,10 +769,13 @@ func newOnboardVPSWizardEngineWithDeps(deps onboardVPSWizardDeps) *OnboardVPSWiz
 		deps.step2Timeout = 180 * time.Second
 	}
 	if deps.step3Timeout <= 0 {
-		deps.step3Timeout = 45 * time.Second
+		deps.step3Timeout = 75 * time.Second
 	}
 	if deps.exitProfileRetry < 0 {
 		deps.exitProfileRetry = 0
+	}
+	if deps.exitProfileMaxAttempts <= 0 {
+		deps.exitProfileMaxAttempts = vpsExitProfilePollMaxAttempts
 	}
 	if deps.tunnelSlotPollInterval <= 0 {
 		deps.tunnelSlotPollInterval = vpsTunnelSlotPollInterval
@@ -371,7 +881,7 @@ func validateVPSStartRequest(req OnboardVPSStartRequest) (validatedVPSParams, er
 		return validatedVPSParams{}, fmt.Errorf("SSH 端口必须在 1~65535 之间")
 	}
 
-	user := strings.TrimSpace(req.Username)
+	user := trimVPSField(req.Username)
 	if user == "" {
 		user = vpsDefaultSSHUser
 	}
@@ -379,7 +889,7 @@ func validateVPSStartRequest(req OnboardVPSStartRequest) (validatedVPSParams, er
 		return validatedVPSParams{}, fmt.Errorf("用户名仅允许字母、数字、点、下划线和连字符（1~64 位）")
 	}
 
-	authType := strings.ToLower(strings.TrimSpace(req.AuthType))
+	authType := strings.ToLower(trimVPSField(req.AuthType))
 	if authType == "" {
 		authType = vpsDefaultAuthType
 	}
@@ -387,14 +897,15 @@ func validateVPSStartRequest(req OnboardVPSStartRequest) (validatedVPSParams, er
 		return validatedVPSParams{}, fmt.Errorf("认证方式仅支持 password 或 key")
 	}
 	if authType == "password" {
-		if req.Password == "" {
+		cleanPw := cleanVPSPassword(req.Password)
+		if cleanPw == "" {
 			return validatedVPSParams{}, fmt.Errorf("请填写 SSH 登录密码")
 		}
-		if len(req.Password) > 256 {
+		if len(cleanPw) > 256 {
 			return validatedVPSParams{}, fmt.Errorf("SSH 密码长度超出限制")
 		}
 	} else {
-		pk := strings.TrimSpace(req.PrivateKey)
+		pk := trimVPSField(req.PrivateKey)
 		if pk == "" {
 			return validatedVPSParams{}, fmt.Errorf("请粘贴 PEM 格式的 SSH 私钥")
 		}
@@ -409,7 +920,7 @@ func validateVPSStartRequest(req OnboardVPSStartRequest) (validatedVPSParams, er
 		}
 	}
 
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	mode := strings.ToLower(trimVPSField(req.Mode))
 	if mode == "" {
 		mode = vpsDefaultMode
 	}
@@ -444,11 +955,45 @@ func validateVPSStartRequest(req OnboardVPSStartRequest) (validatedVPSParams, er
 	}, nil
 }
 
+func isVPSZeroWidthRune(r rune) bool {
+	switch r {
+	case '\u200B', '\u200C', '\u200D', '\uFEFF', '\u2060':
+		return true
+	}
+	return false
+}
+
+func stripVPSZeroWidth(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if isVPSZeroWidthRune(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func trimVPSField(raw string) string {
+	return strings.TrimFunc(stripVPSZeroWidth(raw), unicode.IsSpace)
+}
+
+func cleanVPSPassword(raw string) string {
+	s := stripVPSZeroWidth(raw)
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	return strings.TrimFunc(s, unicode.IsSpace)
+}
+
 func removeAllWhitespace(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
 	for _, r := range raw {
-		if unicode.IsSpace(r) {
+		if unicode.IsSpace(r) || isVPSZeroWidthRune(r) {
 			continue
 		}
 		b.WriteRune(r)
@@ -505,7 +1050,7 @@ func validateVPSHost(raw string) (string, error) {
 }
 
 func sanitizeVPSSlotLabel(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := trimVPSField(raw)
 	if s == "" {
 		return ""
 	}
@@ -577,8 +1122,8 @@ func (e *OnboardVPSWizardEngine) Start(req OnboardVPSStartRequest) (OnboardVPSSt
 	}
 
 	// Copy sensitive credentials into local byte slices so they can be zeroed on completion/cancellation.
-	pwBytes := []byte(req.Password)
-	keyBytes := []byte(strings.TrimSpace(req.PrivateKey))
+	pwBytes := []byte(cleanVPSPassword(req.Password))
+	keyBytes := []byte(trimVPSField(req.PrivateKey))
 
 	e.mu.Lock()
 	if e.status.State == vpsWizardStateRunning {
@@ -938,6 +1483,42 @@ func extractOnlineRemoteTunnelExitIP(res map[string]any) string {
 	return fallbackOnlineIP
 }
 
+func isPinnedTunnelSlotID(slotID string) bool {
+	low := strings.ToLower(strings.TrimSpace(slotID))
+	return low == strings.ToLower(vpsTunnelPinnedSlotID) || strings.HasPrefix(low, "slot_pin_native_remote_lan_")
+}
+
+func extractPinnedTunnelSlotID(res map[string]any) string {
+	m := parseMCPStructuredPayload(res)
+	if m == nil {
+		return ""
+	}
+	var list []any
+	for _, k := range []string{"proxies", "slots", "items"} {
+		if arr, ok := m[k].([]any); ok {
+			list = arr
+			break
+		}
+	}
+	for _, item := range list {
+		pm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		var slotID string
+		for _, k := range []string{"slot_id", "id"} {
+			if v, ok := pm[k].(string); ok && strings.TrimSpace(v) != "" {
+				slotID = strings.TrimSpace(v)
+				break
+			}
+		}
+		if slotID != "" && isPinnedTunnelSlotID(slotID) {
+			return slotID
+		}
+	}
+	return ""
+}
+
 func extractMatchingSlotIDByHostPort(res map[string]any, wantHost string, wantPort int) string {
 	m := parseMCPStructuredPayload(res)
 	if m == nil {
@@ -951,6 +1532,7 @@ func extractMatchingSlotIDByHostPort(res map[string]any, wantHost string, wantPo
 			break
 		}
 	}
+	fallbackSlotID := ""
 	for _, item := range list {
 		pm, ok := item.(map[string]any)
 		if !ok {
@@ -962,6 +1544,15 @@ func extractMatchingSlotIDByHostPort(res map[string]any, wantHost string, wantPo
 				slotID = strings.TrimSpace(v)
 				break
 			}
+		}
+		if slotID == "" {
+			continue
+		}
+		// Always prefer native-remote-lan's plugin-managed pinned outlet slot over any
+		// manually imported 127.0.0.1 loopback slot (which lacks PinnedOutlet and would be
+		// misclassified by extIsSharedPluginSlot).
+		if isPinnedTunnelSlotID(slotID) {
+			return slotID
 		}
 		for _, k := range []string{"server_host", "address", "host"} {
 			if v, ok := pm[k].(string); ok && strings.TrimSpace(v) != "" {
@@ -976,11 +1567,11 @@ func extractMatchingSlotIDByHostPort(res map[string]any, wantHost string, wantPo
 				break
 			}
 		}
-		if slotID != "" && (strings.EqualFold(slotID, vpsTunnelPinnedSlotID) || (host == nh && (wantPort <= 0 || port == wantPort))) {
-			return slotID
+		if fallbackSlotID == "" && host == nh && (wantPort <= 0 || port == wantPort) {
+			fallbackSlotID = slotID
 		}
 	}
-	return ""
+	return fallbackSlotID
 }
 
 func isVPSLicenseOrAuthImportError(err error) bool {
@@ -1507,9 +2098,9 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 			}
 		}
 
-		// Poll list_proxies for up to ~15s (10 attempts x 1.5s) until native-remote-lan restarts
+		// Poll list_proxies for up to ~35s (24 attempts x 1.5s) until native-remote-lan restarts
 		// easytier-core and exports the 127.0.0.1:15889 / slot_pin_native_remote_lan_egress_socks5 loopback slot.
-		if !e.updateProgress(seq, 3, 78, "直连路由器配置 EasyTier 隧道出口", "隧道配置已写入，正在等待路由器启动回环出口槽位（最多 15 秒）...", "Step 3: 轮询 list_proxies 等待 native-remote-lan 回环出口槽位就绪", secretsList()...) {
+		if !e.updateProgress(seq, 3, 78, "直连路由器配置 EasyTier 隧道出口", "隧道配置已写入，正在等待路由器启动回环出口槽位（最多 35 秒）...", "Step 3: 轮询 list_proxies 等待 native-remote-lan 回环出口槽位就绪（最多 35 秒）", secretsList()...) {
 			return
 		}
 		pollAttempts := e.deps.tunnelSlotPollMaxAttempts
@@ -1646,6 +2237,16 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 				}
 				e.failRunWithCode(seq, 3, diagCode, "import_proxies_failed", failMsg, "import_proxies_failed", secretsList()...)
 				return
+			}
+		}
+		if slotID != "" && !isPinnedTunnelSlotID(slotID) {
+			// Guard against race where import_proxies fallback ran just before native-remote-lan
+			// finished exporting slot_pin_native_remote_lan_*; prefer the plugin-managed pinned slot.
+			if listRes, listErr := e.callRouterMCPTool(step3Ctx, routerConn, "list_proxies", map[string]any{}); listErr == nil {
+				if pinSlot := extractPinnedTunnelSlotID(listRes); pinSlot != "" {
+					e.updateProgress(seq, 3, 82, "直连路由器配置 EasyTier 隧道出口", "已检测到托管固定出口槽位，正在自动切换绑定...", fmt.Sprintf("Step 3: 检测到迟到的托管固定出口槽位 %s，替代回退槽位 %s", pinSlot, slotID), secretsList()...)
+					slotID = pinSlot
+				}
 			}
 		}
 		if slotID == "" {
@@ -1845,8 +2446,12 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 		return
 	}
 
+	epMaxAttempts := e.deps.exitProfileMaxAttempts
+	if epMaxAttempts <= 0 {
+		epMaxAttempts = vpsExitProfilePollMaxAttempts
+	}
 	var epRes ExitProfileFetchResult
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < epMaxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return
 		}
@@ -1854,7 +2459,55 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 		if epRes.OK && epRes.Profile != nil && epRes.Profile.Ready && epRes.Profile.FixedResidential {
 			break
 		}
-		if attempt < 2 && e.deps.exitProfileRetry > 0 {
+		// In tunnel mode, if we previously fell back to a non-pinned 127.0.0.1 slot and
+		// /api/ext/exit-profile rejects it as non-fixed/shared, check whether native-remote-lan
+		// has now finished exporting slot_pin_native_remote_lan_* and auto-rebind to it.
+		if params.Mode == "tunnel" && !isPinnedTunnelSlotID(slotID) && (epRes.Profile == nil || !epRes.Profile.FixedResidential) {
+			rebound := false
+			rebindCtx, rebindCancel := context.WithTimeout(ctx, 10*time.Second)
+			if listRes, listErr := e.callRouterMCPTool(rebindCtx, routerConn, "list_proxies", map[string]any{}); listErr == nil {
+				if pinSlot := extractPinnedTunnelSlotID(listRes); pinSlot != "" && pinSlot != slotID {
+					e.updateProgress(seq, 4, 96, "点亮 AI 安全舱", "已检测到 EasyTier 托管固定出口槽位上线，正在自动改绑并重新校验...", fmt.Sprintf("Step 4: 检测到托管固定出口槽位 %s，自动从回退槽位 %s 改绑", pinSlot, slotID), secretsList()...)
+					_, _ = e.callRouterMCPTool(rebindCtx, routerConn, "test_proxies", map[string]any{
+						"slot_id": pinSlot,
+						"mode":    "geo",
+						"all":     false,
+					})
+					if params.BindThisDevice && boundIP != "" {
+						if _, rebindErr := e.callRouterMCPTool(rebindCtx, routerConn, "bind_device", map[string]any{
+							"device":       boundIP,
+							"slot_id":      pinSlot,
+							"mode":         "cn_whitelist",
+							"allow_shared": false,
+						}); rebindErr == nil {
+							slotID = pinSlot
+							rebound = true
+						}
+					} else {
+						slotID = pinSlot
+						rebound = true
+					}
+				}
+			}
+			rebindCancel()
+			if rebound && attempt == epMaxAttempts-1 {
+				if e.deps.exitProfileRetry > 0 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(e.deps.exitProfileRetry):
+					}
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				epRes = e.deps.fetchExitProfile(ctx, routerConn.BaseURL, routerConn.Token)
+				if epRes.OK && epRes.Profile != nil && epRes.Profile.Ready && epRes.Profile.FixedResidential {
+					break
+				}
+			}
+		}
+		if attempt < epMaxAttempts-1 && e.deps.exitProfileRetry > 0 {
 			select {
 			case <-ctx.Done():
 				return
@@ -1865,12 +2518,33 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 
 	if !epRes.OK || epRes.Profile == nil || !epRes.Profile.Ready || !epRes.Profile.FixedResidential {
 		reason := "出口已写入，但安全舱出口画像尚未满足固定云出口就绪条件（ready=true, fixed_residential=true）"
-		if epRes.Profile != nil && epRes.Profile.Reason != "" {
-			reason = reason + "：" + epRes.Profile.Reason
+		epSlotID := ""
+		epSource := ""
+		if epRes.Profile != nil {
+			epSlotID = strings.TrimSpace(epRes.Profile.SlotID)
+			epSource = strings.TrimSpace(epRes.Profile.Source)
+			if epRes.Profile.Reason != "" {
+				reason = reason + "：" + epRes.Profile.Reason
+			} else if epRes.Profile.BlockReason != "" {
+				reason = reason + "：" + epRes.Profile.BlockReason
+			}
 		} else if epRes.Message != "" {
 			reason = reason + "：" + epRes.Message
 		}
-		e.failRun(seq, 4, diagCode, reason, "exit_profile_not_ready", secretsList()...)
+		diagSlotID := nonEmpty(epSlotID, slotID)
+		if diagSlotID == "" {
+			diagSlotID = "none"
+		}
+		diagSource := nonEmpty(epSource, epRes.Source)
+		if diagSource == "" {
+			diagSource = "none"
+		}
+		diagBoundIP := strings.TrimSpace(boundIP)
+		if diagBoundIP == "" {
+			diagBoundIP = "none"
+		}
+		errDetail := fmt.Sprintf("exit_profile_not_ready (slot_id=%s, source=%s, bound_ip=%s)", diagSlotID, diagSource, diagBoundIP)
+		e.failRun(seq, 4, diagCode, reason, errDetail, secretsList()...)
 		return
 	}
 
@@ -1957,7 +2631,7 @@ func defaultDialVPSSSH(ctx context.Context, host string, port int, username, aut
 		return nil, err
 	}
 	_ = rawConn.SetDeadline(time.Time{})
-	return &realVPSSSHRunner{client: ssh.NewClient(c, chans, reqs)}, nil
+	return newRealVPSSSHRunner(ssh.NewClient(c, chans, reqs), rawConn), nil
 }
 
 type setupJSONReport struct {

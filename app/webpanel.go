@@ -88,11 +88,19 @@ type WebPanelServer struct {
 	tftpRecovery     *TFTPRecoveryEngine
 	vpsWizardOnce    sync.Once
 	vpsWizard        *OnboardVPSWizardEngine
+	computeVPSOnce     sync.Once
+	computeVPS         *ComputeNodeVPSDeployEngine
+	computeVPSAuthOnce sync.Once
+	computeVPSAuth     *ComputeNodeVPSAuthEngine
 	telemetryOnce               sync.Once
 	telemetry                   *TelemetryFlywheelClient
 	routerCookieMu              sync.RWMutex
 	routerAdminCookies          map[string][]*http.Cookie
 	routerManageBaseURLOverride string
+	shutdownCh                  chan struct{}
+	shutdownOnce                sync.Once
+	closeCh                     chan struct{}
+	closeChOnce                 sync.Once
 }
 
 func resolveWebPanelRuntimePath(app *AppController) string {
@@ -132,6 +140,8 @@ func StartWebPanelServerOnPort(app *AppController, preferredPort int) (*WebPanel
 		port:        port,
 		ipcToken:    generatePanelIPCToken(),
 		runtimePath: resolveWebPanelRuntimePath(app),
+		shutdownCh:  make(chan struct{}),
+		closeCh:     make(chan struct{}),
 	}
 
 	mux := http.NewServeMux()
@@ -140,6 +150,7 @@ func StartWebPanelServerOnPort(app *AppController, preferredPort int) (*WebPanel
 	mux.HandleFunc("/favicon.png", wp.handleFaviconPNG)
 	mux.HandleFunc("/favicon.ico", wp.handleFaviconICO)
 	mux.HandleFunc("/api/status", wp.handleStatus)
+	mux.HandleFunc("/api/lifecycle/events", wp.handleLifecycleEvents)
 	mux.HandleFunc("/api/router/reconnect", wp.handleRouterReconnect)
 	mux.HandleFunc("/api/router/open-admin", wp.handleRouterOpenAdmin)
 	mux.HandleFunc("/api/pair/start", wp.handlePairStart)
@@ -270,6 +281,8 @@ func StartWebPanelServerOnPort(app *AppController, preferredPort int) (*WebPanel
 	mux.HandleFunc("/api/anti-risk/clean-hosts", wp.handleAntiRiskCleanHosts)
 	mux.HandleFunc("/api/settings/trusted-adapters", wp.handleTrustedVirtualAdapters)
 	mux.HandleFunc("/api/settings/pinned-lan-devices", wp.handlePinnedLanDevices)
+	mux.HandleFunc("/api/settings/router-passcode", wp.handleSettingsRouterPasscode)
+	mux.HandleFunc("/api/settings/router-passcode/reveal", wp.handleSettingsRouterPasscodeReveal)
 	mux.HandleFunc("/api/antiban/snooze", wp.handleAntiBanSnooze)
 	mux.HandleFunc("/api/ai/chat", wp.handleAIChat)
 	mux.HandleFunc("/api/ai/capture-screen", wp.handleAICaptureScreen)
@@ -345,12 +358,21 @@ func StartWebPanelServerOnPort(app *AppController, preferredPort int) (*WebPanel
 	mux.HandleFunc("/api/onboard/tftp/start", wp.handleOnboardTFTPStart)
 	mux.HandleFunc("/api/onboard/tftp/stop", wp.handleOnboardTFTPStop)
 	mux.HandleFunc("/api/onboard/tftp/net-restore", wp.handleOnboardTFTPNetRestore)
+	mux.HandleFunc("/api/onboard/tftp/one-click", wp.handleOnboardTFTPOneClick)
 	mux.HandleFunc("/api/onboard/vps/start", wp.handleOnboardVPSStart)
 	mux.HandleFunc("/api/onboard/vps/status", wp.handleOnboardVPSStatus)
 	mux.HandleFunc("/api/onboard/vps/cancel", wp.handleOnboardVPSCancel)
 	mux.HandleFunc("/api/onboard/vps/recommend", wp.handleOnboardVPSRecommend)
 	mux.HandleFunc("/api/onboard/vps/existing-lines", wp.handleOnboardVPSExistingLines)
 	mux.HandleFunc("/api/onboard/vps/rebind-existing", wp.handleOnboardVPSRebindExisting)
+	mux.HandleFunc("/api/compute-node/vps/start", wp.handleComputeNodeVPSStart)
+	mux.HandleFunc("/api/compute-node/vps/status", wp.handleComputeNodeVPSStatus)
+	mux.HandleFunc("/api/compute-node/vps/cancel", wp.handleComputeNodeVPSCancel)
+	mux.HandleFunc("/api/compute-node/vps/auth/start", wp.handleComputeNodeVPSAuthStart)
+	mux.HandleFunc("/api/compute-node/vps/auth/status", wp.handleComputeNodeVPSAuthStatus)
+	mux.HandleFunc("/api/compute-node/vps/auth/submit-code", wp.handleComputeNodeVPSAuthSubmitCode)
+	mux.HandleFunc("/api/compute-node/vps/auth/reopen", wp.handleComputeNodeVPSAuthReopen)
+	mux.HandleFunc("/api/compute-node/vps/auth/cancel", wp.handleComputeNodeVPSAuthCancel)
 	mux.HandleFunc("/api/wifi/random-mac", wp.handleWiFiRandomMACStatus)
 	mux.HandleFunc("/api/wifi/disable-random-mac", wp.handleWiFiDisableRandomMAC)
 	mux.HandleFunc("/api/value-stats", wp.handleValueStats)
@@ -401,9 +423,17 @@ func StartWebPanelServerOnPort(app *AppController, preferredPort int) (*WebPanel
 				r.URL.Path == "/api/onboard/tftp/start" ||
 				r.URL.Path == "/api/onboard/tftp/stop" ||
 				r.URL.Path == "/api/onboard/tftp/net-restore" ||
+				r.URL.Path == "/api/onboard/tftp/one-click" ||
+				r.URL.Path == "/api/settings/router-passcode/reveal" ||
 				r.URL.Path == "/api/onboard/vps/start" ||
 				r.URL.Path == "/api/onboard/vps/cancel" ||
 				r.URL.Path == "/api/onboard/vps/rebind-existing" ||
+				r.URL.Path == "/api/compute-node/vps/start" ||
+				r.URL.Path == "/api/compute-node/vps/cancel" ||
+				r.URL.Path == "/api/compute-node/vps/auth/start" ||
+				r.URL.Path == "/api/compute-node/vps/auth/submit-code" ||
+				r.URL.Path == "/api/compute-node/vps/auth/reopen" ||
+				r.URL.Path == "/api/compute-node/vps/auth/cancel" ||
 				r.URL.Path == "/api/wifi/disable-random-mac" {
 				// Delegated to stricter loopback + Origin/Referer + Sec-Fetch-Site + JSON Content-Type guard inside onboard handlers.
 			} else if isDesktopOpenAPIPath(r.URL.Path) {
@@ -469,7 +499,72 @@ func (wp *WebPanelServer) IsRecentlyActive(window time.Duration) bool {
 	return time.Since(time.Unix(ts, 0)) <= window
 }
 
+// NotifyShuttingDown broadcasts an explicit app-exit signal to all connected panel SSE clients
+// so the standalone panel UI can gracefully close itself before the HTTP server shuts down.
+func (wp *WebPanelServer) NotifyShuttingDown() {
+	if wp == nil || wp.shutdownCh == nil {
+		return
+	}
+	wp.shutdownOnce.Do(func() {
+		close(wp.shutdownCh)
+	})
+}
+
+func (wp *WebPanelServer) handleLifecycleEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	sendShutdown := func() {
+		_, _ = io.WriteString(w, "event: shutdown\ndata: {\"shutting_down\":true}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	// Fast-path: if shutdown was already signaled, emit immediately and return.
+	if wp.shutdownCh != nil {
+		select {
+		case <-wp.shutdownCh:
+			sendShutdown()
+			return
+		default:
+		}
+	}
+	if wp.closeCh != nil {
+		select {
+		case <-wp.closeCh:
+			return
+		default:
+		}
+	}
+
+	_, _ = io.WriteString(w, ": connected\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	select {
+	case <-wp.shutdownCh:
+		sendShutdown()
+	case <-wp.closeCh:
+	case <-r.Context().Done():
+	}
+}
+
 func (wp *WebPanelServer) Close() {
+	if wp.closeCh != nil {
+		wp.closeChOnce.Do(func() {
+			close(wp.closeCh)
+		})
+	}
 	if wp.tftpRecovery != nil {
 		wp.tftpRecovery.StopServer()
 	}

@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -39,16 +40,45 @@ type PathsEnv struct {
 	LocalAppData string
 }
 
+func resolveDefaultHomeDir(
+	getenv func(string) string,
+	userHomeDir func() (string, error),
+	currentUserHome func() string,
+	goos string,
+	euid int,
+) string {
+	home := strings.TrimSpace(getenv("USERPROFILE"))
+	if home == "" {
+		home = strings.TrimSpace(getenv("HOME"))
+	}
+	if home == "" && userHomeDir != nil {
+		if h, err := userHomeDir(); err == nil {
+			home = strings.TrimSpace(h)
+		}
+	}
+	if home == "" && currentUserHome != nil {
+		home = strings.TrimSpace(currentUserHome())
+	}
+	if home == "" && goos != "windows" && euid == 0 {
+		home = "/root"
+	}
+	return home
+}
+
 // DefaultPathsEnv returns the current platform's user profile and app data paths.
 func DefaultPathsEnv() PathsEnv {
-	home := strings.TrimSpace(os.Getenv("USERPROFILE"))
-	if home == "" {
-		home = strings.TrimSpace(os.Getenv("HOME"))
-	}
-	if home == "" {
-		home, _ = os.UserHomeDir()
-	}
-	home = strings.TrimSpace(home)
+	home := resolveDefaultHomeDir(
+		os.Getenv,
+		os.UserHomeDir,
+		func() string {
+			if u, err := user.Current(); err == nil && u != nil {
+				return u.HomeDir
+			}
+			return ""
+		},
+		runtime.GOOS,
+		os.Geteuid(),
+	)
 	appData := strings.TrimSpace(os.Getenv("APPDATA"))
 	if appData == "" && home != "" && runtime.GOOS == "windows" {
 		appData = filepath.Join(home, "AppData", "Roaming")

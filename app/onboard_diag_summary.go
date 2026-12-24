@@ -349,7 +349,7 @@ func BuildOnboardDiagSummary(ctx context.Context, deps onboardDiagSummaryDeps) O
 	advice := "核心链路健康，可正常使用"
 	switch {
 	case connMode == "unpaired":
-		advice = "请先配对成蹊路由器"
+		advice = "请先配对 AI 路由器"
 	case connMode == "offline":
 		advice = "路由器当前离线，请检查局域网连接或开启随身护航"
 	case exitDrift:

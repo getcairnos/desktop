@@ -11,6 +11,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -416,29 +417,33 @@ func (d *onboardToolDeps) runFlashCudyStock(ctx context.Context, gatewayIP strin
 
 	loginForm := parseHTMLForm(loginHTML, cudyLuciLoginPath)
 	csrfVal := loginForm.value("_csrf")
-	saltVal := loginForm.value("salt")
+	saltVal := strings.TrimSpace(loginForm.value("salt"))
+	hasTokenField := loginForm.hasField("token")
 	origToken := loginForm.value("token")
-	isFirstTimeSetup := saltVal == "" && (strings.Contains(loginHTML, "luci_password_create") || strings.Contains(loginHTML, "cbi-create-password"))
+	isFirstTimeSetup := strings.Contains(loginHTML, "luci_password_create") ||
+		strings.Contains(loginHTML, "cbi-create-password") ||
+		(!hasTokenField && !strings.Contains(loginHTML, "luci_password_login"))
 
 	// Step 2: Fetch fresh token + single login (or first-time password creation) — NEVER RETRY ON FAILURE
 	tokenURL := baseURL + cudyLuciGetTokenPath
-	freshToken, _, tokErr := cudyHTTPPostEmpty(ctx, client, tokenURL, "")
-	if tokErr != nil || strings.TrimSpace(freshToken) == "" {
-		freshToken = origToken
+	freshTokenRaw, tokStatus, tokErr := cudyHTTPPostEmpty(ctx, client, tokenURL, "")
+	freshToken := ""
+	if hasTokenField {
+		freshToken = strings.TrimSpace(origToken)
+		if tokErr == nil && tokStatus == http.StatusOK && isValidCudyToken(freshTokenRaw) {
+			freshToken = strings.TrimSpace(freshTokenRaw)
+		}
 	}
-	freshToken = strings.TrimSpace(freshToken)
 
-	var luciPassword string
-	if isFirstTimeSetup || saltVal == "" {
-		// Per sysauth.js L22-29: when input[name='salt'] is absent (first-time password creation), submit plaintext password
-		luciPassword = pw
-	} else {
-		// Exact Cudy 2.5.19 double SHA-256: sha256(sha256(password + salt) + token)
-		h1 := sha256HexLower(pw + saltVal)
-		if freshToken != "" {
-			luciPassword = sha256HexLower(h1 + freshToken)
-		} else {
-			luciPassword = h1
+	// Exact Cudy sysauth.js L22-29 password hashing rule:
+	//   - If input[name='salt'] exists and non-empty: sha256(pw + salt)
+	//   - ONLY if input[name='token'] ALSO exists in the form (and non-empty): sha256(sha256(pw + salt) + token)
+	//   - Otherwise (no salt): plaintext pw
+	luciPassword := pw
+	if saltVal != "" {
+		luciPassword = sha256HexLower(pw + saltVal)
+		if hasTokenField && freshToken != "" {
+			luciPassword = sha256HexLower(luciPassword + freshToken)
 		}
 	}
 
@@ -459,7 +464,10 @@ func (d *onboardToolDeps) runFlashCudyStock(ctx context.Context, gatewayIP strin
 
 	formVals := url.Values{}
 	for _, f := range loginForm.Fields {
-		if f.Name == "" || f.Type == "file" || f.Type == "submit" || f.Type == "button" {
+		if f.Name == "" || f.Disabled || f.Type == "file" || f.Type == "submit" || f.Type == "button" {
+			continue
+		}
+		if (f.Type == "checkbox" || f.Type == "radio") && !f.Checked {
 			continue
 		}
 		formVals.Set(f.Name, f.Value)
@@ -467,7 +475,7 @@ func (d *onboardToolDeps) runFlashCudyStock(ctx context.Context, gatewayIP strin
 	if csrfVal != "" {
 		formVals.Set("_csrf", csrfVal)
 	}
-	if freshToken != "" {
+	if hasTokenField && freshToken != "" {
 		formVals.Set("token", freshToken)
 	}
 	if saltVal != "" {
@@ -475,7 +483,7 @@ func (d *onboardToolDeps) runFlashCudyStock(ctx context.Context, gatewayIP strin
 	}
 	formVals.Set("zonename", "Asia/Shanghai")
 	formVals.Set("timeclock", strconv.FormatInt(time.Now().Unix(), 10))
-	if formVals.Get("luci_language") == "" {
+	if loginForm.hasField("luci_language") && formVals.Get("luci_language") == "" {
 		formVals.Set("luci_language", "auto")
 	}
 	if formVals.Get("luci_username") == "" {
@@ -488,6 +496,8 @@ func (d *onboardToolDeps) runFlashCudyStock(ctx context.Context, gatewayIP strin
 		return OnboardFlashCudyStockResult{OK: false, GatewayIP: cleanIP, Port: cleanPort, DeviceModel: model, Status: "error", Error: err.Error()}
 	}
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq.Header.Set("Origin", baseURL)
+	loginReq.Header.Set("Referer", loginURL)
 	loginResp, err := client.Do(loginReq)
 	if err != nil {
 		return OnboardFlashCudyStockResult{
@@ -1020,12 +1030,16 @@ func tryCudyFirstBootAutoSetPassword(ctx context.Context, td *onboardToolDeps, g
 		return false, err.Error()
 	}
 	client := td.newDirectLANClient(10 * time.Second)
+	if jar, jErr := cookiejar.New(nil); jErr == nil {
+		client.Jar = jar
+	}
 	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
 
 	// Step 1: Read-only GET /cgi-bin/luci/ (follow at most 1 same-origin meta-refresh hop)
 	pageURL := baseURL + cudyLuciLoginPath
+	fallbackAction := cudyLuciLoginPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
 	if err != nil {
 		return false, err.Error()
@@ -1046,6 +1060,12 @@ func tryCudyFirstBootAutoSetPassword(ctx context.Context, td *onboardToolDeps, g
 					hopRaw, _ := io.ReadAll(io.LimitReader(hopResp.Body, cudyMaxHTMLResponseBytes))
 					hopResp.Body.Close()
 					body = string(hopRaw)
+					if parsedHop, pErr := url.Parse(hopURL); pErr == nil && strings.TrimSpace(parsedHop.Path) != "" {
+						fallbackAction = parsedHop.RequestURI()
+						pageURL = baseURL + fallbackAction
+					} else {
+						pageURL = hopURL
+					}
 				}
 			}
 		}
@@ -1061,8 +1081,8 @@ func tryCudyFirstBootAutoSetPassword(ctx context.Context, td *onboardToolDeps, g
 	if !strings.Contains(strings.ToLower(body), "<form") {
 		return false, "未识别到标准首次设密表单（已安全降级为手动设密引导）"
 	}
-	form := parseHTMLForm(body, cudyLuciLoginPath)
-	actionURL, err := resolveSameOriginURL(baseParsed, form.Action, cudyLuciLoginPath)
+	form := parseHTMLForm(body, fallbackAction)
+	actionURL, err := resolveSameOriginURL(baseParsed, form.Action, fallbackAction)
 	if err != nil {
 		return false, fmt.Sprintf("首次设密表单 action 越界: %v", err)
 	}
@@ -1071,6 +1091,9 @@ func tryCudyFirstBootAutoSetPassword(ctx context.Context, td *onboardToolDeps, g
 	primaryPwField := ""
 	confirmPwField := ""
 	for _, f := range form.Fields {
+		if f.Disabled {
+			continue
+		}
 		lowName := strings.ToLower(strings.TrimSpace(f.Name))
 		if lowName == "" {
 			continue
@@ -1090,16 +1113,38 @@ func tryCudyFirstBootAutoSetPassword(ctx context.Context, td *onboardToolDeps, g
 		return false, "未识别到标准首次设密密码字段（已安全降级为手动设密引导）"
 	}
 
-	// Fetch fresh token if available (single read-only helper call)
-	freshToken, _, tokErr := cudyHTTPPostEmpty(ctx, client, baseURL+cudyLuciGetTokenPath, "")
-	if tokErr != nil || strings.TrimSpace(freshToken) == "" {
-		freshToken = form.value("token")
+	hasTokenField := form.hasField("token")
+	saltVal := strings.TrimSpace(form.value("salt"))
+
+	// Fetch fresh token if available (same as sysauth.js; strictly require HTTP 200 + valid hex token format; never adopt 403 HTML!)
+	// Only populate/use token when the form actually declares <input name="token"> (Cudy 2.5.19 defpasswd=='1' omits it).
+	freshTokenRaw, tokStatus, tokErr := cudyHTTPPostEmpty(ctx, client, baseURL+cudyLuciGetTokenPath, "")
+	freshToken := ""
+	if hasTokenField {
+		freshToken = strings.TrimSpace(form.value("token"))
+		if tokErr == nil && tokStatus == http.StatusOK && isValidCudyToken(freshTokenRaw) {
+			freshToken = strings.TrimSpace(freshTokenRaw)
+		}
 	}
-	freshToken = strings.TrimSpace(freshToken)
+
+	// Exact Cudy sysauth.js L22-29 password hashing rule:
+	//   - If input[name='salt'] exists and non-empty: sha256(pw + salt)
+	//   - ONLY if input[name='token'] ALSO exists in the form (and non-empty): sha256(sha256(pw + salt) + token)
+	//   - Otherwise (no salt): plaintext pw
+	submittedPw := pw
+	if saltVal != "" {
+		submittedPw = sha256HexLower(pw + saltVal)
+		if hasTokenField && freshToken != "" {
+			submittedPw = sha256HexLower(submittedPw + freshToken)
+		}
+	}
 
 	formVals := url.Values{}
 	for _, f := range form.Fields {
-		if f.Name == "" || f.Type == "file" || f.Type == "submit" || f.Type == "button" {
+		if f.Name == "" || f.Disabled || f.Type == "file" || f.Type == "submit" || f.Type == "button" {
+			continue
+		}
+		if (f.Type == "checkbox" || f.Type == "radio") && !f.Checked {
 			continue
 		}
 		formVals.Set(f.Name, f.Value)
@@ -1107,20 +1152,23 @@ func tryCudyFirstBootAutoSetPassword(ctx context.Context, td *onboardToolDeps, g
 	if csrfVal := form.value("_csrf"); csrfVal != "" {
 		formVals.Set("_csrf", csrfVal)
 	}
-	if freshToken != "" {
+	if hasTokenField && freshToken != "" {
 		formVals.Set("token", freshToken)
+	}
+	if saltVal != "" {
+		formVals.Set("salt", saltVal)
 	}
 	formVals.Set("zonename", "Asia/Shanghai")
 	formVals.Set("timeclock", strconv.FormatInt(time.Now().Unix(), 10))
-	if formVals.Get("luci_language") == "" {
+	if form.hasField("luci_language") && formVals.Get("luci_language") == "" {
 		formVals.Set("luci_language", "auto")
 	}
 	if formVals.Get("luci_username") == "" {
 		formVals.Set("luci_username", "admin")
 	}
-	formVals.Set(primaryPwField, pw)
+	formVals.Set(primaryPwField, submittedPw)
 	if confirmPwField != "" {
-		formVals.Set(confirmPwField, pw)
+		formVals.Set(confirmPwField, submittedPw)
 	}
 
 	// Step 3: Strictly single-shot POST — NEVER retry
@@ -1129,6 +1177,8 @@ func tryCudyFirstBootAutoSetPassword(ctx context.Context, td *onboardToolDeps, g
 		return false, err.Error()
 	}
 	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.Header.Set("Origin", baseURL)
+	postReq.Header.Set("Referer", pageURL)
 	postResp, err := client.Do(postReq)
 	if err != nil {
 		return false, fmt.Sprintf("提交首次设密表单失败: %v", err)
@@ -1138,6 +1188,14 @@ func tryCudyFirstBootAutoSetPassword(ctx context.Context, td *onboardToolDeps, g
 	postBody := string(postRaw)
 
 	if postResp.StatusCode == http.StatusForbidden || postResp.StatusCode == http.StatusUnauthorized || cudyIsLockedOut(postBody) {
+		errSummary := detectCudyFormError(postBody)
+		if errSummary == "" {
+			errSummary = cudyResponseSnippet(postBody, 120)
+		}
+		errSummary = redactWizardSecrets(errSummary, pw)
+		if errSummary != "" {
+			return false, fmt.Sprintf("首次设密表单被原厂页面拒绝（HTTP %d：%s）", postResp.StatusCode, errSummary)
+		}
 		return false, fmt.Sprintf("首次设密表单被原厂页面拒绝（HTTP %d）", postResp.StatusCode)
 	}
 
@@ -1323,13 +1381,26 @@ func resolveSameOriginURL(base *url.URL, rawAction, fallbackPath string) (string
 var (
 	cudyHWRegex          = regexp.MustCompile(`(?i)\bHW:\s*([A-Z0-9][A-Z0-9 ._-]{1,32})`)
 	cudyFWRegex          = regexp.MustCompile(`(?i)\bFW:\s*([0-9A-Za-z._-]{2,64})`)
+	cudyTokenFormatRe    = regexp.MustCompile(`^[0-9a-fA-F]{16,64}$`)
 	cudyUpgradeHWBlockRe = regexp.MustCompile(`(?is)id\s*=\s*["']cbi-upgrade-1-hardware["'].*?<p[^>]*>([^<]+)</p>`)
 	htmlFormTagRe        = regexp.MustCompile(`(?is)<form\b([^>]*)>(.*?)</form>`)
-	htmlInputTagRe       = regexp.MustCompile(`(?is)<(input|button|select)\b([^>]*)>`)
+	htmlSelectBlockRe    = regexp.MustCompile(`(?is)<select\b([^>]*)>(.*?)</select>`)
+	htmlOptionTagRe      = regexp.MustCompile(`(?is)<option\b([^>]*)>(.*?)</option>`)
+	htmlInputTagRe       = regexp.MustCompile(`(?is)<(input|button)\b([^>]*)>`)
 	htmlAttrRe           = regexp.MustCompile(`(?is)([a-zA-Z0-9_.:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+)))?`)
 	cudyDangerOpenTagRe  = regexp.MustCompile(`(?is)<(p|div|span)\b([^>]*)>`)
 	htmlTagStripRe       = regexp.MustCompile(`(?is)<[^>]+>`)
 )
+
+// isValidCudyToken verifies that a get_token response is a clean 16..64-char hex token
+// (never an HTML error page, 403 body, or whitespace-polluted payload).
+func isValidCudyToken(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "<> \t\r\n") {
+		return false
+	}
+	return cudyTokenFormatRe.MatchString(s)
+}
 
 func extractCudyHardwareAndFW(pageHTML string) (hw string, fw string) {
 	if m := cudyHWRegex.FindStringSubmatch(pageHTML); len(m) >= 2 {
@@ -1399,12 +1470,22 @@ type parsedHTMLForm struct {
 }
 
 func (f parsedHTMLForm) value(name string) string {
+	val := ""
 	for _, item := range f.Fields {
-		if item.Name == name {
-			return item.Value
+		if !item.Disabled && item.Name == name {
+			val = item.Value
 		}
 	}
-	return ""
+	return val
+}
+
+func (f parsedHTMLForm) hasField(name string) bool {
+	for _, item := range f.Fields {
+		if !item.Disabled && item.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func parseHTMLAttrs(raw string) map[string]string {
@@ -1425,17 +1506,8 @@ func parseHTMLAttrs(raw string) map[string]string {
 	return attrs
 }
 
-func parseHTMLForm(pageHTML, defaultAction string) parsedHTMLForm {
-	res := parsedHTMLForm{Action: defaultAction}
-	body := pageHTML
-	if m := htmlFormTagRe.FindStringSubmatch(pageHTML); len(m) >= 3 {
-		formAttrs := parseHTMLAttrs(m[1])
-		if act := strings.TrimSpace(formAttrs["action"]); act != "" {
-			res.Action = act
-		}
-		body = m[2]
-	}
-
+func parseHTMLFormFields(body string) []parsedFormField {
+	var fields []parsedFormField
 	for _, m := range htmlInputTagRe.FindAllStringSubmatch(body, -1) {
 		tag := strings.ToLower(m[1])
 		attrs := parseHTMLAttrs(m[2])
@@ -1448,7 +1520,7 @@ func parseHTMLForm(pageHTML, defaultAction string) parsedHTMLForm {
 		if tag == "input" && typ == "" {
 			typ = "text"
 		}
-		res.Fields = append(res.Fields, parsedFormField{
+		fields = append(fields, parsedFormField{
 			Tag:      tag,
 			Type:     typ,
 			ID:       strings.TrimSpace(attrs["id"]),
@@ -1458,7 +1530,102 @@ func parseHTMLForm(pageHTML, defaultAction string) parsedHTMLForm {
 			Disabled: hasDisabled,
 		})
 	}
-	return res
+	for _, sm := range htmlSelectBlockRe.FindAllStringSubmatch(body, -1) {
+		attrs := parseHTMLAttrs(sm[1])
+		_, hasDisabled := attrs["disabled"]
+		selectedVal := ""
+		firstEnabledVal := ""
+		hasFirstEnabled := false
+		hasSelected := false
+		for _, om := range htmlOptionTagRe.FindAllStringSubmatch(sm[2], -1) {
+			oAttrs := parseHTMLAttrs(om[1])
+			if _, optDisabled := oAttrs["disabled"]; optDisabled {
+				continue
+			}
+			val, hasValAttr := oAttrs["value"]
+			if !hasValAttr {
+				val = strings.TrimSpace(html.UnescapeString(htmlTagStripRe.ReplaceAllString(om[2], "")))
+			}
+			if !hasFirstEnabled {
+				firstEnabledVal = val
+				hasFirstEnabled = true
+			}
+			if _, isSel := oAttrs["selected"]; isSel && !hasSelected {
+				selectedVal = val
+				hasSelected = true
+			}
+		}
+		if !hasSelected {
+			selectedVal = firstEnabledVal
+		}
+		fields = append(fields, parsedFormField{
+			Tag:      "select",
+			Type:     "select",
+			ID:       strings.TrimSpace(attrs["id"]),
+			Name:     strings.TrimSpace(attrs["name"]),
+			Value:    selectedVal,
+			Disabled: hasDisabled,
+		})
+	}
+	return fields
+}
+
+func scoreParsedHTMLForm(f parsedHTMLForm, defaultAction string) int {
+	score := 0
+	for _, field := range f.Fields {
+		if field.Disabled {
+			continue
+		}
+		lowName := strings.ToLower(field.Name)
+		lowID := strings.ToLower(field.ID)
+		if field.Type == "password" || strings.Contains(lowName, "password") || strings.Contains(lowID, "password") {
+			score += 100
+		}
+		if field.Type == "file" || strings.Contains(lowName, "upgrade") {
+			score += 50
+		}
+		if lowName == "_csrf" || lowName == "token" || lowName == "cbi.submit" {
+			score += 15
+		}
+	}
+	act := strings.TrimSpace(f.Action)
+	def := strings.TrimSpace(defaultAction)
+	if act != "" && def != "" {
+		if strings.EqualFold(act, def) {
+			score += 30
+		} else if strings.Contains(strings.ToLower(act), strings.ToLower(def)) {
+			score += 15
+		}
+	}
+	return score
+}
+
+func parseHTMLForm(pageHTML, defaultAction string) parsedHTMLForm {
+	allForms := htmlFormTagRe.FindAllStringSubmatch(pageHTML, -1)
+	if len(allForms) == 0 {
+		return parsedHTMLForm{
+			Action: defaultAction,
+			Fields: parseHTMLFormFields(pageHTML),
+		}
+	}
+	best := parsedHTMLForm{Action: defaultAction}
+	bestScore := -1
+	for _, m := range allForms {
+		formAttrs := parseHTMLAttrs(m[1])
+		cand := parsedHTMLForm{
+			Action: defaultAction,
+			Fields: parseHTMLFormFields(m[2]),
+		}
+		if act := strings.TrimSpace(formAttrs["action"]); act != "" {
+			cand.Action = act
+		}
+		sc := scoreParsedHTMLForm(cand, defaultAction)
+		if sc > bestScore {
+			bestScore = sc
+			best = cand
+		}
+	}
+	return best
 }
 
 func cudyResponseSnippet(raw string, maxRunes int) string {

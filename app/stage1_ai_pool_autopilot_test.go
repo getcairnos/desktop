@@ -318,7 +318,7 @@ func TestStage1WebPanelEndpointsAndUI(t *testing.T) {
 	resp.Body.Close()
 	html := string(body)
 	for _, must := range []string{
-		`<title>AI 电脑助手</title>`,
+		`<title>成蹊 CairnOS · AI 电脑助手</title>`,
 		`id="popoverTopbar"`,
 		`id="popoverAutopilotCard"`,
 		`id="btnAutopilotDiagnose"`,

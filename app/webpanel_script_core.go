@@ -74,6 +74,8 @@ const panelScriptHTML = `<script>
     onboardBusy: false,
     onboardLastFetchMs: 0,
     onboardManualOpen: false,
+    onboardDoneHold: false,
+    onboardOpenedFromBeginnerWizard: false,
     existingLinesSnap: null,
     existingLinesLastFetchMs: 0
   };
@@ -335,6 +337,44 @@ const panelScriptHTML = `<script>
     }
   }
 
+  async function openRouterAdminWithHash(targetHash) {
+    var hash = String(targetHash || '#aiservice/models').trim();
+    if (hash && hash.charAt(0) !== '#') hash = '#' + hash;
+    try {
+      var res = await apiJSON('/api/router/open-admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hash: hash })
+      });
+      if (res.ok && res.data && res.data.ok) {
+        return true;
+      }
+      if (res.data && res.data.code === 'FORBIDDEN_READONLY') {
+        notifyExternalBrowserFallback(res.data.error || '当前为只读成员权限，无法打开路由器管理后台');
+        return false;
+      }
+      var fallbackBase = (typeof resolveRouterAdminURL === 'function') ? resolveRouterAdminURL() : '';
+      if (fallbackBase) {
+        return await openExternalURLInDefaultBrowser(fallbackBase.replace(/#.*$/, '') + hash);
+      }
+      notifyExternalBrowserFallback((res.data && res.data.error) || '无法打开路由器管理后台，请确认路由器已连接');
+      return false;
+    } catch (e) {
+      notifyExternalBrowserFallback('打开路由器后台失败：' + e.message);
+      return false;
+    }
+  }
+
+  document.addEventListener('click', function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-open-router-hash]') : null;
+    if (!btn || btn.disabled) return;
+    var hash = btn.getAttribute('data-open-router-hash') || '#aiservice/models';
+    btn.disabled = true;
+    openRouterAdminWithHash(hash).finally(function () {
+      btn.disabled = false;
+    });
+  });
+
   function handleSafeJump(url) {
     if (!url) return;
     if (url.charAt(0) === '#') {
@@ -377,10 +417,25 @@ const panelScriptHTML = `<script>
     }
   });
 
+  var localStatusHintTimer = null;
   function setHint(el, text, cls) {
     if (!el) return;
+    if (el.id === 'localStatusHint' && localStatusHintTimer) {
+      clearTimeout(localStatusHintTimer);
+      localStatusHintTimer = null;
+    }
     el.textContent = text || '';
     el.className = 'msg-hint' + (cls ? ' ' + cls : '');
+    if (el.id === 'localStatusHint' && text && cls === 'ok') {
+      localStatusHintTimer = setTimeout(function () {
+        localStatusHintTimer = null;
+        var cur = $('localStatusHint');
+        if (cur && cur.className.indexOf('ok') >= 0) {
+          cur.textContent = '';
+          cur.className = 'msg-hint';
+        }
+      }, 6000);
+    }
   }
 
   function setPill(el, text, cls) {
@@ -619,8 +674,60 @@ const panelScriptHTML = `<script>
     }
   }
 
+  var initialBackendVersionSig = '';
+  var backendVersionReloadPending = false;
+  var panelRefreshTimer = null;
+  var panelLifecycleES = null;
+  var panelShutdownHandled = false;
+
+  function handleBackendShutdown() {
+    if (panelShutdownHandled) return;
+    panelShutdownHandled = true;
+    if (panelRefreshTimer) {
+      try { clearInterval(panelRefreshTimer); } catch (_) {}
+      panelRefreshTimer = null;
+    }
+    if (panelLifecycleES) {
+      try { panelLifecycleES.close(); } catch (_) {}
+      panelLifecycleES = null;
+    }
+    try { window.close(); } catch (_) {}
+  }
+
+  function hasActiveLongRunningTask() {
+    if (typeof isOnboardWizardActive === 'function' && isOnboardWizardActive()) return true;
+    if (typeof isTFTPRecoveryActive === 'function' && isTFTPRecoveryActive()) return true;
+    if (typeof vpsOnboardState !== 'undefined' && vpsOnboardState === 'running') return true;
+    if (typeof bwState !== 'undefined' && bwState && (bwState.flashPollTimer || bwState.vpsPollTimer)) return true;
+    if (typeof computeVPSPollTimer !== 'undefined' && computeVPSPollTimer) return true;
+    if (typeof computeVPSAuthLastData !== 'undefined' && computeVPSAuthLastData && typeof isComputeVPSAuthActiveState === 'function' && isComputeVPSAuthActiveState(String(computeVPSAuthLastData.state || ''))) return true;
+    if (typeof computeVPSAuthPollTimer !== 'undefined' && computeVPSAuthPollTimer) return true;
+    if (state.onboardBusy) return true;
+    return false;
+  }
+
+  function checkBackendVersionAutoReload(snap) {
+    if (!snap) return;
+    var sig = String(snap.version_display || snap.version || '').trim();
+    if (!sig) return;
+    if (!initialBackendVersionSig) {
+      initialBackendVersionSig = sig;
+      return;
+    }
+    if (sig !== initialBackendVersionSig && !backendVersionReloadPending) {
+      if (hasActiveLongRunningTask()) return;
+      backendVersionReloadPending = true;
+      window.location.reload();
+    }
+  }
+
   function renderStatus(snap) {
     if (!snap) return;
+    if (snap.shutting_down) {
+      handleBackendShutdown();
+      return;
+    }
+    checkBackendVersionAutoReload(snap);
     state.statusSnap = snap;
     var verEl = $('helperVersionPill');
     if (verEl) verEl.textContent = snap.version_display || snap.version || 'v1.0.0';
@@ -1006,6 +1113,7 @@ const panelScriptHTML = `<script>
       if (cntPill) setPill(cntPill, '0 项', '');
       setHint($('antiRiskHint'), '', '');
       if (state.riskDrawerOpen) closeRiskDrawer();
+      renderDualNicDnsBanner((state.repairSnap && state.repairSnap.conflicts) ? state.repairSnap.conflicts.dual_nic_dns : null);
       return;
     }
     var hasCritical = alerts.some(function (a) { return a && a.severity === 'critical'; });
@@ -1073,6 +1181,7 @@ const panelScriptHTML = `<script>
         + '<div class="anti-risk-actions">' + btns.join('') + '</div>'
         + '</div>';
     }).join('');
+    renderDualNicDnsBanner((state.repairSnap && state.repairSnap.conflicts) ? state.repairSnap.conflicts.dual_nic_dns : null);
   }
 
   function renderRepairBackupSettings(rep) {
@@ -1261,12 +1370,30 @@ const panelScriptHTML = `<script>
     renderLocalPillActionBar();
   }
 
+  function antiRiskBannerCoversLocalDnsConflict() {
+    var topBanner = $('popoverAntiRiskCard');
+    if (!topBanner || topBanner.classList.contains('hidden')) return false;
+    var alerts = (state.antiRiskSnap && Array.isArray(state.antiRiskSnap.alerts)) ? state.antiRiskSnap.alerts : [];
+    return alerts.some(function (a) {
+      if (!a) return false;
+      var id = String(a.id || '');
+      return id === 'local:dns_hosts' || id.indexOf('local:dns') === 0;
+    });
+  }
+
   function renderDualNicDnsBanner(dualDNS) {
     var banner = $('dualNicDnsBanner');
     var textEl = $('dualNicDnsBannerText');
     var btnsEl = $('dualNicDnsBannerBtns');
     if (!banner || !textEl || !btnsEl) return;
     if (!dualDNS || (!dualDNS.has_conflict && !dualDNS.has_snapshot)) {
+      banner.className = 'repair-bar hidden';
+      textEl.textContent = '';
+      btnsEl.innerHTML = '';
+      return;
+    }
+    // 概览页一屏最多保留 1 条黄色 DNS 冲突告警条：顶部防风控提醒横幅已展示本机 DNS 冲突时，隐藏卡内重复黄条（保留「本机 DNS」胶囊点击直达修复）
+    if (dualDNS.has_conflict && antiRiskBannerCoversLocalDnsConflict()) {
       banner.className = 'repair-bar hidden';
       textEl.textContent = '';
       btnsEl.innerHTML = '';
@@ -5019,7 +5146,7 @@ const panelScriptHTML = `<script>
     } else if (meta.isRateOrModelErr) {
       var isAdmin = Boolean(state.paired && state.canWrite && state.role !== 'member');
       if (isAdmin) {
-        actionHTML = '<div class="ai-error-actions"><button type="button" class="btn btn-xs btn-primary" data-ai-open-router-hash="#plugins/ai-service">前往路由器切换模型 / 查算力源 ↗</button></div>';
+        actionHTML = '<div class="ai-error-actions"><button type="button" class="btn btn-xs btn-primary" data-ai-open-router-hash="#aiservice/models">前往路由器切换模型 / 查算力源 ↗</button></div>';
       } else {
         actionHTML = '<div class="ai-error-readonly-tip">请联系管理员在路由器后台切换备用模型</div>';
       }
@@ -5679,7 +5806,7 @@ const panelScriptHTML = `<script>
       }
       var openRouterHashBtn = ev.target.closest('[data-ai-open-router-hash]');
       if (openRouterHashBtn) {
-        var targetHash = openRouterHashBtn.getAttribute('data-ai-open-router-hash') || '#plugins/ai-service';
+        var targetHash = openRouterHashBtn.getAttribute('data-ai-open-router-hash') || '#aiservice/models';
         openRouterHashBtn.disabled = true;
         try {
           var openRes = await apiJSON('/api/router/open-admin', {
@@ -5774,7 +5901,6 @@ const panelScriptHTML = `<script>
         var res = await apiJSON('/api/flush-dns', { method: 'POST' });
         if (res.ok) {
           setHint($('localStatusHint'), '已刷新本机 DNS 缓存', 'ok');
-          setTimeout(function () { setHint($('localStatusHint'), '', ''); }, 3000);
         } else {
           setHint($('localStatusHint'), (res.data && res.data.error) || '刷新 DNS 失败', 'err');
         }
@@ -7041,6 +7167,12 @@ const panelScriptHTML = `<script>
         var banner = $('dualNicDnsBanner');
         if (banner && !banner.classList.contains('hidden')) {
           spotlightElement(banner);
+        } else if (dualDNS && dualDNS.has_conflict) {
+          state.selectedStatusPill = 'dns';
+          renderLocalPillActionBar();
+          var targetEl = ($('localPillActionBar') && !$('localPillActionBar').classList.contains('hidden')) ? $('localPillActionBar') : $('popoverAntiRiskCard');
+          if (targetEl) spotlightElement(targetEl);
+          setHint($('intentResultHint'), '已定位到本机 DNS 冲突修复入口，点击「一键修复本机 DNS 冲突」即可处理。', 'warn');
         } else {
           setHint($('intentResultHint'), '已完成双网卡 DNS 体检：当前未检测到双网卡冲突（若网页仍打不开，可导出联合诊断包排查）。', 'ok');
         }
@@ -7771,8 +7903,7 @@ const panelScriptHTML = `<script>
     if (tftpBusy) return true;
     if (!tftpSnap) return false;
     var phase = String(tftpSnap.phase || 'idle');
-    var cdSec = Number(tftpSnap.flash_countdown_sec || 0);
-    return !!(tftpSnap.server_running || phase === 'transferring' || (phase === 'flashing_wait' && cdSec > 0));
+    return !!(tftpSnap.server_running || phase === 'transferring' || phase === 'flashing_wait');
   }
 
   function isOnboardWizardActive() {
@@ -7782,10 +7913,24 @@ const panelScriptHTML = `<script>
     return st === 'running' || st === 'need_first_boot_password' || st === 'need_cudy_password' || st === 'need_router_setup';
   }
 
+  function setWizardRescueToolsOpen(open) {
+    var drawer = $('wizardRescueToolsDrawer');
+    var btn = $('btnWizardRescueTools');
+    var isOpen = !!open;
+    if (drawer) drawer.classList.toggle('hidden', !isOpen);
+    if (btn) {
+      btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      btn.textContent = isOpen ? '收起工具 ▴' : '救砖工具 ▾';
+    }
+  }
+
   function shouldKeepOnboardQuickStartOpen() {
     if (state.onboardManualOpen) return true;
+    if (state.onboardDoneHold) return true;
     var det = $('onboardTFTPRecoveryDetails');
     if (det && det.open) return true;
+    var offDet = $('onboardOfflineRescueDetails');
+    if (offDet && offDet.open) return true;
     if (isTFTPRecoveryActive()) return true;
     if (isOnboardWizardActive()) return true;
     return false;
@@ -7795,6 +7940,14 @@ const panelScriptHTML = `<script>
     var card = $('onboardQuickStartCard');
     var rmCard = $('routerManageCard');
     var collapseBtn = $('btnOnboardQuickStartCollapse');
+    var returnBwBtn = $('btnOnboardReturnBeginnerWizard');
+    if (isTFTPRecoveryActive()) {
+      setWizardRescueToolsOpen(true);
+    }
+    if (returnBwBtn) {
+      var showReturnBw = !!(state.onboardOpenedFromBeginnerWizard && !isTFTPRecoveryActive() && !isOnboardWizardActive());
+      returnBwBtn.classList.toggle('hidden', !showReturnBw);
+    }
     if (rmCard) {
       rmCard.classList.toggle('hidden', !state.paired);
     }
@@ -7812,22 +7965,27 @@ const panelScriptHTML = `<script>
         collapseBtn.disabled = !canCollapse;
         collapseBtn.title = canCollapse
           ? '收起装机与救砖面板，返回已连接视图'
-          : 'TFTP 服务运行中、写入倒计时或自动装机进行中，暂不可收起';
+          : '本地刷机服务运行中、写入倒计时或自动装机进行中，暂不可收起';
       }
       if (!keepOpen) {
         stopOnboardWizardPoll();
-      } else if (!wizardSnap) {
+      } else if (!wizardSnap || (Date.now() - wizardLastSyncAt >= 2000 && !isOnboardWizardActive())) {
         refreshOnboardWizardStatus();
       }
+      if (typeof updateOverviewZeroLinesGuide === 'function') updateOverviewZeroLinesGuide();
       return;
     }
     if (collapseBtn) {
       collapseBtn.classList.add('hidden');
       collapseBtn.disabled = false;
     }
-    if (!card) return;
+    if (!card) {
+      if (typeof updateOverviewZeroLinesGuide === 'function') updateOverviewZeroLinesGuide();
+      return;
+    }
     card.classList.remove('hidden');
-    if (!wizardSnap) {
+    if (typeof updateOverviewZeroLinesGuide === 'function') updateOverviewZeroLinesGuide();
+    if (!wizardSnap || (Date.now() - wizardLastSyncAt >= 2000 && !isOnboardWizardActive())) {
       refreshOnboardWizardStatus();
     }
   }
@@ -7836,6 +7994,7 @@ const panelScriptHTML = `<script>
     opts = opts || {};
     var expandTFTP = !!opts.expandTFTP;
     var dismissWizard = opts.dismissBeginnerWizard !== false;
+    state.onboardOpenedFromBeginnerWizard = (opts.fromBeginnerWizard === true);
     if (dismissWizard && typeof bwState !== 'undefined' && typeof bwApplyVisibility === 'function') {
       bwState.dismissed = true;
       bwState.manualOpen = false;
@@ -7850,6 +8009,7 @@ const panelScriptHTML = `<script>
       card.classList.remove('hidden');
     }
     if (expandTFTP) {
+      setWizardRescueToolsOpen(true);
       var det = $('onboardTFTPRecoveryDetails');
       if (det) {
         det.open = true;
@@ -7868,14 +8028,45 @@ const panelScriptHTML = `<script>
     }
   }
 
+  if ($('btnWizardRescueTools')) {
+    $('btnWizardRescueTools').addEventListener('click', function () {
+      var drawer = $('wizardRescueToolsDrawer');
+      var nextOpen = drawer ? drawer.classList.contains('hidden') : true;
+      setWizardRescueToolsOpen(nextOpen);
+    });
+  }
+
+  function closeWizardRescueToolsAndDetails() {
+    var det = $('onboardTFTPRecoveryDetails');
+    if (det) det.open = false;
+    var offDet = $('onboardOfflineRescueDetails');
+    if (offDet) offDet.open = false;
+    setWizardRescueToolsOpen(false);
+  }
+
+  if ($('btnOnboardReturnBeginnerWizard')) {
+    $('btnOnboardReturnBeginnerWizard').addEventListener('click', function () {
+      if (isTFTPRecoveryActive() || isOnboardWizardActive()) return;
+      state.onboardOpenedFromBeginnerWizard = false;
+      state.onboardDoneHold = false;
+      state.onboardManualOpen = false;
+      closeWizardRescueToolsAndDetails();
+      updateOnboardQuickStartVisibility();
+      if (typeof reopenBeginnerWizard === 'function') {
+        reopenBeginnerWizard();
+      }
+    });
+  }
+
   if ($('btnOnboardQuickStartCollapse')) {
     $('btnOnboardQuickStartCollapse').addEventListener('click', function () {
       if (isTFTPRecoveryActive() || isOnboardWizardActive()) {
         return;
       }
+      state.onboardOpenedFromBeginnerWizard = false;
+      state.onboardDoneHold = false;
       state.onboardManualOpen = false;
-      var det = $('onboardTFTPRecoveryDetails');
-      if (det) det.open = false;
+      closeWizardRescueToolsAndDetails();
       stopTFTPRecoveryPoll();
       stopOnboardWizardPoll();
       updateOnboardQuickStartVisibility();
@@ -7895,7 +8086,7 @@ const panelScriptHTML = `<script>
     }
     if (btnCache) btnCache.disabled = true;
     if (btnFlash) btnFlash.disabled = true;
-    setHint(hint, action === 'flash_now' ? '正在使用本机原厂密码校验并触发 0 弹窗过渡包刷写...' : '正在安全暂存到本机内存（零落盘）...', '');
+    setHint(hint, action === 'flash_now' ? '正在使用已暂存的路由器原厂密码校验并触发 0 弹窗过渡包刷写...' : '正在安全暂存到本机内存（零落盘）...', '');
     try {
       var res = await apiJSON('/api/onboard/cudy-flash', {
         method: 'POST',
@@ -7971,6 +8162,9 @@ const panelScriptHTML = `<script>
   var wizardPollTimer = null;
   var wizardBusy = false;
   var wizardLastDoneHandled = false;
+  var wizardLastSyncAt = 0;
+  var wizardStatusInFlight = false;
+  var wizardStatusPending = false;
 
   function stopOnboardWizardPoll() {
     if (wizardPollTimer) {
@@ -7998,8 +8192,18 @@ const panelScriptHTML = `<script>
 
   function renderOnboardWizard(data) {
     if (!data) return;
+    var prevWizardState = wizardSnap ? String(wizardSnap.state || 'idle') : 'idle';
     wizardSnap = data;
     var st = String(data.state || 'idle');
+    if ((prevWizardState === 'running' || prevWizardState === 'need_first_boot_password' || prevWizardState === 'need_cudy_password' || prevWizardState === 'need_router_setup') && st === 'done') {
+      state.onboardDoneHold = true;
+    } else if (st === 'error' || st === 'idle') {
+      state.onboardDoneHold = false;
+    }
+    if (((st === 'running' && prevWizardState !== 'running') || (st === 'done' && prevWizardState !== 'done')) && !isTFTPRecoveryActive()) {
+      closeWizardRescueToolsAndDetails();
+    }
+    if (typeof updateOverviewZeroLinesGuide === 'function') updateOverviewZeroLinesGuide();
     var step = Number(data.step || 0);
     var pct = Math.max(0, Math.min(100, Number(data.progress_pct || 0)));
     var pill = $('onboardWizardPill');
@@ -8021,6 +8225,15 @@ const panelScriptHTML = `<script>
     var logPre = $('wizardLogPre');
 
     var isPaused = (st === 'need_first_boot_password' || st === 'need_cudy_password' || st === 'need_router_setup');
+    var viewMode = (st === 'running') ? 'running' : (isPaused ? 'paused' : (st === 'done' ? 'done' : (st === 'error' ? 'error' : 'idle')));
+    var cardEl = $('onboardQuickStartCard');
+    if (cardEl) cardEl.setAttribute('data-wizard-view', viewMode);
+    var subtitleEl = $('wizardSubtitle');
+    if (subtitleEl) subtitleEl.classList.toggle('hidden', viewMode !== 'idle');
+    var progressBoxEl = $('wizardProgressBox');
+    if (progressBoxEl) progressBoxEl.classList.toggle('hidden', viewMode === 'idle' || viewMode === 'done');
+    var fwTipEl = $('wizardFirewallTip');
+    if (fwTipEl) fwTipEl.classList.toggle('hidden', viewMode !== 'idle');
 
     if (pill) {
       if (st === 'running') setPill(pill, '自动装机中', 'primary');
@@ -8060,7 +8273,11 @@ const panelScriptHTML = `<script>
     }
 
     if (msgEl) {
-      msgEl.textContent = data.message || '用网线直连电脑网口与路由器 LAN 口，点击下方按钮即可全自动完成刷机与配对。';
+      var hideStatusMsg = (st === 'done' || isPaused);
+      msgEl.classList.toggle('hidden', hideStatusMsg);
+      if (!hideStatusMsg) {
+        msgEl.textContent = data.message || '用网线直连电脑网口与路由器 LAN 口，点击下方按钮即可全自动完成刷机与配对。';
+      }
     }
     if (errEl) {
       if (st === 'error' && data.error_detail) {
@@ -8102,9 +8319,16 @@ const panelScriptHTML = `<script>
     if (wifiPanel) {
       if (st === 'done') {
         var doneUrl = safeWizardRouterURL(data.router_url, data.gateway_ip ? ('http://' + data.gateway_ip) : 'http://192.168.123.1');
-        var doneText = '已成功刷入成蹊 CairnOS（管理地址 ' + doneUrl + '），默认 Wi-Fi：OpenWrt / OpenWrt-5G（12345678）。';
+        var defaultDoneText = '已成功刷入成蹊 CairnOS（管理地址 ' + doneUrl + '），默认 Wi-Fi：OpenWrt / OpenWrt-5G（12345678）。';
+        var doneText = (data.message && String(data.message).trim()) ? String(data.message).trim() : defaultDoneText;
         if ($('wizardWiFiInfoText')) $('wizardWiFiInfoText').textContent = doneText;
         wifiPanel.classList.remove('hidden');
+        if (data.passcode_saved && data.passcode_saved_path) {
+          renderSavedPasscodeBox('wizard', true, data.passcode_saved_path);
+        }
+        if (typeof refreshSavedRouterPasscodeMeta === 'function') {
+          refreshSavedRouterPasscodeMeta();
+        }
       } else {
         wifiPanel.classList.add('hidden');
       }
@@ -8142,6 +8366,10 @@ const panelScriptHTML = `<script>
     }
 
     var hideBottomPrimary = (st === 'need_first_boot_password' || st === 'need_router_setup');
+    var preEulaBox = $('wizardPreEulaBox');
+    if (preEulaBox) {
+      preEulaBox.classList.toggle('hidden', hideBottomPrimary || st === 'running' || st === 'done');
+    }
     if (btnPrimary) {
       btnPrimary.classList.toggle('hidden', hideBottomPrimary);
       btnPrimary.disabled = false;
@@ -8152,9 +8380,7 @@ const panelScriptHTML = `<script>
         btnPrimary.textContent = '继续自动装机';
         btnPrimary.classList.add('btn-primary');
       } else if (st === 'done') {
-        btnPrimary.textContent = '装机已完成';
-        btnPrimary.classList.add('btn-primary');
-        btnPrimary.disabled = true;
+        btnPrimary.textContent = '重新开始装机';
       } else {
         btnPrimary.textContent = '一键开始自动装机';
         btnPrimary.classList.add('btn-primary');
@@ -8187,8 +8413,8 @@ const panelScriptHTML = `<script>
       stopOnboardWizardPoll();
       if (st === 'done' && !wizardLastDoneHandled) {
         wizardLastDoneHandled = true;
-        if (typeof refreshStatus === 'function') {
-          setTimeout(function () { refreshStatus(); }, 600);
+        if (typeof refreshAll === 'function') {
+          setTimeout(function () { refreshAll(false); }, 600);
         }
       }
     }
@@ -8198,17 +8424,36 @@ const panelScriptHTML = `<script>
   }
 
   async function refreshOnboardWizardStatus() {
+    if (wizardStatusInFlight) {
+      wizardStatusPending = true;
+      return;
+    }
+    wizardStatusInFlight = true;
+    wizardStatusPending = false;
+    wizardLastSyncAt = Date.now();
     try {
       var res = await apiJSON('/api/onboard/wizard/status');
       if (res.ok && res.data && res.data.ok) {
         renderOnboardWizard(res.data);
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      wizardStatusInFlight = false;
+      if (wizardStatusPending) {
+        wizardStatusPending = false;
+        refreshOnboardWizardStatus();
+      }
+    }
   }
 
   async function startOnboardWizard(payload) {
     if (wizardBusy) return;
     wizardBusy = true;
+    state.onboardDoneHold = true;
+    if (!isTFTPRecoveryActive()) {
+      closeWizardRescueToolsAndDetails();
+    }
+    if (typeof updateOverviewZeroLinesGuide === 'function') updateOverviewZeroLinesGuide();
     try {
       var res = await apiJSON('/api/onboard/wizard/start', {
         method: 'POST',
@@ -8220,6 +8465,10 @@ const panelScriptHTML = `<script>
         setHint($('wizardCudyPwHint'), '', '');
         setHint($('wizardRouterSetupHint'), '', '');
       } else {
+        var snapState = wizardSnap ? String(wizardSnap.state || 'idle') : 'idle';
+        if (snapState !== 'running' && snapState !== 'need_first_boot_password' && snapState !== 'need_cudy_password' && snapState !== 'need_router_setup' && snapState !== 'done') {
+          state.onboardDoneHold = false;
+        }
         var errText = (res.data && res.data.error) || '启动自动装机失败，请稍后重试';
         if (payload && payload.cudy_password) {
           setHint($('wizardCudyPwHint'), errText, 'err');
@@ -8231,6 +8480,10 @@ const panelScriptHTML = `<script>
         }
       }
     } catch (e) {
+      var catchSnapState = wizardSnap ? String(wizardSnap.state || 'idle') : 'idle';
+      if (catchSnapState !== 'running' && catchSnapState !== 'need_first_boot_password' && catchSnapState !== 'need_cudy_password' && catchSnapState !== 'need_router_setup' && catchSnapState !== 'done') {
+        state.onboardDoneHold = false;
+      }
       if ($('wizardErrorDetail')) {
         $('wizardErrorDetail').textContent = '请求失败：' + e.message;
         $('wizardErrorDetail').classList.remove('hidden');
@@ -8244,6 +8497,7 @@ const panelScriptHTML = `<script>
   async function cancelOnboardWizard() {
     if (wizardBusy) return;
     wizardBusy = true;
+    state.onboardDoneHold = false;
     stopOnboardWizardPoll();
     try {
       var res = await apiJSON('/api/onboard/wizard/cancel', {
@@ -8261,15 +8515,218 @@ const panelScriptHTML = `<script>
     }
   }
 
+  function openComplianceNoticeModal() {
+    var dlg = $('complianceNoticeModal');
+    if (!dlg) return;
+    try {
+      if (typeof dlg.showModal === 'function') {
+        if (!dlg.open) dlg.showModal();
+      } else {
+        dlg.setAttribute('open', 'open');
+      }
+    } catch (_) {
+      dlg.setAttribute('open', 'open');
+    }
+  }
+
+  function closeComplianceNoticeModal() {
+    var dlg = $('complianceNoticeModal');
+    if (!dlg) return;
+    try {
+      if (typeof dlg.close === 'function' && dlg.open) {
+        dlg.close();
+      } else {
+        dlg.removeAttribute('open');
+      }
+    } catch (_) {
+      dlg.removeAttribute('open');
+    }
+  }
+
+  ['btnOpenComplianceNotice', 'btnOpenComplianceNoticeSetup'].forEach(function (btnId) {
+    var el = $(btnId);
+    if (el) {
+      el.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openComplianceNoticeModal();
+      });
+    }
+  });
+  if ($('btnCloseComplianceModal')) {
+    $('btnCloseComplianceModal').addEventListener('click', closeComplianceNoticeModal);
+  }
+  if ($('btnComplianceModalCancel')) {
+    $('btnComplianceModalCancel').addEventListener('click', closeComplianceNoticeModal);
+  }
+  if ($('btnComplianceModalAgree')) {
+    $('btnComplianceModalAgree').addEventListener('click', function () {
+      var preChk = $('chkWizardPreEula');
+      if (preChk) preChk.checked = true;
+      var setupChk = $('chkWizardRouterEula');
+      if (setupChk) setupChk.checked = true;
+      if ($('wizardErrorDetail')) {
+        $('wizardErrorDetail').textContent = '';
+        $('wizardErrorDetail').classList.add('hidden');
+      }
+      closeComplianceNoticeModal();
+    });
+  }
+  if ($('complianceNoticeModal')) {
+    $('complianceNoticeModal').addEventListener('click', function (ev) {
+      if (ev.target === this) {
+        closeComplianceNoticeModal();
+      }
+    });
+  }
+  if ($('chkWizardPreEula')) {
+    $('chkWizardPreEula').addEventListener('change', function () {
+      if (this.checked && $('wizardErrorDetail')) {
+        $('wizardErrorDetail').textContent = '';
+        $('wizardErrorDetail').classList.add('hidden');
+      }
+    });
+  }
+
   if ($('btnWizardPrimary')) {
     $('btnWizardPrimary').addEventListener('click', function () {
       if (wizardSnap && wizardSnap.state === 'running') {
         cancelOnboardWizard();
+      } else if (wizardSnap && wizardSnap.state === 'done') {
+        var preChkReset = $('chkWizardPreEula');
+        if (preChkReset) preChkReset.checked = false;
+        state.onboardManualOpen = true;
+        cancelOnboardWizard();
       } else {
-        startOnboardWizard({});
+        var preChk = $('chkWizardPreEula');
+        if (preChk && !preChk.checked) {
+          if ($('wizardErrorDetail')) {
+            $('wizardErrorDetail').textContent = '请先阅读并勾选同意《成蹊 CairnOS 使用须知与合规协议》后再开始自动装机';
+            $('wizardErrorDetail').classList.remove('hidden');
+          }
+          return;
+        }
+        startOnboardWizard({ accept_compliance: true, auto_setup_router: true });
       }
     });
   }
+
+  // --- Saved Router Admin Passcode (local 0600 store: view/hide & copy in Done card + Settings) ---
+  var savedPasscodeRevealed = { wizard: false, settings: false };
+
+  function formatShortPasscodePath(pathStr) {
+    var raw = String(pathStr || '').trim();
+    if (!raw) return '';
+    var sep = raw.indexOf('\\') >= 0 ? '\\' : '/';
+    var parts = raw.split(/[\\/]+/).filter(function (p) { return p.length > 0; });
+    if (parts.length <= 2) return raw;
+    return '…' + sep + parts[parts.length - 2] + sep + parts[parts.length - 1];
+  }
+
+  function renderSavedPasscodeBox(scope, saved, pathStr) {
+    var box = $(scope === 'wizard' ? 'wizardPasscodeSavedBox' : 'settingsPasscodeSavedBox');
+    var pathEl = $(scope === 'wizard' ? 'wizardPasscodeSavedPath' : 'settingsPasscodeSavedPath');
+    var valEl = $(scope === 'wizard' ? 'wizardPasscodeSavedVal' : 'settingsPasscodeSavedVal');
+    var toggleBtn = $(scope === 'wizard' ? 'btnWizardTogglePasscode' : 'btnSettingsTogglePasscode');
+    if (!box) return;
+    if (!saved) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    if (pathEl) {
+      var fullPath = String(pathStr || '').trim();
+      pathEl.title = fullPath || '已安全保存在本机用户数据目录';
+      pathEl.textContent = fullPath ? ('本地保存：' + formatShortPasscodePath(fullPath)) : '已安全保存在本机用户数据目录';
+    }
+    if (valEl && !savedPasscodeRevealed[scope]) {
+      valEl.classList.add('hidden');
+      valEl.textContent = '•••••••••••••••';
+    }
+    if (toggleBtn && !savedPasscodeRevealed[scope]) {
+      toggleBtn.textContent = '查看';
+    }
+  }
+
+  async function refreshSavedRouterPasscodeMeta() {
+    try {
+      var res = await apiJSON('/api/settings/router-passcode');
+      if (res.ok && res.data && res.data.ok) {
+        renderSavedPasscodeBox('settings', !!res.data.saved, res.data.path || '');
+        if (wizardSnap && wizardSnap.state === 'done' && res.data.saved) {
+          renderSavedPasscodeBox('wizard', true, res.data.path || '');
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function fetchSavedRouterPasscodePlain() {
+    var res = await apiJSON('/api/settings/router-passcode/reveal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    if (res.ok && res.data && res.data.ok && res.data.passcode) {
+      return String(res.data.passcode);
+    }
+    throw new Error((res.data && res.data.error) || '读取本地保存密码失败');
+  }
+
+  async function toggleSavedPasscode(scope) {
+    var valEl = $(scope === 'wizard' ? 'wizardPasscodeSavedVal' : 'settingsPasscodeSavedVal');
+    var toggleBtn = $(scope === 'wizard' ? 'btnWizardTogglePasscode' : 'btnSettingsTogglePasscode');
+    var hintEl = scope === 'wizard' ? $('wizardPasscodeSavedPath') : $('settingsHint');
+    if (savedPasscodeRevealed[scope]) {
+      savedPasscodeRevealed[scope] = false;
+      if (valEl) { valEl.classList.add('hidden'); valEl.textContent = '•••••••••••••••'; }
+      if (toggleBtn) toggleBtn.textContent = '查看';
+      return;
+    }
+    try {
+      var pw = await fetchSavedRouterPasscodePlain();
+      savedPasscodeRevealed[scope] = true;
+      if (valEl) { valEl.textContent = pw; valEl.classList.remove('hidden'); }
+      if (toggleBtn) toggleBtn.textContent = '隐藏';
+    } catch (e) {
+      if (scope === 'wizard' && hintEl) hintEl.textContent = e.message || '查看失败';
+      else if (hintEl) setHint(hintEl, e.message || '查看失败', 'err');
+    }
+  }
+
+  async function copySavedPasscode(scope) {
+    var copyBtn = $(scope === 'wizard' ? 'btnWizardCopyPasscode' : 'btnSettingsCopyPasscode');
+    var hintEl = scope === 'wizard' ? $('wizardPasscodeSavedPath') : $('settingsHint');
+    try {
+      var pw = await fetchSavedRouterPasscodePlain();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(pw);
+      } else {
+        var ta = document.createElement('textarea');
+        ta.value = pw;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      if (copyBtn) {
+        var orig = copyBtn.textContent;
+        copyBtn.textContent = '已复制 ✓';
+        setTimeout(function () { copyBtn.textContent = orig; }, 1600);
+      }
+      if (scope !== 'wizard' && hintEl) setHint(hintEl, '路由器管理密码已复制到剪贴板', 'ok');
+    } catch (e) {
+      if (scope === 'wizard' && hintEl) hintEl.textContent = e.message || '复制失败';
+      else if (hintEl) setHint(hintEl, e.message || '复制失败', 'err');
+    }
+  }
+
+  if ($('btnWizardTogglePasscode')) $('btnWizardTogglePasscode').addEventListener('click', function () { toggleSavedPasscode('wizard'); });
+  if ($('btnWizardCopyPasscode')) $('btnWizardCopyPasscode').addEventListener('click', function () { copySavedPasscode('wizard'); });
+  if ($('btnSettingsTogglePasscode')) $('btnSettingsTogglePasscode').addEventListener('click', function () { toggleSavedPasscode('settings'); });
+  if ($('btnSettingsCopyPasscode')) $('btnSettingsCopyPasscode').addEventListener('click', function () { copySavedPasscode('settings'); });
+  setTimeout(refreshSavedRouterPasscodeMeta, 500);
   if ($('btnWizardCancel')) {
     $('btnWizardCancel').addEventListener('click', function () {
       cancelOnboardWizard();
@@ -8321,7 +8778,7 @@ const panelScriptHTML = `<script>
       return;
     }
     if (eulaChk && !eulaChk.checked) {
-      setHint(hint, '请先勾选同意《用户服务协议》', 'err');
+      setHint(hint, '请先阅读并勾选同意《成蹊 CairnOS 使用须知与合规协议》', 'err');
       return;
     }
     if (btn) btn.disabled = true;
@@ -8431,11 +8888,51 @@ const panelScriptHTML = `<script>
     }, 1000);
   }
 
+  function updateTFTPManualStepButtons(data) {
+    var btn1 = $('btnTFTPPrepare');
+    var btn2 = $('btnTFTPNetPrep');
+    var btn3 = $('btnTFTPStart');
+    var btn4 = $('btnTFTPNetRestore');
+    if (!btn1 || !btn2 || !btn3 || !btn4) return;
+
+    var phase = String(data.phase || 'idle');
+    var fwDone = !!data.firmware_ready;
+    var netDone = !!(data.network_prepared || data.server_running || phase === 'transferring' || phase === 'flashing_wait' || phase === 'restored');
+    var tftpDone = !!(phase === 'flashing_wait' || phase === 'restored');
+    var restoreDone = !!(phase === 'restored' && data.stock_verified);
+
+    // Determine single next step (1..4, or 0 when all done / currently running TFTP)
+    var nextStep = 1;
+    if (!fwDone) nextStep = 1;
+    else if (!netDone) nextStep = 2;
+    else if (!tftpDone && !data.server_running && phase !== 'transferring') nextStep = 3;
+    else if (!restoreDone && (phase === 'flashing_wait' || phase === 'restored')) nextStep = 4;
+    else nextStep = 0;
+
+    function applyTriState(btn, label, isDone, isNext) {
+      btn.classList.remove('btn-primary', 'tftp-step-done');
+      if (isDone) {
+        btn.classList.add('tftp-step-done');
+        btn.textContent = '✓ ' + label;
+      } else if (isNext) {
+        btn.classList.add('btn-primary');
+        btn.textContent = label;
+      } else {
+        btn.textContent = label;
+      }
+    }
+    applyTriState(btn1, '1. 准备原厂固件', fwDone, nextStep === 1);
+    applyTriState(btn2, '2. 配网卡 (192.168.1.88)', netDone, nextStep === 2);
+    applyTriState(btn3, '3. 启动本地刷机服务', tftpDone, nextStep === 3);
+    applyTriState(btn4, '4. 恢复网络并验证原厂', restoreDone, nextStep === 4);
+  }
+
   function renderTFTPRecovery(data) {
     if (!data) return;
     tftpSnap = data;
     var pill = $('tftpRecoveryPill');
     var ethSel = $('tftpEthSelect');
+    var btnOneClick = $('btnTFTPOneClick');
     var btnStart = $('btnTFTPStart');
     var btnStop = $('btnTFTPStop');
     var progBox = $('tftpProgressBox');
@@ -8450,16 +8947,25 @@ const panelScriptHTML = `<script>
     var phase = String(data.phase || 'idle');
     var tel = data.telemetry || {};
     var running = !!data.server_running;
-    var cdSec = Number(data.flash_countdown_sec || 0);
+    var elapsedSec = Number(data.flash_elapsed_sec || 0);
 
     if (pill) {
       if (phase === 'transferring') setPill(pill, '传输中 ' + (tel.percent || 0) + '%', 'primary');
-      else if (phase === 'flashing_wait') setPill(pill, '写入中 ' + cdSec + 's', 'warn');
-      else if (phase === 'serving') setPill(pill, '监听 :69', 'primary');
+      else if (phase === 'flashing_wait') setPill(pill, '自动检测中 ' + elapsedSec + 's', 'warn');
+      else if (phase === 'serving') setPill(pill, '等待按 Reset', 'primary');
       else if (phase === 'restored' && data.stock_verified) setPill(pill, '原厂已就绪', 'ok');
       else if (phase === 'net_ready') setPill(pill, '网卡就绪', 'ok');
       else if (phase === 'firmware_ready') setPill(pill, '固件就绪', 'ok');
-      else setPill(pill, '免 tftpd64', '');
+      else setPill(pill, '免装额外工具', '');
+    }
+
+    if (btnOneClick) {
+      btnOneClick.disabled = !!(tftpBusy || running || phase === 'transferring' || phase === 'flashing_wait');
+      if (phase === 'serving') btnOneClick.textContent = '等待按 Reset';
+      else if (phase === 'transferring') btnOneClick.textContent = '传输中…';
+      else if (phase === 'flashing_wait') btnOneClick.textContent = '自动检测中';
+      else if (phase === 'restored' && data.stock_verified) btnOneClick.textContent = '重新刷回';
+      else btnOneClick.textContent = '一键启动刷回原厂';
     }
 
     if (ethSel && Array.isArray(data.ethernet_adapters)) {
@@ -8487,12 +8993,41 @@ const panelScriptHTML = `<script>
       btnStart.classList.toggle('hidden', running);
       btnStop.classList.toggle('hidden', !running);
     }
+    updateTFTPManualStepButtons(data);
 
+    var showProg = running || phase === 'serving' || phase === 'transferring' || phase === 'flashing_wait' || (phase === 'restored' && data.stock_verified) || Number(tel.transfers_completed || 0) > 0;
+    var tipsBox = $('tftpTipsBox');
+    if (tipsBox) {
+      tipsBox.classList.toggle('hidden', showProg);
+    }
+    var heroEl = $('tftpActionHero');
+    if (heroEl) {
+      heroEl.classList.remove('warn', 'ok');
+      if (showProg) {
+        if (phase === 'restored' && data.stock_verified) {
+          heroEl.classList.add('ok');
+          heroEl.textContent = '原厂后台已上线，可直接开始一键装机';
+        } else if (phase === 'flashing_wait' || Number(tel.transfers_completed || 0) > 0) {
+          heroEl.classList.add('warn');
+          heroEl.textContent = '传输完成，等待路由器重启并自动恢复网络';
+        } else if (phase === 'transferring') {
+          heroEl.textContent = '正在传输原厂固件，请勿断电';
+        } else {
+          heroEl.textContent = '现在给路由器断电 → 按住 Reset 键插电 5~8 秒松手';
+        }
+        heroEl.classList.remove('hidden');
+      } else {
+        heroEl.textContent = '';
+        heroEl.classList.add('hidden');
+      }
+    }
+    var mbSent = (Number(tel.bytes_sent || 0) / (1024 * 1024)).toFixed(1);
+    var mbTotal = (Number(tel.total_bytes || 0) / (1024 * 1024)).toFixed(1);
     if (progBox) {
-      var showProg = running || phase === 'transferring' || phase === 'flashing_wait' || Number(tel.transfers_completed || 0) > 0;
       progBox.classList.toggle('hidden', !showProg);
       if (showProg) {
         var pct = Math.max(0, Math.min(100, Number(tel.percent || 0)));
+        if (phase === 'flashing_wait' || (phase === 'restored' && data.stock_verified)) pct = 100;
         if (progPct) progPct.textContent = pct + '%';
         if (progTrack) progTrack.setAttribute('aria-valuenow', String(pct));
         if (progFill) {
@@ -8502,21 +9037,39 @@ const panelScriptHTML = `<script>
         }
         if (progLabel) {
           if (phase === 'transferring') {
-            var mbSent = (Number(tel.bytes_sent || 0) / (1024 * 1024)).toFixed(1);
-            var mbTotal = (Number(tel.total_bytes || 0) / (1024 * 1024)).toFixed(1);
-            progLabel.textContent = '传输中 (' + (tel.peer_ip || data.tftp_client_ip || '192.168.1.112') + ') · ' + mbSent + '/' + mbTotal + ' MB';
+            progLabel.textContent = '正在传输原厂固件';
+          } else if (phase === 'restored' && data.stock_verified) {
+            progLabel.textContent = '原厂后台已上线';
           } else if (phase === 'flashing_wait' || Number(tel.transfers_completed || 0) > 0) {
-            progLabel.textContent = '固件传输完成 (100%) · 已完成 ' + Number(tel.transfers_completed || 1) + ' 次传输';
+            progLabel.textContent = '固件传输完成 · 自动恢复网络中';
           } else {
-            progLabel.textContent = '正在监听 UDP :69，等待路由器 (' + (data.tftp_client_ip || '192.168.1.112') + ') 拉取 ' + (data.tftp_filename || 'recovery.bin') + '...';
+            progLabel.textContent = '等待路由器进入救砖模式';
           }
         }
       }
     }
 
+    var bannerShowsStockDetail = false;
     if (cdBanner) {
-      if (phase === 'flashing_wait' || data.red_led_reassurance) {
-        cdBanner.textContent = (cdSec > 0 ? ('写入倒计时：剩余 ' + cdSec + ' 秒 · ') : '') + (data.red_led_reassurance || '切勿断电！红灯常亮 = 原厂系统已正常启动。若刚才借用主路由/交换机 LAN 口保链，红灯常亮后请立即拔下连接主路由的网线（防 DHCP 冲突），改用电脑直连本机 LAN 口（WAN 口接宽带）再点第 4 步验证。');
+      cdBanner.classList.remove('ok');
+      if (phase === 'restored' && data.stock_verified) {
+        cdBanner.classList.add('ok');
+        cdBanner.textContent = data.stock_verify_detail || '刷回原厂成功！已自动检测到 Cudy 原厂管理后台（http://192.168.10.1）。';
+        cdBanner.classList.remove('hidden');
+        bannerShowsStockDetail = true;
+      } else if (phase === 'flashing_wait') {
+        if (data.auto_probe_timeout) {
+          cdBanner.textContent = data.message || ('路由器正在写入固件并重启，已自动检测 ' + elapsedSec + ' 秒仍未连通原厂后台，请检查网线直连 LAN 口或展开下方「手动单步」点击第 4 步。');
+          var manFold = $('tftpManualStepsDetails');
+          if (manFold) manFold.open = true;
+        } else if (data.auto_restoring) {
+          cdBanner.textContent = '传输 100% 完成！正在自动停止本地刷机服务并恢复有线网卡 DHCP…';
+        } else {
+          cdBanner.textContent = '已自动检测 ' + elapsedSec + ' 秒（通常 45~90 秒，切勿断电；若曾借用交换机/主路由请拔下连接主路由的网线）。';
+        }
+        cdBanner.classList.remove('hidden');
+      } else if (phase === 'transferring') {
+        cdBanner.textContent = '正在向路由器 (' + (tel.peer_ip || data.tftp_client_ip || '192.168.1.112') + ') 传输 recovery.bin（' + mbSent + '/' + mbTotal + ' MB），请勿拔网线。';
         cdBanner.classList.remove('hidden');
       } else {
         cdBanner.classList.add('hidden');
@@ -8533,11 +9086,30 @@ const panelScriptHTML = `<script>
     }
 
     if (hintEl) {
-      if (data.error) setHint(hintEl, data.error, 'err');
-      else if (data.message) setHint(hintEl, data.message, (phase === 'restored' && data.stock_verified) ? 'ok' : '');
+      var dupStockDetail = bannerShowsStockDetail;
+      if (data.error) {
+        setHint(hintEl, data.error, 'err');
+      } else if (dupStockDetail) {
+        setHint(hintEl, '', '');
+      } else if (showProg) {
+        setHint(hintEl, '', '');
+      } else if (data.message) {
+        setHint(hintEl, data.message, (phase === 'restored' && data.stock_verified) ? 'ok' : '');
+      } else {
+        setHint(hintEl, '', '');
+      }
     }
 
-    if (running || phase === 'transferring' || (phase === 'flashing_wait' && cdSec > 0)) {
+    if (phase === 'restored' && data.stock_verified) {
+      if ((wizardSnap && wizardSnap.state === 'done') || state.onboardDoneHold) {
+        state.onboardDoneHold = false;
+        if (typeof refreshOnboardWizardStatus === 'function') {
+          refreshOnboardWizardStatus();
+        }
+      }
+    }
+
+    if (running || phase === 'transferring' || phase === 'flashing_wait') {
       scheduleTFTPRecoveryPoll();
     } else {
       stopTFTPRecoveryPoll();
@@ -8559,6 +9131,14 @@ const panelScriptHTML = `<script>
   async function callTFTPAction(endpoint, payload, busyMsg) {
     if (tftpBusy) return;
     tftpBusy = true;
+    var isTFTPResetWizardAction = (
+      endpoint === '/api/onboard/tftp/one-click' ||
+      endpoint === '/api/onboard/tftp/start' ||
+      endpoint === '/api/onboard/tftp/net-restore'
+    );
+    if (isTFTPResetWizardAction && ((wizardSnap && wizardSnap.state === 'done') || state.onboardDoneHold)) {
+      state.onboardDoneHold = false;
+    }
     if (busyMsg) setHint($('tftpRecoveryHint'), busyMsg, '');
     try {
       var res = await apiJSON(endpoint, {
@@ -8570,6 +9150,11 @@ const panelScriptHTML = `<script>
         renderTFTPRecovery(res.data);
       } else if (!res.ok) {
         setHint($('tftpRecoveryHint'), '操作失败，请稍后重试', 'err');
+      }
+      if (isTFTPResetWizardAction && typeof refreshOnboardWizardStatus === 'function') {
+        if (!wizardSnap || wizardSnap.state !== 'running') {
+          refreshOnboardWizardStatus();
+        }
       }
     } catch (e) {
       setHint($('tftpRecoveryHint'), '请求失败：' + e.message, 'err');
@@ -8591,29 +9176,37 @@ const panelScriptHTML = `<script>
       }
     });
   }
+  if ($('btnTFTPOneClick')) {
+    $('btnTFTPOneClick').addEventListener('click', async function () {
+      var adapter = $('tftpEthSelect') ? String($('tftpEthSelect').value || '').trim() : '';
+      await callTFTPAction('/api/onboard/tftp/one-click', { model: 'cudy_tr3600_v1', adapter_name: adapter }, '正在一键准备原厂固件、配置网卡 192.168.1.88 并启动本地刷机服务…');
+      await refreshTFTPRecoveryStatus();
+    });
+  }
   if ($('btnTFTPPrepare')) {
     $('btnTFTPPrepare').addEventListener('click', function () {
       callTFTPAction('/api/onboard/tftp/prepare', { model: 'cudy_tr3600_v1' }, '正在下载并校验原厂恢复固件（SHA-256 强校验）...');
     });
   }
   if ($('btnTFTPNetPrep')) {
-    $('btnTFTPNetPrep').addEventListener('click', function () {
+    $('btnTFTPNetPrep').addEventListener('click', async function () {
       var adapter = $('tftpEthSelect') ? String($('tftpEthSelect').value || '').trim() : '';
       if (!adapter) {
         setHint($('tftpRecoveryHint'), '请先选择要配置的有线以太网网卡', 'err');
         return;
       }
-      callTFTPAction('/api/onboard/tftp/net-prep', { adapter_name: adapter }, '正在申请管理员权限配置 192.168.1.88/24（网关留空）并放行 UDP 69...');
+      await callTFTPAction('/api/onboard/tftp/net-prep', { adapter_name: adapter }, '正在申请管理员权限配置 192.168.1.88/24（网关留空）并放行 UDP 69...');
+      await refreshTFTPRecoveryStatus();
     });
   }
   if ($('btnTFTPStart')) {
     $('btnTFTPStart').addEventListener('click', function () {
-      callTFTPAction('/api/onboard/tftp/start', {}, '正在启动内置纯 Go TFTP 服务 (:69)...');
+      callTFTPAction('/api/onboard/tftp/start', {}, '正在启动本地刷机服务...');
     });
   }
   if ($('btnTFTPStop')) {
     $('btnTFTPStop').addEventListener('click', function () {
-      callTFTPAction('/api/onboard/tftp/stop', {}, '正在停止 TFTP 服务...');
+      callTFTPAction('/api/onboard/tftp/stop', {}, '正在停止本地刷机服务...');
     });
   }
   if ($('btnTFTPNetRestore')) {
@@ -8829,7 +9422,7 @@ const panelScriptHTML = `<script>
       if (res.ok && res.data && res.data.ok) {
         renderOfflineProbeResult(res.data);
         if (showFeedback) {
-          setHint($('offlineRescueHint'), '探测完成：' + (res.data.headline || ''), res.data.ready_for_workbuddy_handoff ? 'ok' : '');
+          setHint($('offlineRescueHint'), '', '');
         }
       } else if (showFeedback) {
         setHint($('offlineRescueHint'), (res.data && res.data.error) || '离线探测失败', 'err');
@@ -9022,7 +9615,7 @@ const panelScriptHTML = `<script>
       if (res.ok && res.data && res.data.ok) {
         renderAIEnvAudit(res.data);
         if (showFeedback) {
-          setHint($('aiEnvAuditHint'), res.data.summary || '扫描完成', res.data.clean ? 'ok' : 'warn');
+          setHint($('aiEnvAuditHint'), '', '');
         }
       } else if (showFeedback) {
         setHint($('aiEnvAuditHint'), (res.data && res.data.error) || '环境体检失败', 'err');
@@ -9113,6 +9706,7 @@ const panelScriptHTML = `<script>
     try {
       if (localStorage.getItem('cairn_offline_rescue_open') === '1') {
         $('onboardOfflineRescueDetails').open = true;
+        setWizardRescueToolsOpen(true);
       }
     } catch (_) {}
     $('onboardOfflineRescueDetails').addEventListener('toggle', function () {
@@ -9673,7 +10267,7 @@ const panelScriptHTML = `<script>
 
   // Local-only VPS credential snippet parser (pure JS regex, zero cloud upload).
   function parseVPSCredentialSnippet(rawText) {
-    var text = String(rawText || '').replace(/\r\n?/g, '\n').trim();
+    var text = stripZeroWidth(rawText || '').replace(/\r\n?/g, '\n').trim();
     if (!text) return null;
     var out = { host: '', port: '', username: '', password: '' };
 
@@ -9865,12 +10459,15 @@ const panelScriptHTML = `<script>
         lbl.className = 'vps-quick-nav-label';
         lbl.textContent = label;
         row.appendChild(lbl);
+        var pillsWrap = document.createElement('div');
+        pillsWrap.className = 'vps-quick-nav-pills';
         items.forEach(function (it) {
           var pill = document.createElement('button');
           pill.type = 'button';
           pill.className = 'vps-quick-pill';
           pill.setAttribute('data-vps-nav-id', it.id || '');
-          pill.textContent = it.short_name || it.query_hint || '';
+          var rawShort = String(it.short_name || it.query_hint || '').trim();
+          pill.textContent = (rawShort.toLowerCase() === 'google cloud') ? 'GCP' : rawShort;
           if (activeQuery && it.query_hint && activeQuery.indexOf(String(it.query_hint).toLowerCase()) !== -1) {
             pill.classList.add('active');
           }
@@ -9883,12 +10480,13 @@ const panelScriptHTML = `<script>
               query: it.query_hint || it.short_name || ''
             });
           });
-          row.appendChild(pill);
+          pillsWrap.appendChild(pill);
         });
+        row.appendChild(pillsWrap);
         navBox.appendChild(row);
       };
-      appendGroup('国内主流：', domItems);
-      appendGroup('国际主流：', glbItems);
+      appendGroup('国内主流', domItems);
+      appendGroup('国际主流', glbItems);
       navBox.classList.toggle('hidden', !domItems.length && !glbItems.length);
     }
 
@@ -9898,7 +10496,7 @@ const panelScriptHTML = `<script>
     if (!providers.length) {
       var emptyDiv = document.createElement('div');
       emptyDiv.className = 'vps-empty-hint';
-      emptyDiv.textContent = '在上方输入你常用的云服务商网址或名称（如 aliyun.com / cloud.tencent.com），即可获取系统镜像、端口放行与 60 秒一键接入适配方案。';
+      emptyDiv.textContent = '输入或点击上方云厂商，即可查看系统镜像、端口放行与 60 秒接入指引。';
       listEl.appendChild(emptyDiv);
       return;
     }
@@ -10526,17 +11124,43 @@ const panelScriptHTML = `<script>
     }, 1500);
   }
 
+  function stripZeroWidth(raw) {
+    return String(raw == null ? '' : raw).replace(/[\u200B-\u200D\uFEFF\u2060]/g, '');
+  }
+
+  function sanitizePasswordInput(el) {
+    if (!el || typeof el.value !== 'string') return '';
+    var raw = el.value;
+    var next = stripZeroWidth(raw).replace(/[\r\n]+/g, '').replace(/^[\s\t]+|[\s\t]+$/g, '');
+    if (next !== raw) {
+      el.value = next;
+    }
+    return next;
+  }
+
+  function bindPasswordSanitizer(id) {
+    var el = $(id);
+    if (!el) return;
+    var handler = function () { sanitizePasswordInput(el); };
+    el.addEventListener('blur', handler);
+    el.addEventListener('change', handler);
+    el.addEventListener('paste', function () {
+      setTimeout(handler, 0);
+    });
+  }
+
   function sanitizeNonPasswordInput(el, kind) {
     if (!el || typeof el.value !== 'string') return '';
     if (String(el.type || '').toLowerCase() === 'password') return el.value;
     var raw = el.value;
-    var next = raw;
+    var clean = stripZeroWidth(raw);
+    var next = clean;
     if (kind === 'host') {
-      next = raw.replace(/\s+/g, '');
+      next = clean.replace(/\s+/g, '');
     } else if (kind === 'port') {
-      next = raw.replace(/\D+/g, '');
+      next = clean.replace(/\D+/g, '').slice(0, 5);
     } else {
-      next = raw.trim();
+      next = clean.trim();
     }
     if (next !== raw) {
       el.value = next;
@@ -10550,12 +11174,18 @@ const panelScriptHTML = `<script>
     var handler = function () { sanitizeNonPasswordInput(el, kind); };
     el.addEventListener('blur', handler);
     el.addEventListener('change', handler);
+    el.addEventListener('paste', function () {
+      setTimeout(handler, 0);
+    });
   }
 
   bindInputSanitizer('vpsHostInput', 'host');
   bindInputSanitizer('wizVpsHostInput', 'host');
   bindInputSanitizer('vpsPortInput', 'port');
   bindInputSanitizer('wizVpsPortInput', 'port');
+  bindPasswordSanitizer('vpsPasswordInput');
+  bindPasswordSanitizer('wizVpsPasswordInput');
+  bindInputSanitizer('vpsPrivateKeyInput', 'trim');
   bindInputSanitizer('vpsUserInput', 'trim');
   bindInputSanitizer('wizVpsUserInput', 'trim');
   bindInputSanitizer('vpsSlotLabelInput', 'trim');
@@ -10695,19 +11325,23 @@ const panelScriptHTML = `<script>
     }
 
     if (progBox) {
-      var showProg = isRunning || vpsOnboardState === 'done' || vpsOnboardState === 'error';
-      progBox.classList.toggle('hidden', !showProg);
-      if (showProg) {
+      progBox.classList.toggle('hidden', !isRunning);
+      if (isRunning) {
         if (progStep) progStep.textContent = '步骤 ' + (data.step || 0) + '/' + (data.total_steps || 4) + ' · ' + (data.step_title || '');
         var pct = Math.max(0, Math.min(100, Number(data.progress_pct || 0)));
         if (progPct) progPct.textContent = pct + '%';
         if (progFill) progFill.style.width = pct + '%';
         if (progMsg) progMsg.textContent = data.message || '';
-        if (logsPre) {
-          var logs = Array.isArray(data.logs) ? data.logs : [];
-          logsPre.textContent = logs.length ? logs.join('\n') : '暂无日志';
-        }
       }
+    }
+    var logsDetails = $('vpsLogsDetails');
+    var logs = Array.isArray(data.logs) ? data.logs : [];
+    var showLogs = isRunning || vpsOnboardState === 'done' || vpsOnboardState === 'error';
+    if (logsDetails) {
+      logsDetails.classList.toggle('hidden', !showLogs);
+    }
+    if (logsPre && showLogs) {
+      logsPre.textContent = logs.length ? logs.join('\n') : '暂无日志';
     }
 
     if (errBox) {
@@ -10809,8 +11443,8 @@ const panelScriptHTML = `<script>
     var portRaw = sanitizeNonPasswordInput($('vpsPortInput'), 'port') || '22';
     var port = parseInt(portRaw, 10);
     var username = sanitizeNonPasswordInput($('vpsUserInput'), 'trim') || 'root';
-    var password = ($('vpsPasswordInput') && $('vpsPasswordInput').value) || '';
-    var privateKey = ($('vpsPrivateKeyInput') && $('vpsPrivateKeyInput').value || '').trim();
+    var password = sanitizePasswordInput($('vpsPasswordInput'));
+    var privateKey = sanitizeNonPasswordInput($('vpsPrivateKeyInput'), 'trim');
     var slotLabel = sanitizeNonPasswordInput($('vpsSlotLabelInput'), 'trim');
     var bindThis = !($('vpsBindDeviceCheck')) || !!$('vpsBindDeviceCheck').checked;
 
@@ -10986,7 +11620,7 @@ const panelScriptHTML = `<script>
           targetVault = crRes.data.vault || (snap && Array.isArray(snap.vaults) && snap.vaults[0]) || null;
         }
 
-        if (snap && !snap.ext_ready) {
+        if (snap && !snap.prepared_extension_ready && !snap.ext_ready) {
           btn.textContent = '正在准备 AI 浏览器插件…';
           try {
             var extRes = await apiJSON('/api/vaults/prepare-extension', {
@@ -11113,12 +11747,13 @@ const panelScriptHTML = `<script>
     }
     if (!snap) return;
     var tzReady = (snap.platform !== 'windows') || (!!snap.service_installed && !!snap.service_running);
-    var extReady = !!snap.ext_ready;
     var vaultReady = Array.isArray(snap.vaults) && snap.vaults.length > 0;
     var runningReady = Array.isArray(snap.running_vault_ids) && snap.running_vault_ids.length > 0;
+    var extInstalledInVault = vaultReady && snap.vaults.some(function (v) { return !!(v && v.extension_installed); });
+    var extReady = !!(snap.prepared_extension_ready || snap.ext_ready || extInstalledInVault || vaultReady || runningReady);
 
     bwSetSubstepState('tz', tzReady ? 'done' : 'pending', tzReady ? '已就绪' : '将自动注册');
-    bwSetSubstepState('ext', extReady ? 'done' : 'pending', extReady ? '已校验' : '将自动准备');
+    bwSetSubstepState('ext', extReady ? 'done' : 'pending', extReady ? '已就绪' : '将自动准备');
     bwSetSubstepState('vault', vaultReady ? 'done' : 'pending', vaultReady ? '已创建' : '将自动创建');
     bwSetSubstepState('launch', runningReady ? 'done' : 'pending', runningReady ? '运行中' : '点击启动');
     if (pill) {
@@ -11183,6 +11818,12 @@ const panelScriptHTML = `<script>
     var dot = $('bwConnDot');
     if (dot) {
       dot.className = 'brand-dot ' + (prog.paired ? 'online' : 'warn');
+    }
+
+    // Guard against hijacking the viewport or auto-advancing while auto-flash is running,
+    // holding the completion card, or polling from Step 1.
+    if (isOnboardWizardActive() || state.onboardDoneHold || Boolean(bwState.flashPollTimer)) {
+      return;
     }
 
     var shouldShow = false;
@@ -11339,7 +11980,7 @@ const panelScriptHTML = `<script>
         if (Array.isArray(list) && list.length > 0) {
           cairnRouter = list[0];
         } else if (discRes.data.router_ip) {
-          cairnRouter = { ip: discRes.data.router_ip, name: discRes.data.router_name || '成蹊路由器' };
+          cairnRouter = { ip: discRes.data.router_ip, name: discRes.data.router_name || 'AI 路由器' };
         }
       }
       var probeData = (probeRes && probeRes.ok && probeRes.data) ? probeRes.data : null;
@@ -11395,8 +12036,8 @@ const panelScriptHTML = `<script>
         if (pill) setPill(pill, '已发现', 'ok');
         if (titleEl) titleEl.textContent = bwState.discoveredRouter.model + ' · ' + cairnRouter.ip;
         if (subEl) subEl.textContent = cairnRouter.needs_onboarding
-          ? '检测到未初始化设密的成蹊路由器，请先完成路由器设密与配对。'
-          : '已发现局域网内的成蹊路由器，点击下方按钮即可一键安全配对。';
+          ? '检测到未初始化设密的 AI 路由器，请先完成路由器设密与配对。'
+          : '已发现局域网内的 AI 路由器，点击下方按钮即可一键安全配对。';
         if (cudyWrap) cudyWrap.classList.add('hidden');
         if (state.statusSnap && state.statusSnap.pairing && !state.paired && !cairnRouter.needs_onboarding) {
           setBwStep1PassPairVisible(true, cairnRouter.ip);
@@ -11434,7 +12075,7 @@ const panelScriptHTML = `<script>
         bwState.discoveredRouter = null;
         setBwStep1PassPairVisible(false, '');
         if (pill) setPill(pill, '未发现', 'warn');
-        if (titleEl) titleEl.textContent = '暂未在局域网发现成蹊路由器';
+        if (titleEl) titleEl.textContent = '暂未在局域网发现 AI 路由器';
         if (subEl) subEl.textContent = '请确认电脑已接入路由器 LAN 口或 Wi-Fi，或直接点击下方「新路由一键开箱刷机」。';
         if (cudyWrap) cudyWrap.classList.add('hidden');
         if (btn) btn.textContent = '重新扫描路由器';
@@ -11525,6 +12166,7 @@ const panelScriptHTML = `<script>
 
     if (!st) return;
     if (st.state === 'running') {
+      setHint($('bwStep2Hint'), '', '');
       if (progBox) progBox.classList.remove('hidden');
       if (errBox) errBox.classList.add('hidden');
       if (stepEl) stepEl.textContent = '步骤 ' + (st.step || 1) + '/' + (st.total_steps || 4) + ' · ' + (st.step_title || '部署中');
@@ -11555,6 +12197,7 @@ const panelScriptHTML = `<script>
       });
     } else if (st.state === 'error') {
       bwStopVpsPoll();
+      setHint($('bwStep2Hint'), '', '');
       if (progBox) progBox.classList.add('hidden');
       if (errBox) errBox.classList.remove('hidden');
       if (errMsg) errMsg.textContent = st.message || st.error_detail || '部署失败，请检查服务器信息后重试';
@@ -11571,7 +12214,7 @@ const panelScriptHTML = `<script>
   async function startWizVpsDeploy(forceReinstall) {
     bwState.lastVpsForceReinstall = !!forceReinstall;
     var host = sanitizeNonPasswordInput($('wizVpsHostInput'), 'host');
-    var password = ($('wizVpsPasswordInput') && $('wizVpsPasswordInput').value) || '';
+    var password = sanitizePasswordInput($('wizVpsPasswordInput'));
     var portRaw = sanitizeNonPasswordInput($('wizVpsPortInput'), 'port') || '22';
     var port = parseInt(portRaw, 10) || 22;
     var username = sanitizeNonPasswordInput($('wizVpsUserInput'), 'trim') || 'root';
@@ -11668,7 +12311,8 @@ const panelScriptHTML = `<script>
       }
 
       // Substep 2: Prepare & SHA-256 verify AI Browser Extension if not ready
-      if (snap && !snap.ext_ready) {
+      var step3ExtReady = !!(snap && (snap.prepared_extension_ready || snap.ext_ready));
+      if (snap && !step3ExtReady) {
         bwSetSubstepState('ext', 'running', '下载校验中…');
         if (btn) btn.textContent = '2/4 正在校验 AI 浏览器插件…';
         var extRes = await apiJSON('/api/vaults/prepare-extension', {
@@ -11685,9 +12329,9 @@ const panelScriptHTML = `<script>
           snap = extRes.data.status;
           renderAIVaultStatus(snap);
         }
-        bwSetSubstepState('ext', 'done', '已校验');
+        bwSetSubstepState('ext', 'done', '已就绪');
       } else {
-        bwSetSubstepState('ext', 'done', '已校验');
+        bwSetSubstepState('ext', 'done', '已就绪');
       }
 
       // Substep 3: Create isolated AI Safe Cabin + versioned desktop shortcut if not yet created
@@ -11772,7 +12416,10 @@ const panelScriptHTML = `<script>
     if (!card) return;
     var rep = state.existingLinesSnap;
     var hasZeroLines = !!(state.paired && rep && rep.ok && Array.isArray(rep.lines) && rep.lines.length === 0 && !rep.fixed_exit_ready);
-    card.classList.toggle('hidden', !hasZeroLines);
+    var wizardCard = $('onboardQuickStartCard');
+    var wizardCardVisible = !!(wizardCard && !wizardCard.classList.contains('hidden'));
+    var wizardInDoneHold = !!(state.onboardDoneHold || (wizardCardVisible && wizardSnap && String(wizardSnap.state || '') === 'done'));
+    card.classList.toggle('hidden', !hasZeroLines || wizardInDoneHold);
   }
 
   async function refreshOverviewZeroLinesGuide(force) {
@@ -11801,20 +12448,33 @@ const panelScriptHTML = `<script>
   }
   if ($('btnWizardDoneConnectVPS')) {
     $('btnWizardDoneConnectVPS').addEventListener('click', function () {
+      state.onboardOpenedFromBeginnerWizard = false;
+      state.onboardDoneHold = false;
       state.onboardManualOpen = false;
+      closeWizardRescueToolsAndDetails();
+      if (wizardSnap && wizardSnap.state === 'done') {
+        cancelOnboardWizard();
+      }
       updateOnboardQuickStartVisibility();
       openCloudHostWizardStep2();
     });
   }
   if ($('btnWizardDoneEnterMain')) {
     $('btnWizardDoneEnterMain').addEventListener('click', function () {
+      state.onboardOpenedFromBeginnerWizard = false;
+      state.onboardDoneHold = false;
       state.onboardManualOpen = false;
+      closeWizardRescueToolsAndDetails();
+      if (wizardSnap && wizardSnap.state === 'done') {
+        cancelOnboardWizard();
+      }
       updateOnboardQuickStartVisibility();
       setActiveTab('overview', false);
     });
   }
 
   function reopenBeginnerWizard() {
+    state.onboardDoneHold = false;
     bwState.dismissed = false;
     bwState.manualOpen = true;
     bwState.stepLockedByUser = false;
@@ -11860,6 +12520,7 @@ const panelScriptHTML = `<script>
           }
         }
         btn.disabled = true;
+        state.onboardDoneHold = true;
         setHint(hintEl, bwState.discoveredRouter.isOpenWrtTransit ? '正在继续刷入成蹊系统并自动配对…' : '正在启动原厂路由器一键刷入成蹊系统…', '');
         try {
           var startPayload = { model: bwState.discoveredRouter.model || 'cudy_tr3600_v1' };
@@ -11870,9 +12531,11 @@ const panelScriptHTML = `<script>
             body: JSON.stringify(startPayload)
           });
           if (!wRes.ok || !wRes.data) {
+            state.onboardDoneHold = false;
             setHint(hintEl, (wRes.data && wRes.data.error) || '启动自动刷机失败', 'err');
             return;
           }
+          setHint(hintEl, '', '');
           if ($('bwFlashProgressBox')) $('bwFlashProgressBox').classList.remove('hidden');
           if (bwState.flashPollTimer) clearInterval(bwState.flashPollTimer);
           bwState.flashPollTimer = setInterval(async function () {
@@ -11887,18 +12550,29 @@ const panelScriptHTML = `<script>
               if (fd.state === 'done') {
                 clearInterval(bwState.flashPollTimer);
                 bwState.flashPollTimer = null;
-                setHint(hintEl, '刷机并配对完成！正在进入第 2 步…', 'ok');
-                await refreshAll(true);
-                bwState.stepLockedByUser = false;
-                bwSetActiveStep(2, false);
-              } else if (fd.state === 'error') {
+                state.onboardDoneHold = true;
+                setHint(hintEl, '刷机并配对完成！已展示路由器管理密码与下一步引导。', 'ok');
+                renderOnboardWizard(fd);
+                openOnboardQuickStartPanel({ dismissBeginnerWizard: true });
+                await refreshAll(false);
+              } else if (fd.state === 'need_first_boot_password' || fd.state === 'need_cudy_password' || fd.state === 'need_router_setup') {
                 clearInterval(bwState.flashPollTimer);
                 bwState.flashPollTimer = null;
-                setHint(hintEl, fd.message || '自动刷机失败', 'err');
+                renderOnboardWizard(fd);
+                openOnboardQuickStartPanel({ dismissBeginnerWizard: true });
+              } else if (fd.state === 'error' || fd.state === 'idle') {
+                clearInterval(bwState.flashPollTimer);
+                bwState.flashPollTimer = null;
+                state.onboardDoneHold = false;
+                if ($('bwFlashProgressBox')) $('bwFlashProgressBox').classList.add('hidden');
+                if (fd.state === 'error') {
+                  setHint(hintEl, fd.message || '自动刷机失败', 'err');
+                }
               }
             } catch (_) {}
           }, 1500);
         } catch (e) {
+          state.onboardDoneHold = false;
           setHint(hintEl, '启动刷机失败：' + e.message, 'err');
         } finally {
           btn.disabled = false;
@@ -12131,12 +12805,12 @@ const panelScriptHTML = `<script>
 
   if ($('btnWizOpenOnboardQuickStart')) {
     $('btnWizOpenOnboardQuickStart').addEventListener('click', function () {
-      openOnboardQuickStartPanel({ expandTFTP: false, dismissBeginnerWizard: true });
+      openOnboardQuickStartPanel({ expandTFTP: false, dismissBeginnerWizard: true, fromBeginnerWizard: true });
     });
   }
   if ($('btnWizOpenTFTPRecovery')) {
     $('btnWizOpenTFTPRecovery').addEventListener('click', function () {
-      openOnboardQuickStartPanel({ expandTFTP: true, dismissBeginnerWizard: true });
+      openOnboardQuickStartPanel({ expandTFTP: true, dismissBeginnerWizard: true, fromBeginnerWizard: true });
     });
   }
   if ($('btnSettingsOpenOnboardQuickStart')) {
@@ -12565,13 +13239,627 @@ const panelScriptHTML = `<script>
     });
   }
 
+  // --- AI Tab: Remote Compute Node VPS One-Click Deploy ---
+  var computeVPSPollTimer = null;
+  var computeVPSHighlightTimer = null;
+
+  function resolveCurrentLockedExitIP() {
+    var st = state.statusSnap || {};
+    var ep = st.exit_profile || state.lastExitProfile || null;
+    var geo = st.geo || null;
+    var ip = (ep && ep.exit_ip) || (geo && geo.exit_ip) || '';
+    if (ip) return String(ip).trim();
+    if ($('vpsHostInput') && $('vpsHostInput').value) {
+      return sanitizeNonPasswordInput($('vpsHostInput'), 'host');
+    }
+    if ($('wizVpsHostInput') && $('wizVpsHostInput').value) {
+      return sanitizeNonPasswordInput($('wizVpsHostInput'), 'host');
+    }
+    return '';
+  }
+
+  function prefillComputeVPSHostIfEmpty(explicitHost, explicitPort) {
+    var hostEl = $('computeVPSHostInput');
+    var portEl = $('computeVPSPortInput');
+    if (hostEl) {
+      var cleanHost = explicitHost ? String(explicitHost).replace(/[\s\u200B-\u200D\u2060\uFEFF]+/g, '') : '';
+      if (cleanHost) {
+        hostEl.value = cleanHost;
+      } else if (!String(hostEl.value || '').trim()) {
+        var lockedIP = resolveCurrentLockedExitIP();
+        if (lockedIP) hostEl.value = lockedIP;
+      }
+    }
+    if (portEl) {
+      var cleanPort = explicitPort ? String(explicitPort).replace(/[^\d]+/g, '') : '';
+      if (cleanPort) {
+        portEl.value = cleanPort;
+      } else if (!String(portEl.value || '').trim()) {
+        portEl.value = '22';
+      }
+    }
+  }
+
+  function openComputeNodeVPSDeploy(opts) {
+    opts = opts || {};
+    // If currently in Beginner Wizard, exit wizard cleanly so user lands in AI Tab.
+    if (opts.fromWizard || (typeof bwState !== 'undefined' && !bwState.dismissed)) {
+      try {
+        bwState.dismissed = true;
+        bwState.manualOpen = false;
+        try { window.sessionStorage.setItem('cairn_wizard_dismissed', '1'); } catch (_) {}
+        if (typeof bwApplyVisibility === 'function') bwApplyVisibility(false);
+      } catch (_) {}
+    }
+
+    setActiveTab('ai', true);
+
+    var detailsEl = $('computeVPSDetails');
+    if (detailsEl) detailsEl.open = true;
+
+    prefillComputeVPSHostIfEmpty(opts.host || '', opts.port || '');
+
+    // Zero-persistence security policy: always clear password input and focus it when host is ready.
+    var pwEl = $('computeVPSPasswordInput');
+    if (pwEl) pwEl.value = '';
+
+    var cardEl = $('aiComputeVPSCard');
+    if (cardEl) {
+      cardEl.classList.remove('compute-vps-highlight');
+      void cardEl.offsetWidth;
+      cardEl.classList.add('compute-vps-highlight');
+      if (computeVPSHighlightTimer) clearTimeout(computeVPSHighlightTimer);
+      computeVPSHighlightTimer = setTimeout(function () {
+        cardEl.classList.remove('compute-vps-highlight');
+        computeVPSHighlightTimer = null;
+      }, 1800);
+      try {
+        cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } catch (_) {
+        try { cardEl.scrollIntoView(); } catch (_) {}
+      }
+    }
+
+    setTimeout(function () {
+      var hostEl = $('computeVPSHostInput');
+      if (hostEl && String(hostEl.value || '').trim() && pwEl) {
+        pwEl.focus();
+      } else if (hostEl) {
+        hostEl.focus();
+      }
+    }, 80);
+  }
+
+  function scheduleComputeVPSPoll(active) {
+    if (computeVPSPollTimer) {
+      clearTimeout(computeVPSPollTimer);
+      computeVPSPollTimer = null;
+    }
+    if (!active) return;
+    computeVPSPollTimer = setTimeout(function () {
+      refreshComputeVPSStatus();
+    }, 1200);
+  }
+
+  function renderComputeVPSStatus(data) {
+    if (!data) return;
+    var st = String(data.state || 'idle');
+    var pill = $('computeVPSPill');
+    var progBox = $('computeVPSProgressBox');
+    var errBox = $('computeVPSErrorBox');
+    var okBox = $('computeVPSSuccessBox');
+    var logsDetails = $('computeVPSLogsDetails');
+    var logsPre = $('computeVPSLogsPre');
+    var startBtn = $('btnComputeVPSStart');
+    var cancelBtn = $('btnComputeVPSCancel');
+
+    if (pill) {
+      if (st === 'running') {
+        pill.textContent = '部署中 ' + (data.progress_pct || 0) + '%';
+        pill.className = 'pill warn';
+      } else if (st === 'done') {
+        pill.textContent = '已上线';
+        pill.className = 'pill ok';
+      } else if (st === 'error') {
+        pill.textContent = '未完成';
+        pill.className = 'pill err';
+      } else {
+        pill.textContent = '按需进阶';
+        pill.className = 'pill';
+      }
+    }
+
+    if (startBtn) {
+      startBtn.disabled = (st === 'running');
+      startBtn.textContent = (st === 'running') ? '正在部署远程算力节点…' : '一键部署远程算力节点';
+    }
+    if (cancelBtn) {
+      cancelBtn.classList.toggle('hidden', st !== 'running');
+    }
+
+    if (progBox) {
+      progBox.classList.toggle('hidden', st !== 'running');
+      if (st === 'running') {
+        var stepNum = data.step || 1;
+        var totalSteps = data.total_steps || 4;
+        var pct = Math.max(0, Math.min(100, parseInt(data.progress_pct || 0, 10) || 0));
+        if ($('computeVPSStepText')) $('computeVPSStepText').textContent = '步骤 ' + stepNum + '/' + totalSteps + ' · ' + (data.step_title || '执行中');
+        if ($('computeVPSPctText')) $('computeVPSPctText').textContent = pct + '%';
+        if ($('computeVPSProgressFill')) $('computeVPSProgressFill').style.width = pct + '%';
+        if ($('computeVPSProgressMsg')) $('computeVPSProgressMsg').textContent = data.message || '';
+      }
+    }
+
+    if (errBox) {
+      errBox.classList.toggle('hidden', st !== 'error');
+      if (st === 'error' && $('computeVPSErrorMsg')) {
+        $('computeVPSErrorMsg').textContent = data.message || '部署失败，请查看脱敏日志';
+      }
+    }
+
+    if (okBox) {
+      okBox.classList.toggle('hidden', st !== 'done');
+      if (st === 'done') {
+        var res = data.result || {};
+        if ($('computeVPSSuccessMsg')) {
+          $('computeVPSSuccessMsg').textContent = data.message || '云主机已成功升级为 24h 远程算力节点！';
+        }
+        var clisEl = $('computeVPSInstalledCLIsNote');
+        var cliList = Array.isArray(res.installed_clis) ? res.installed_clis : [];
+        computeVPSLastInstalledCLIs = cliList.slice();
+        if (clisEl) {
+          var cliLabelMap = { claude: 'Claude Code CLI', codex: 'Codex CLI', gemini: 'Gemini CLI' };
+          var cliNames = cliList.map(function (c) { return cliLabelMap[c] || c; }).filter(Boolean);
+          clisEl.textContent = cliNames.length > 0 ? ('已就绪 AI CLI：' + cliNames.join('、')) : '';
+          clisEl.classList.toggle('hidden', cliNames.length === 0);
+        }
+        renderComputeVPSAuthButtons();
+        var lowMemEl = $('computeVPSLowMemNote');
+        if (lowMemEl) {
+          var warnTxt = res.low_mem_warning || '';
+          lowMemEl.textContent = warnTxt;
+          lowMemEl.classList.toggle('hidden', !warnTxt);
+        }
+      }
+    }
+
+    if (logsDetails && logsPre) {
+      var logs = Array.isArray(data.logs) ? data.logs : [];
+      logsDetails.classList.toggle('hidden', logs.length === 0);
+      if (logs.length > 0) {
+        logsPre.textContent = logs.join('\n');
+      }
+    }
+
+    scheduleComputeVPSPoll(st === 'running');
+    if (st === 'done') {
+      refreshComputeVPSAuthStatus();
+    }
+  }
+
+  var computeVPSLastInstalledCLIs = [];
+  var computeVPSAuthPollTimer = null;
+  var computeVPSAuthLastData = null;
+
+  function scheduleComputeVPSAuthPoll(active) {
+    if (computeVPSAuthPollTimer) {
+      clearTimeout(computeVPSAuthPollTimer);
+      computeVPSAuthPollTimer = null;
+    }
+    if (!active) return;
+    computeVPSAuthPollTimer = setTimeout(function () {
+      refreshComputeVPSAuthStatus();
+    }, 1200);
+  }
+
+  function isComputeVPSAuthActiveState(st) {
+    return st === 'starting' || st === 'waiting_browser' || st === 'reloading';
+  }
+
+  function renderComputeVPSAuthButtons() {
+    var box = $('computeVPSAuthButtons');
+    if (!box) return;
+    var data = computeVPSAuthLastData || {};
+    var st = String(data.state || 'idle');
+    var active = isComputeVPSAuthActiveState(st);
+    var activeCLI = String(data.cli || '');
+    var authList = Array.isArray(data.authorized_clis) ? data.authorized_clis : [];
+    var authMap = {};
+    for (var i = 0; i < authList.length; i++) {
+      authMap[authList[i]] = true;
+    }
+
+    var targets = computeVPSLastInstalledCLIs.length > 0
+      ? computeVPSLastInstalledCLIs.slice()
+      : ['gemini', 'claude', 'codex'];
+    var labelMap = {
+      gemini: 'Gemini CLI',
+      claude: 'Claude Code',
+      codex: 'Codex CLI'
+    };
+
+    box.textContent = '';
+    for (var j = 0; j < targets.length; j++) {
+      (function (cliId) {
+        var label = labelMap[cliId] || cliId;
+        var isReady = !!authMap[cliId];
+        var isCurrent = active && activeCLI === cliId;
+
+        var row = document.createElement('div');
+        row.className = 'compute-vps-auth-cli-row';
+
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-xs compute-vps-auth-cli-btn' + (isReady ? '' : ' btn-primary');
+        btn.setAttribute('data-auth-cli', cliId);
+        btn.disabled = active;
+        if (isCurrent) {
+          btn.textContent = '正在授权 ' + label + '…';
+        } else if (isReady) {
+          btn.textContent = '重新授权 ' + label;
+        } else {
+          btn.textContent = '一键在安全舱授权登录 ' + label;
+        }
+        btn.addEventListener('click', function () {
+          startComputeVPSAuth(cliId);
+        });
+        row.appendChild(btn);
+
+        if (isReady) {
+          var badge = document.createElement('span');
+          badge.className = 'compute-vps-auth-ready-badge';
+          badge.textContent = '✓ 已就绪';
+          row.appendChild(badge);
+        }
+
+        box.appendChild(row);
+      })(targets[j]);
+    }
+  }
+
+  function renderComputeVPSAuthStatus(data) {
+    if (!data) return;
+    computeVPSAuthLastData = data;
+    var st = String(data.state || 'idle');
+    var active = isComputeVPSAuthActiveState(st);
+
+    renderComputeVPSAuthButtons();
+
+    var liveBox = $('computeVPSAuthLiveBox');
+    var msgEl = $('computeVPSAuthStatusMsg');
+    var devCodeEl = $('computeVPSAuthDeviceCode');
+    var codeRow = $('computeVPSAuthCodeRow');
+    var reopenBtn = $('btnComputeVPSAuthReopen');
+    var cancelBtn = $('btnComputeVPSAuthCancel');
+    var logsDetails = $('computeVPSAuthLogsDetails');
+    var logsPre = $('computeVPSAuthLogsPre');
+
+    if (liveBox) {
+      liveBox.classList.toggle('hidden', st === 'idle');
+      liveBox.classList.toggle('is-done', st === 'done');
+      liveBox.classList.toggle('is-error', st === 'error');
+    }
+    if (msgEl) {
+      msgEl.textContent = data.message || '';
+    }
+    if (devCodeEl) {
+      var dc = String(data.device_code || '').trim();
+      devCodeEl.textContent = dc ? ('一次性验证码：' + dc) : '';
+      devCodeEl.classList.toggle('hidden', !dc || !active);
+    }
+    if (codeRow) {
+      codeRow.classList.toggle('hidden', !(active && data.needs_code_input));
+    }
+    if (reopenBtn) {
+      var hasURL = !!String(data.auth_url || '').trim();
+      reopenBtn.classList.toggle('hidden', !(active && hasURL));
+    }
+    if (cancelBtn) {
+      cancelBtn.classList.toggle('hidden', !active);
+    }
+    if (logsDetails && logsPre) {
+      var logs = Array.isArray(data.logs) ? data.logs : [];
+      logsDetails.classList.toggle('hidden', logs.length === 0);
+      if (logs.length > 0) {
+        logsPre.textContent = logs.join('\n');
+      }
+    }
+
+    scheduleComputeVPSAuthPoll(active);
+  }
+
+  async function refreshComputeVPSAuthStatus() {
+    try {
+      var res = await apiJSON('/api/compute-node/vps/auth/status', { method: 'GET' });
+      if (res && res.data && res.data.state) {
+        renderComputeVPSAuthStatus(res.data);
+      }
+    } catch (_) {}
+  }
+
+  async function startComputeVPSAuth(cliId) {
+    var hintEl = $('computeVPSAuthHint');
+    setHint(hintEl, '', '');
+    var payload = { cli: cliId };
+    var hasCached = !!(computeVPSAuthLastData && computeVPSAuthLastData.has_cached_conn);
+    var host = sanitizeNonPasswordInput($('computeVPSHostInput'), 'host');
+    var portRaw = sanitizeNonPasswordInput($('computeVPSPortInput'), 'port') || '22';
+    var port = parseInt(portRaw, 10) || 22;
+    var username = sanitizeNonPasswordInput($('computeVPSUserInput'), 'trim') || 'root';
+    var password = sanitizePasswordInput($('computeVPSPasswordInput'));
+
+    if (password) {
+      payload.host = host;
+      payload.port = port;
+      payload.username = username;
+      payload.password = password;
+    } else if (!hasCached) {
+      setHint(hintEl, '会话凭据已清空，请先在上方输入框填写服务器 SSH 密码后再点击一键授权', 'err');
+      if ($('computeVPSPasswordInput')) $('computeVPSPasswordInput').focus();
+      return;
+    }
+
+    try {
+      var res = await apiJSON('/api/compute-node/vps/auth/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (res && res.ok && res.data) {
+        renderComputeVPSAuthStatus(res.data);
+      } else if (res && res.status === 409 && res.data) {
+        renderComputeVPSAuthStatus(res.data);
+        setHint(hintEl, '已有授权任务正在进行中', '');
+      } else if (res && res.data && res.data.code === 'FORBIDDEN_READONLY') {
+        setHint(hintEl, res.data.error || '当前为只读成员权限，仅管理员可发起远程授权', 'err');
+      } else {
+        setHint(hintEl, (res && res.data && (res.data.error || res.data.message)) || '启动远程授权失败，请重试', 'err');
+      }
+    } catch (e) {
+      setHint(hintEl, '请求失败：' + e.message, 'err');
+    } finally {
+      if (password && $('computeVPSPasswordInput')) {
+        $('computeVPSPasswordInput').value = '';
+        $('computeVPSPasswordInput').type = 'password';
+      }
+    }
+  }
+
+  async function submitComputeVPSAuthCode() {
+    var hintEl = $('computeVPSAuthHint');
+    var inp = $('computeVPSAuthCodeInput');
+    var code = inp ? String(inp.value || '').trim() : '';
+    if (!code) {
+      setHint(hintEl, '请先粘贴授权码或回调链接', 'err');
+      if (inp) inp.focus();
+      return;
+    }
+    setHint(hintEl, '', '');
+    try {
+      var res = await apiJSON('/api/compute-node/vps/auth/submit-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: code })
+      });
+      if (res && res.ok && res.data) {
+        renderComputeVPSAuthStatus(res.data);
+      } else {
+        setHint(hintEl, (res && res.data && res.data.error) || '提交授权码失败', 'err');
+      }
+    } catch (e) {
+      setHint(hintEl, '提交失败：' + e.message, 'err');
+    } finally {
+      if (inp) inp.value = '';
+    }
+  }
+
+  if ($('btnComputeVPSAuthSubmitCode')) {
+    $('btnComputeVPSAuthSubmitCode').addEventListener('click', function () {
+      submitComputeVPSAuthCode();
+    });
+  }
+  if ($('btnComputeVPSAuthReopen')) {
+    $('btnComputeVPSAuthReopen').addEventListener('click', async function () {
+      var hintEl = $('computeVPSAuthHint');
+      try {
+        var res = await apiJSON('/api/compute-node/vps/auth/reopen', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        if (res && res.ok && res.data) {
+          renderComputeVPSAuthStatus(res.data);
+        } else {
+          setHint(hintEl, (res && res.data && res.data.error) || '重新打开授权页失败', 'err');
+        }
+      } catch (e) {
+        setHint(hintEl, '请求失败：' + e.message, 'err');
+      }
+    });
+  }
+  if ($('btnComputeVPSAuthCancel')) {
+    $('btnComputeVPSAuthCancel').addEventListener('click', async function () {
+      var btn = $('btnComputeVPSAuthCancel');
+      var hintEl = $('computeVPSAuthHint');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '正在取消…';
+      }
+      try {
+        var res = await apiJSON('/api/compute-node/vps/auth/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        if (res && res.data && res.data.state) {
+          renderComputeVPSAuthStatus(res.data);
+        } else if (res && res.data && res.data.error) {
+          setHint(hintEl, res.data.error, 'err');
+        }
+        await refreshComputeVPSAuthStatus();
+      } catch (e) {
+        setHint(hintEl, '取消失败：' + e.message, 'err');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '取消';
+        }
+      }
+    });
+  }
+
+  async function refreshComputeVPSStatus() {
+    try {
+      var res = await apiJSON('/api/compute-node/vps/status', { method: 'GET' });
+      if (res && res.data && res.data.state) {
+        renderComputeVPSStatus(res.data);
+      }
+    } catch (_) {}
+  }
+
+  async function startComputeVPSDeploy() {
+    var hintEl = $('computeVPSHint');
+    var host = sanitizeNonPasswordInput($('computeVPSHostInput'), 'host');
+    var portRaw = sanitizeNonPasswordInput($('computeVPSPortInput'), 'port') || '22';
+    var port = parseInt(portRaw, 10);
+    var username = sanitizeNonPasswordInput($('computeVPSUserInput'), 'trim') || 'root';
+    var password = sanitizePasswordInput($('computeVPSPasswordInput'));
+    var nodeName = sanitizeNonPasswordInput($('computeVPSNodeNameInput'), 'trim');
+    var installCLIs = [];
+    if ($('chkComputeCLIClaude') && $('chkComputeCLIClaude').checked) installCLIs.push('claude');
+    if ($('chkComputeCLICodex') && $('chkComputeCLICodex').checked) installCLIs.push('codex');
+    if ($('chkComputeCLIGemini') && $('chkComputeCLIGemini').checked) installCLIs.push('gemini');
+
+    if (!host) {
+      setHint(hintEl, '请先填写服务器公网 IP 或域名', 'err');
+      if ($('computeVPSHostInput')) $('computeVPSHostInput').focus();
+      return;
+    }
+    if (!port || port < 1 || port > 65535) {
+      setHint(hintEl, 'SSH 端口需在 1~65535 之间', 'err');
+      if ($('computeVPSPortInput')) $('computeVPSPortInput').focus();
+      return;
+    }
+    if (!password) {
+      setHint(hintEl, '请填写服务器 SSH 登录密码', 'err');
+      if ($('computeVPSPasswordInput')) $('computeVPSPasswordInput').focus();
+      return;
+    }
+
+    setHint(hintEl, '', '');
+    if ($('btnComputeVPSStart')) $('btnComputeVPSStart').disabled = true;
+    try {
+      var res = await apiJSON('/api/compute-node/vps/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: host,
+          port: port,
+          username: username,
+          password: password,
+          node_name: nodeName,
+          install_clis: installCLIs
+        })
+      });
+      if (res && res.ok && res.data) {
+        renderComputeVPSStatus(res.data);
+      } else if (res && res.status === 409 && res.data && res.data.state === 'running') {
+        renderComputeVPSStatus(res.data);
+        setHint(hintEl, '已有算力节点部署任务正在运行中', '');
+      } else if (res && res.data && res.data.code === 'FORBIDDEN_READONLY') {
+        setHint(hintEl, res.data.error || '当前为只读成员权限，仅管理员可部署远程算力节点', 'err');
+      } else {
+        setHint(hintEl, (res && res.data && (res.data.error || res.data.message)) || '启动部署失败，请检查输入参数', 'err');
+      }
+    } catch (e) {
+      setHint(hintEl, '请求失败：' + e.message, 'err');
+    } finally {
+      // Zero-persistence security policy: always clear DOM password and reset visibility even on network errors.
+      var pwField = $('computeVPSPasswordInput');
+      if (pwField) {
+        pwField.value = '';
+        pwField.type = 'password';
+      }
+      if ($('btnToggleComputeVPSPassword')) {
+        $('btnToggleComputeVPSPassword').setAttribute('aria-pressed', 'false');
+      }
+      if ($('btnComputeVPSStart') && $('computeVPSPill') && $('computeVPSPill').textContent.indexOf('部署中') === -1) {
+        $('btnComputeVPSStart').disabled = false;
+      }
+    }
+  }
+
+  bindInputSanitizer('computeVPSHostInput', 'host');
+  bindInputSanitizer('computeVPSPortInput', 'port');
+  bindInputSanitizer('computeVPSUserInput', 'trim');
+  bindInputSanitizer('computeVPSNodeNameInput', 'trim');
+
+  if ($('btnToggleComputeVPSPassword') && $('computeVPSPasswordInput')) {
+    $('btnToggleComputeVPSPassword').addEventListener('click', function () {
+      var inp = $('computeVPSPasswordInput');
+      var showing = inp.type === 'text';
+      inp.type = showing ? 'password' : 'text';
+      this.setAttribute('aria-pressed', showing ? 'false' : 'true');
+    });
+  }
+  if ($('computeVPSDetails')) {
+    $('computeVPSDetails').addEventListener('toggle', function () {
+      if (this.open) {
+        prefillComputeVPSHostIfEmpty('', '');
+        refreshComputeVPSStatus();
+      }
+    });
+  }
+  if ($('btnComputeVPSStart')) {
+    $('btnComputeVPSStart').addEventListener('click', function () {
+      startComputeVPSDeploy();
+    });
+  }
+  if ($('btnComputeVPSCancel')) {
+    $('btnComputeVPSCancel').addEventListener('click', async function () {
+      try {
+        var res = await apiJSON('/api/compute-node/vps/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        if (res && res.ok && res.data) {
+          renderComputeVPSStatus(res.data);
+        }
+      } catch (_) {}
+    });
+  }
+  if ($('btnBwStep3UpgradeComputeNode')) {
+    $('btnBwStep3UpgradeComputeNode').addEventListener('click', function () {
+      var host = ($('wizVpsHostInput') && sanitizeNonPasswordInput($('wizVpsHostInput'), 'host')) || resolveCurrentLockedExitIP();
+      var port = ($('wizVpsPortInput') && sanitizeNonPasswordInput($('wizVpsPortInput'), 'port')) || '22';
+      openComputeNodeVPSDeploy({ host: host, port: port, fromWizard: true });
+    });
+  }
+  if ($('btnVpsSuccessUpgradeComputeNode')) {
+    $('btnVpsSuccessUpgradeComputeNode').addEventListener('click', function () {
+      var host = ($('vpsHostInput') && sanitizeNonPasswordInput($('vpsHostInput'), 'host')) || resolveCurrentLockedExitIP();
+      var port = ($('vpsPortInput') && sanitizeNonPasswordInput($('vpsPortInput'), 'port')) || '22';
+      openComputeNodeVPSDeploy({ host: host, port: port, fromWizard: false });
+    });
+  }
+
   refreshAll(true);
   refreshAIVaultStatus(false);
   refreshVPSOnboardStatus();
+  refreshComputeVPSStatus();
   refreshTelemetryFlywheel();
   pollSelfUpdateStatus(true);
   setTimeout(function () { pollSelfUpdateStatus(false); }, 2500);
-  setInterval(function () { refreshAll(false); }, 5000);
+  panelRefreshTimer = setInterval(function () { refreshAll(false); }, 5000);
+  if (typeof EventSource === 'function') {
+    try {
+      panelLifecycleES = new EventSource('/api/lifecycle/events');
+      panelLifecycleES.addEventListener('shutdown', function () {
+        handleBackendShutdown();
+      });
+    } catch (_) {}
+  }
 
   try {
     var qs = new URLSearchParams(window.location.search || '');

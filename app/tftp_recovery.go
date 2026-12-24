@@ -45,6 +45,12 @@ type TFTPRecoveryNetRequest struct {
 	AdapterName string `json:"adapter_name,omitempty"`
 }
 
+// TFTPRecoveryOneClickRequest is accepted by POST /api/onboard/tftp/one-click.
+type TFTPRecoveryOneClickRequest struct {
+	Model       string `json:"model,omitempty"`
+	AdapterName string `json:"adapter_name,omitempty"`
+}
+
 // TFTPRecoveryStatus is returned by GET /api/onboard/tftp/status and action endpoints.
 type TFTPRecoveryStatus struct {
 	OK                   bool             `json:"ok"`
@@ -70,6 +76,10 @@ type TFTPRecoveryStatus struct {
 	Telemetry            TFTPTelemetry    `json:"telemetry"`
 	FlashCountdownSec    int              `json:"flash_countdown_sec"`
 	FlashCountdownTotal  int              `json:"flash_countdown_total"`
+	FlashElapsedSec      int              `json:"flash_elapsed_sec"`
+	AutoRestoring        bool             `json:"auto_restoring,omitempty"`
+	AutoRestoreDone      bool             `json:"auto_restore_done,omitempty"`
+	AutoProbeTimeout     bool             `json:"auto_probe_timeout,omitempty"`
 	RedLEDReassurance    string           `json:"red_led_reassurance,omitempty"`
 	StockVerified        bool             `json:"stock_verified"`
 	StockVerifyDetail    string           `json:"stock_verify_detail,omitempty"`
@@ -80,15 +90,19 @@ type TFTPRecoveryStatus struct {
 }
 
 type tftpRecoveryDeps struct {
-	toolDeps      *onboardToolDeps
-	netPrepFn     func(adapterName string) error
-	netRestoreFn  func(adapterName string) error
-	backupPathFn  func() string
-	listenAddr    string
-	countdownSec  int
-	tickInterval  time.Duration
-	platformStr   string
-	nowFn         func() time.Time
+	toolDeps             *onboardToolDeps
+	netPrepFn            func(adapterName string) error
+	netRestoreFn         func(adapterName string) error
+	backupPathFn         func() string
+	listenAddr           string
+	countdownSec         int
+	tickInterval         time.Duration
+	postTransferSettle   time.Duration
+	probeInterval        time.Duration
+	probeManualHintAfter time.Duration
+	platformStr          string
+	nowFn                func() time.Time
+	onStockRestored      func()
 }
 
 // TFTPRecoveryEngine orchestrates the zero-tftpd64 built-in TFTP stock firmware recovery flow.
@@ -99,6 +113,7 @@ type TFTPRecoveryEngine struct {
 	firmwareBytes   []byte
 	server          *TFTPServer
 	countdownCancel context.CancelFunc
+	autoRestored    bool
 }
 
 func NewTFTPRecoveryEngine() *TFTPRecoveryEngine {
@@ -131,6 +146,15 @@ func newTFTPRecoveryEngineWithDeps(deps tftpRecoveryDeps) *TFTPRecoveryEngine {
 	if deps.tickInterval <= 0 {
 		deps.tickInterval = time.Second
 	}
+	if deps.postTransferSettle <= 0 {
+		deps.postTransferSettle = 5 * time.Second
+	}
+	if deps.probeInterval <= 0 {
+		deps.probeInterval = 2500 * time.Millisecond
+	}
+	if deps.probeManualHintAfter <= 0 {
+		deps.probeManualHintAfter = 90 * time.Second
+	}
 	if deps.platformStr == "" {
 		deps.platformStr = runtime.GOOS
 	}
@@ -149,11 +173,19 @@ func newTFTPRecoveryEngineWithDeps(deps tftpRecoveryDeps) *TFTPRecoveryEngine {
 			TFTPServerIP:        tftpDefaultServerIP,
 			TFTPClientIP:        tftpDefaultClientIP,
 			FlashCountdownTotal: deps.countdownSec,
-			Message:             "内置纯 Go TFTP 救砖/刷回原厂引擎，无需安装 tftpd64。",
+			Message:             "",
 			UpdatedAt:           deps.nowFn().Format(time.RFC3339),
 		},
 	}
 	return e
+}
+
+// SetOnStockRestored registers an optional callback invoked (without holding internal locks)
+// whenever TFTP recovery verifies or transitions into the "restored" stock firmware phase.
+func (e *TFTPRecoveryEngine) SetOnStockRestored(fn func()) {
+	e.mu.Lock()
+	e.deps.onStockRestored = fn
+	e.mu.Unlock()
 }
 
 func (e *TFTPRecoveryEngine) Status(ctx context.Context) TFTPRecoveryStatus {
@@ -365,7 +397,7 @@ func (e *TFTPRecoveryEngine) PrepNetwork(ctx context.Context, adapterName string
 			e.status.OK = false
 			e.status.SelectedAdapter = cleanAdapter
 			e.status.ManualFallback = true
-			e.status.ManualFallbackHint = fmt.Sprintf("你取消了管理员授权弹窗。可手动配置有线网卡「%s」：IP 设为 192.168.1.88、子网掩码 255.255.255.0、默认网关留空（切勿填网关以免影响 Wi-Fi），并放行 Windows 防火墙 UDP 69 入站，然后直接点击「启动内置 TFTP 服务」。", cleanAdapter)
+			e.status.ManualFallbackHint = fmt.Sprintf("你取消了管理员授权弹窗。可手动配置有线网卡「%s」：IP 设为 192.168.1.88、子网掩码 255.255.255.0、默认网关留空（切勿填网关以免影响 Wi-Fi），并放行 Windows 防火墙 UDP 69 入站，然后直接点击「启动本地刷机服务」。", cleanAdapter)
 			e.status.Error = err.Error()
 			e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
 			snap := cloneTFTPStatus(e.status)
@@ -376,7 +408,9 @@ func (e *TFTPRecoveryEngine) PrepNetwork(ctx context.Context, adapterName string
 	}
 
 	hasBackup, backedUp, _ := e.readBackupSummary()
+	ethAdapters := e.collectEthernetAdapters(ctx)
 	e.mu.Lock()
+	e.autoRestored = false
 	e.status.OK = true
 	e.status.Error = ""
 	e.status.ManualFallback = false
@@ -385,9 +419,78 @@ func (e *TFTPRecoveryEngine) PrepNetwork(ctx context.Context, adapterName string
 	e.status.NetworkPrepared = true
 	e.status.HasNICBackup = hasBackup
 	e.status.BackedUpAdapters = backedUp
+	e.status.EthernetAdapters = ethAdapters
 	e.status.Phase = "net_ready"
 	e.status.Message = fmt.Sprintf("有线网卡「%s」已设为 192.168.1.88/24（网关留空，Wi-Fi 不受影响）并临时放行 UDP 69。", cleanAdapter)
 	e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
+	snap := cloneTFTPStatus(e.status)
+	e.mu.Unlock()
+	return snap
+}
+
+func (e *TFTPRecoveryEngine) collectEthernetAdapters(ctx context.Context) []OnboardNICInfo {
+	var ethAdapters []OnboardNICInfo
+	if e.deps.toolDeps != nil && e.deps.toolDeps.collectNICs != nil {
+		for _, nic := range e.deps.toolDeps.collectNICs(ctx) {
+			if nic.Type == "ethernet" {
+				ethAdapters = append(ethAdapters, nic)
+			}
+		}
+	}
+	return ethAdapters
+}
+
+// OneClickStart executes the 3-step setup serially:
+// 1. Prepare stock firmware (if not ready) -> 2. Prep wired NIC 192.168.1.88 + UDP 69 firewall (if not ready) -> 3. Start built-in TFTP :69.
+func (e *TFTPRecoveryEngine) OneClickStart(ctx context.Context, req TFTPRecoveryOneClickRequest) TFTPRecoveryStatus {
+	e.mu.Lock()
+	fwReady := e.status.FirmwareReady && len(e.firmwareBytes) > 0
+	netReady := e.status.NetworkPrepared
+	selAdapter := e.status.SelectedAdapter
+	e.mu.Unlock()
+
+	if !fwReady {
+		st := e.PrepareFirmware(ctx, TFTPRecoveryPrepareRequest{Model: req.Model})
+		if !st.OK {
+			return st
+		}
+	}
+
+	adapter := strings.TrimSpace(req.AdapterName)
+	if adapter == "" {
+		adapter = strings.TrimSpace(selAdapter)
+	}
+	if adapter == "" {
+		eths := e.collectEthernetAdapters(ctx)
+		for _, nic := range eths {
+			if nic.Status == "up" {
+				adapter = nic.Name
+				break
+			}
+		}
+		if adapter == "" && len(eths) > 0 {
+			adapter = eths[0].Name
+		}
+	}
+	if !netReady {
+		if adapter == "" {
+			return e.failStatus("未检测到物理有线以太网网卡，请先插好网线并在下方手动选择网卡")
+		}
+		st := e.PrepNetwork(ctx, adapter)
+		if !st.OK {
+			return st
+		}
+	}
+
+	st := e.StartServer(ctx)
+	if !st.OK {
+		return st
+	}
+	e.mu.Lock()
+	if e.server != nil {
+		e.status.Message = fmt.Sprintf("一键就绪！本地刷机服务已监听 %s。现在请给路由器断电 → 按住 Reset 键插电 5~8 秒松手，传输完成后将自动恢复网络并检测原厂上线。", e.server.Addr())
+		e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
+	}
 	snap := cloneTFTPStatus(e.status)
 	e.mu.Unlock()
 	return snap
@@ -426,18 +529,43 @@ func (e *TFTPRecoveryEngine) StartServer(ctx context.Context) TFTPRecoveryStatus
 		return snap
 	}
 	e.server = srv
+	e.autoRestored = false
 	e.status.OK = true
 	e.status.Error = ""
 	e.status.Phase = "serving"
 	e.status.ServerRunning = true
 	e.status.Telemetry = srv.Telemetry()
 	e.status.FlashCountdownSec = 0
+	e.status.FlashElapsedSec = 0
+	e.status.AutoRestoring = false
+	e.status.AutoRestoreDone = false
+	e.status.AutoProbeTimeout = false
+	e.status.StockVerified = false
+	e.status.StockVerifyDetail = ""
 	e.status.RedLEDReassurance = ""
-	e.status.Message = fmt.Sprintf("内置 TFTP 服务已监听 %s（等待路由器 %s 拉取 %s）。现在请路由器断电→按住 Reset 通电 5~6 秒松手。", srv.Addr(), e.status.TFTPClientIP, e.status.TFTPFilename)
+	e.status.Message = fmt.Sprintf("本地刷机服务已监听 %s（等待路由器 %s 拉取 %s）。现在请路由器断电→按住 Reset 通电 5~8 秒松手。", srv.Addr(), e.status.TFTPClientIP, e.status.TFTPFilename)
 	e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
 	snap := cloneTFTPStatus(e.status)
 	e.mu.Unlock()
 	return snap
+}
+
+func (e *TFTPRecoveryEngine) probeStockReady(ctx context.Context) (bool, string, string) {
+	if e.deps.toolDeps == nil {
+		return false, "", ""
+	}
+	for _, ip := range []string{"192.168.10.1", "192.168.1.1"} {
+		if ctx.Err() != nil {
+			return false, "", ""
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		fp := e.deps.toolDeps.runRouterFingerprint(probeCtx, ip, 80)
+		cancel()
+		if fp.OK && fp.Stage == "cudy_stock" {
+			return true, ip, fp.Stage
+		}
+	}
+	return false, "", ""
 }
 
 func (e *TFTPRecoveryEngine) startFlashCountdown(tel TFTPTelemetry) {
@@ -449,36 +577,151 @@ func (e *TFTPRecoveryEngine) startFlashCountdown(tel TFTPTelemetry) {
 	e.countdownCancel = cancel
 	total := e.deps.countdownSec
 	tick := e.deps.tickInterval
+	settle := e.deps.postTransferSettle
+	probeEvery := e.deps.probeInterval
+	manualHintAfter := e.deps.probeManualHintAfter
+	startedAt := e.deps.nowFn()
 	e.status.Phase = "flashing_wait"
 	e.status.Telemetry = tel
 	e.status.FlashCountdownSec = total
 	e.status.FlashCountdownTotal = total
-	e.status.RedLEDReassurance = "切勿断电！正在写入原厂固件（约 150 秒）。写入完成后红灯常亮 = 原厂系统已正常启动（仅因 WAN 口未插网线）。若刚才借用主路由/交换机 LAN 口保链，红灯常亮后请立即拔下连接主路由的网线（防 DHCP 冲突），改用电脑直连本机 LAN 口（WAN 口接宽带）再点第 4 步验证。"
-	e.status.Message = fmt.Sprintf("固件传输 100%% 完成（来自 %s），正在等待路由器写入闪存（剩余 %d 秒）...", firstNonEmptyStr(tel.PeerIP, e.status.TFTPClientIP), total)
-	e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
+	e.status.FlashElapsedSec = 0
+	e.status.AutoRestoring = false
+	e.status.AutoRestoreDone = false
+	e.status.AutoProbeTimeout = false
+	e.status.StockVerified = false
+	e.status.RedLEDReassurance = "切勿断电！传输已 100% 完成，助手将自动停止本地刷机服务、恢复有线网卡 DHCP 并持续探测原厂后台上线（通常 45~90 秒，无需手动操作）。写入完成后红灯常亮 = 原厂系统已正常启动（仅因 WAN 口未插网线）。若刚才借用主路由/交换机 LAN 口保链，红灯常亮后请立即拔下连接主路由的网线（防 DHCP 冲突），改用电脑直连路由器 LAN 口（WAN 口接宽带）。"
+	e.status.Message = fmt.Sprintf("固件传输 100%% 完成（来自 %s），约 5 秒后将自动停止本地刷机服务、恢复网卡 DHCP 并自动检测原厂上线…", firstNonEmptyStr(tel.PeerIP, e.status.TFTPClientIP))
+	e.status.UpdatedAt = startedAt.Format(time.RFC3339)
 	e.mu.Unlock()
 
 	go func() {
+		// Phase A: brief settle wait (~5s) before stopping TFTP & restoring DHCP
+		settleTimer := time.NewTimer(settle)
+		select {
+		case <-cdCtx.Done():
+			settleTimer.Stop()
+			return
+		case <-settleTimer.C:
+		}
+
+		// Phase B: Auto-stop TFTP server (without cancelling this auto-probe goroutine) & idempotently restore wired NIC DHCP
+		e.mu.Lock()
+		srv := e.server
+		e.server = nil
+		adapter := strings.TrimSpace(e.status.SelectedAdapter)
+		alreadyRestored := e.autoRestored
+		needRestore := !alreadyRestored && e.deps.platformStr == "windows" && e.deps.netRestoreFn != nil && (e.status.NetworkPrepared || adapter != "")
+		if needRestore {
+			e.status.AutoRestoring = true
+			e.status.Message = "已自动停止本地刷机服务，正在自动恢复有线网卡 DHCP 与清理防火墙规则…"
+		} else {
+			e.status.Message = "已自动停止本地刷机服务，正在边重启边自动检测原厂后台上线…"
+		}
+		e.status.ServerRunning = false
+		e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
+		e.mu.Unlock()
+
+		if srv != nil {
+			srv.Stop()
+		}
+
+		if needRestore {
+			restoreErr := e.deps.netRestoreFn(adapter)
+			eths := e.collectEthernetAdapters(cdCtx)
+			hasBackup, backedUp, _ := e.readBackupSummary()
+			e.mu.Lock()
+			if cdCtx.Err() != nil {
+				e.mu.Unlock()
+				return
+			}
+			e.status.AutoRestoring = false
+			e.status.EthernetAdapters = eths
+			e.status.HasNICBackup = hasBackup
+			e.status.BackedUpAdapters = backedUp
+			if restoreErr == nil {
+				e.autoRestored = true
+				e.status.AutoRestoreDone = true
+				e.status.NetworkPrepared = false
+			} else {
+				e.status.AutoProbeTimeout = true
+				e.status.ManualFallback = true
+				e.status.ManualFallbackHint = fmt.Sprintf("自动恢复有线网卡 DHCP 未完成（%v），可展开下方「手动单步」点击「4. 恢复网络并验证原厂」或手动改回自动获取 IP。", restoreErr)
+			}
+			e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
+			e.mu.Unlock()
+		}
+
+		// Phase C: Live probe http://192.168.10.1 (and 192.168.1.1) every 2~3s while updating elapsed seconds
 		ticker := time.NewTicker(tick)
 		defer ticker.Stop()
+		lastProbeAt := time.Time{}
+
 		for {
 			select {
 			case <-cdCtx.Done():
 				return
 			case <-ticker.C:
+				now := e.deps.nowFn()
+				elapsed := int(now.Sub(startedAt).Seconds())
+				if elapsed < 1 {
+					elapsed = 1
+				}
+
+				shouldProbe := lastProbeAt.IsZero() || now.Sub(lastProbeAt) >= probeEvery
+				if shouldProbe {
+					lastProbeAt = now
+					if ok, hitIP, _ := e.probeStockReady(cdCtx); ok {
+						eths := e.collectEthernetAdapters(cdCtx)
+						e.mu.Lock()
+						if cdCtx.Err() != nil {
+							e.mu.Unlock()
+							return
+						}
+						e.status.OK = true
+						e.status.Error = ""
+						e.status.Phase = "restored"
+						e.status.ServerRunning = false
+						e.status.FlashCountdownSec = 0
+						e.status.FlashElapsedSec = elapsed
+						e.status.AutoProbeTimeout = false
+						e.status.StockVerified = true
+						e.status.EthernetAdapters = eths
+						e.status.StockVerifyDetail = fmt.Sprintf("刷回原厂成功！已自动检测到 Cudy 原厂管理后台（http://%s，总耗时 %d 秒），现在可直接打开原厂页或开始一键装机。", hitIP, elapsed)
+						e.status.Message = e.status.StockVerifyDetail
+						e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
+						onRestored := e.deps.onStockRestored
+						e.mu.Unlock()
+						if onRestored != nil {
+							onRestored()
+						}
+						return
+					}
+				}
+
+				timedOutManual := now.Sub(startedAt) >= manualHintAfter
 				e.mu.Lock()
+				if cdCtx.Err() != nil {
+					e.mu.Unlock()
+					return
+				}
 				if e.status.FlashCountdownSec > 0 {
 					e.status.FlashCountdownSec--
 				}
 				rem := e.status.FlashCountdownSec
-				if rem > 0 {
-					e.status.Message = fmt.Sprintf("固件传输 100%% 完成，切勿断电！等待路由器写入闪存与重启（剩余 %d 秒）...", rem)
+				e.status.FlashElapsedSec = elapsed
+				if timedOutManual {
+					e.status.AutoProbeTimeout = true
+					e.status.Message = fmt.Sprintf("路由器正在写入固件并重启，已自动检测 %d 秒仍未连通原厂后台。请确认网线直连路由器 LAN 口（若曾借用交换机/主路由请拔掉上级网线），可展开下方「手动单步」点击「4. 恢复网络并验证原厂」或直接访问 http://192.168.10.1。", elapsed)
 				} else {
-					e.status.Message = "150 秒写入倒计时已结束！若刚才借用主路由/交换机 LAN 口保链，红灯常亮后请立即拔下连接主路由的网线（防 DHCP 冲突），改用电脑直连本机 LAN 口（WAN 口接宽带）再点第 4 步验证。"
+					e.status.Message = fmt.Sprintf("路由器正在写入固件并重启，已自动检测中（已用 %d 秒，通常 45~90 秒，无需手动操作）…", elapsed)
+				}
+				e.status.UpdatedAt = now.Format(time.RFC3339)
+				if rem <= 0 {
+					e.status.AutoProbeTimeout = true
 					e.mu.Unlock()
 					return
 				}
-				e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
 				e.mu.Unlock()
 			}
 		}
@@ -514,7 +757,7 @@ func (e *TFTPRecoveryEngine) StopServer() TFTPRecoveryStatus {
 			e.status.Phase = "idle"
 		}
 	}
-	e.status.Message = "内置 TFTP 服务已停止。"
+	e.status.Message = "本地刷机服务已停止。"
 	e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
 	snap := cloneTFTPStatus(e.status)
 	e.mu.Unlock()
@@ -549,38 +792,35 @@ func (e *TFTPRecoveryEngine) RestoreNetwork(ctx context.Context, adapterName str
 		}
 	}
 
-	// Probe http://192.168.10.1 to confirm Cudy stock is back
+	// Probe http://192.168.10.1 (compatible with 192.168.1.1) to confirm Cudy stock is back
 	stockOK := false
 	stockDetail := "已恢复有线网卡 DHCP 并清理临时防火墙规则；暂未探测到 192.168.10.1（路由器可能仍在重启最后几秒，可稍后打开 http://192.168.10.1 确认）。"
-	if e.deps.toolDeps != nil {
-		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if ok, hitIP, _ := e.probeStockReady(ctx); ok {
+		stockOK = true
+		stockDetail = fmt.Sprintf("验证通过！已探测到 Cudy 原厂管理页（http://%s），路由器已成功刷回原厂系统。", hitIP)
+	} else if e.deps.toolDeps != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		fp := e.deps.toolDeps.runRouterFingerprint(probeCtx, "192.168.10.1", 80)
 		cancel()
-		if fp.OK && fp.Stage == "cudy_stock" {
-			stockOK = true
-			stockDetail = "验证通过！已探测到 Cudy 原厂管理页（http://192.168.10.1），路由器已成功刷回原厂系统。"
-		} else if fp.OK && fp.Stage != "unreachable" && fp.Stage != "error" {
+		if fp.OK && fp.Stage != "unreachable" && fp.Stage != "error" {
 			stockDetail = fmt.Sprintf("192.168.10.1 已响应（阶段：%s），请打开 http://192.168.10.1 查看。", fp.Stage)
 		}
 	}
 
-	var ethAdapters []OnboardNICInfo
-	if e.deps.toolDeps != nil && e.deps.toolDeps.collectNICs != nil {
-		for _, nic := range e.deps.toolDeps.collectNICs(ctx) {
-			if nic.Type == "ethernet" {
-				ethAdapters = append(ethAdapters, nic)
-			}
-		}
-	}
+	ethAdapters := e.collectEthernetAdapters(ctx)
 
 	hasBackup, backedUp, _ := e.readBackupSummary()
 	e.mu.Lock()
+	e.autoRestored = true
 	e.status.OK = true
 	e.status.Error = ""
 	e.status.Phase = "restored"
 	e.status.NetworkPrepared = false
 	e.status.ServerRunning = false
 	e.status.FlashCountdownSec = 0
+	e.status.AutoRestoring = false
+	e.status.AutoRestoreDone = true
+	e.status.AutoProbeTimeout = false
 	e.status.HasNICBackup = hasBackup
 	e.status.BackedUpAdapters = backedUp
 	e.status.EthernetAdapters = ethAdapters
@@ -588,8 +828,12 @@ func (e *TFTPRecoveryEngine) RestoreNetwork(ctx context.Context, adapterName str
 	e.status.StockVerifyDetail = stockDetail
 	e.status.Message = stockDetail
 	e.status.UpdatedAt = e.deps.nowFn().Format(time.RFC3339)
+	onRestored := e.deps.onStockRestored
 	snap := cloneTFTPStatus(e.status)
 	e.mu.Unlock()
+	if onRestored != nil {
+		onRestored()
+	}
 	return snap
 }
 

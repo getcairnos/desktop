@@ -587,6 +587,7 @@ func stopRunningHelperGracefully(maxWait time.Duration) {
 	}
 	if others := findOtherCairnHelperPIDs(selfPID); len(others) > 0 {
 		forceKillPIDsHidden(others)
+		ClosePanelWindows()
 		killDeadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(killDeadline) {
 			time.Sleep(150 * time.Millisecond)

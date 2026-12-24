@@ -301,7 +301,7 @@ func TestV1131BeginnerStep1AndTelemetryUIContracts(t *testing.T) {
 		`id="btnWizOpenOnboardQuickStart"`,
 		`新路由一键开箱刷机`,
 		`id="btnWizOpenTFTPRecovery"`,
-		`刷回原厂 / TFTP 救砖`,
+		`刷回原厂 / 救砖恢复`,
 		`id="telemetryFlywheelCard"`,
 		`合规避坑雷达`,
 		`id="chkTelemetryOptIn"`,

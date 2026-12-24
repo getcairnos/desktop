@@ -70,6 +70,11 @@ func TestV1140VersionAndCleanUIContracts(t *testing.T) {
 }
 
 func TestV1140Step6SetupRouterAndPair_ValidationAndGuards(t *testing.T) {
+	tmpEnv := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmpEnv)
+	t.Setenv("XDG_CONFIG_HOME", tmpEnv)
+	t.Setenv("HOME", tmpEnv)
+
 	eng := newOnboardWizardEngineWithDeps(onboardWizardDeps{
 		setupRouterPassword: func(_ context.Context, _ string, _ int, _ string) ([]*http.Cookie, error) {
 			t.Fatalf("setupRouterPassword must not be called on invalid input")
@@ -145,6 +150,11 @@ func TestV1140Step6SetupRouterAndPair_ValidationAndGuards(t *testing.T) {
 }
 
 func TestV1140Step6SetupRouterAndPair_HappyPathAndZeroSecretLeak(t *testing.T) {
+	tmpEnv := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmpEnv)
+	t.Setenv("XDG_CONFIG_HOME", tmpEnv)
+	t.Setenv("HOME", tmpEnv)
+
 	const secretPw = "SuperSecretCairn#2026"
 	var sawGateway string
 	var sawCookies int

@@ -17,6 +17,7 @@ import (
 const (
 	AppVersion        = "1.14.8"
 	AppNameCN         = "AI 电脑助手"
+	PanelWindowTitle  = "成蹊 CairnOS · AI 电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"
 	DefaultRouterPort = 80

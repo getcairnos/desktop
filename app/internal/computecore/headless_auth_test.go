@@ -247,6 +247,28 @@ func TestHeadlessAuthHelperProcess(t *testing.T) {
 		fmt.Println("https://claude.ai/oauth/authorize?client_id=test")
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
+	case "gemini_echo_stdin_and_output":
+		// Verify Gemini env vars are set properly and NO_BROWSER is absent.
+		fmt.Printf("ENV_GCA=%s ENV_DISPLAY=%s ENV_BROWSER=%s ENV_NO_BROWSER=%s\n",
+			os.Getenv("GOOGLE_GENAI_USE_GCA"),
+			os.Getenv("DISPLAY"),
+			os.Getenv("BROWSER"),
+			os.Getenv("NO_BROWSER"),
+		)
+		fmt.Fprintln(os.Stderr, "STDERR_PASSTHROUGH_LINE: starting oauth check")
+		fmt.Println("https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A45678%2Foauth2callback&response_type=code")
+		fmt.Println("callback received: http://localhost:45678/oauth2callback?code=secret-should-redact")
+		sc := bufio.NewScanner(os.Stdin)
+		if sc.Scan() {
+			fmt.Printf("STDIN_LINE_1=%s\n", sc.Text())
+		}
+		if os.Getenv("CAIRN_AUTH_EXPECT_ONE_LINE") == "1" {
+			os.Exit(0)
+		}
+		if sc.Scan() {
+			fmt.Printf("STDIN_LINE_2=%s\n", sc.Text())
+		}
+		os.Exit(0)
 	}
 }
 
@@ -410,4 +432,128 @@ func (l *lockedBuffer) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.buf.Write(p)
+}
+
+func TestHeadlessAuthGeminiEnvStdinPassthroughAndLoopbackNoPortContention(t *testing.T) {
+	t.Run("gemini env sets GCA/DISPLAY/BROWSER and strips NO_BROWSER", func(t *testing.T) {
+		env := headlessAuthEnv([]string{"PATH=/usr/bin", "NO_BROWSER=1", "WAYLAND_DISPLAY=wayland-0", "DISPLAY="}, "gemini")
+		m := make(map[string]string, len(env))
+		for _, kv := range env {
+			if idx := strings.IndexByte(kv, '='); idx >= 0 {
+				m[kv[:idx]] = kv[idx+1:]
+			}
+		}
+		if m["GOOGLE_GENAI_USE_GCA"] != "true" || m["DISPLAY"] != ":99" || m["BROWSER"] != "echo" {
+			t.Fatalf("unexpected gemini env: %+v", m)
+		}
+		if _, hasNoBrowser := m["NO_BROWSER"]; hasNoBrowser {
+			t.Fatalf("gemini env must NOT contain NO_BROWSER, got %+v", m)
+		}
+		if _, hasWayland := m["WAYLAND_DISPLAY"]; hasWayland {
+			t.Fatalf("gemini env must NOT contain WAYLAND_DISPLAY, got %+v", m)
+		}
+	})
+
+	t.Run("scanPipe forwards sanitized stdout/stderr and gemini pre-feeds y\\n before opts.Stdin", func(t *testing.T) {
+		var outBuf, errBuf bytes.Buffer
+		var ioMu sync.Mutex
+		res, err := RunHeadlessAuth(context.Background(), HeadlessAuthOptions{
+			Target:  "gemini",
+			BindIP:  "127.0.0.1",
+			Timeout: 10 * time.Second,
+			HomeDir: t.TempDir(),
+			Stdin:   strings.NewReader("extra-user-input\n"),
+			Stdout:  &lockedBuffer{buf: &outBuf, mu: &ioMu},
+			Stderr:  &lockedBuffer{buf: &errBuf, mu: &ioMu},
+			BuildCommandFn: func(ctx context.Context, target string) (*exec.Cmd, error) {
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHeadlessAuthHelperProcess")
+				cmd.Env = append(os.Environ(), "CAIRN_AUTH_HELPER_MODE=gemini_echo_stdin_and_output", "NO_BROWSER=1")
+				return cmd, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunHeadlessAuth(gemini) failed: %v (stdout=%s stderr=%s)", err, outBuf.String(), errBuf.String())
+		}
+		if res.LocalCallbackPort != 45678 {
+			t.Fatalf("expected LocalCallbackPort=45678, got %+v", res)
+		}
+		outStr := outBuf.String()
+		errStr := errBuf.String()
+		if !strings.Contains(outStr, "ENV_GCA=true ENV_DISPLAY=:99 ENV_BROWSER=echo ENV_NO_BROWSER=") {
+			t.Fatalf("unexpected gemini env in child stdout: %s", outStr)
+		}
+		if !strings.Contains(outStr, "STDIN_LINE_1=y") || !strings.Contains(outStr, "STDIN_LINE_2=extra-user-input") {
+			t.Fatalf("expected auto y + Stdin passthrough, got stdout: %s", outStr)
+		}
+		if !strings.Contains(errStr, "STDERR_PASSTHROUGH_LINE: starting oauth check") {
+			t.Fatalf("expected stderr to be forwarded without swallowing, got stderr: %s", errStr)
+		}
+		if strings.Contains(outStr, "secret-should-redact") {
+			t.Fatalf("expected sensitive code query param to be redacted in forwarded stdout: %s", outStr)
+		}
+	})
+
+	t.Run("gemini with non-EOF blocking Stdin does not hang cmd.Wait on child exit", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		defer pr.Close()
+
+		var outBuf, errBuf bytes.Buffer
+		var ioMu sync.Mutex
+		doneCh := make(chan error, 1)
+		go func() {
+			_, runErr := RunHeadlessAuth(context.Background(), HeadlessAuthOptions{
+				Target:  "gemini",
+				BindIP:  "127.0.0.1",
+				Timeout: 5 * time.Second,
+				HomeDir: t.TempDir(),
+				Stdin:   pr,
+				Stdout:  &lockedBuffer{buf: &outBuf, mu: &ioMu},
+				Stderr:  &lockedBuffer{buf: &errBuf, mu: &ioMu},
+				BuildCommandFn: func(ctx context.Context, target string) (*exec.Cmd, error) {
+					cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHeadlessAuthHelperProcess")
+					cmd.Env = append(os.Environ(), "CAIRN_AUTH_HELPER_MODE=gemini_echo_stdin_and_output", "CAIRN_AUTH_EXPECT_ONE_LINE=1")
+					return cmd, nil
+				},
+			})
+			doneCh <- runErr
+		}()
+
+		select {
+		case runErr := <-doneCh:
+			if runErr != nil {
+				t.Fatalf("RunHeadlessAuth(gemini) with blocking Stdin failed: %v", runErr)
+			}
+			if !strings.Contains(outBuf.String(), "STDIN_LINE_1=y") {
+				t.Fatalf("expected auto y\\n in stdout, got: %s", outBuf.String())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RunHeadlessAuth(gemini) hung waiting on non-EOF Stdin after child exited")
+		}
+	})
+
+	t.Run("bindIP 127.0.0.1 never contends for 127.0.0.1:<cbPort>", func(t *testing.T) {
+		probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("probe port failed: %v", err)
+		}
+		freePort := probeLn.Addr().(*net.TCPAddr).Port
+		_ = probeLn.Close()
+
+		fw, err := StartLoopbackCallbackForwarder("127.0.0.1", freePort, 50*time.Millisecond, nil)
+		if err != nil {
+			t.Fatalf("StartLoopbackCallbackForwarder(127.0.0.1) failed: %v", err)
+		}
+		defer fw.Close()
+
+		if fw.ListenPort() == freePort {
+			t.Fatalf("LoopbackCallbackForwarder must not bind targetLocalPort %d on 127.0.0.1", freePort)
+		}
+		// Verify the child CLI can still bind 127.0.0.1:<freePort> without EADDRINUSE!
+		cliLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", freePort))
+		if err != nil {
+			t.Fatalf("expected 127.0.0.1:%d to remain free for child CLI, got: %v", freePort, err)
+		}
+		_ = cliLn.Close()
+	})
 }

@@ -331,3 +331,71 @@ func TestSanitizeCLIModelArgBlocksFlagInjection(t *testing.T) {
 		t.Fatal("expected resolveGatewayModelRoute to reject flag injection in model arg")
 	}
 }
+
+func TestResolveDefaultHomeDirFallbacks(t *testing.T) {
+	emptyEnv := func(string) string { return "" }
+	errHome := func() (string, error) { return "", os.ErrNotExist }
+
+	// 1. Falls back to currentUserHome when env and os.UserHomeDir are empty (systemd without HOME).
+	if got := resolveDefaultHomeDir(emptyEnv, errHome, func() string { return "/home/ops" }, "linux", 1000); got != "/home/ops" {
+		t.Fatalf("expected /home/ops fallback, got %q", got)
+	}
+	// 2. Falls back to /root when running as euid=0 on Linux and all lookups return empty.
+	if got := resolveDefaultHomeDir(emptyEnv, errHome, func() string { return "" }, "linux", 0); got != "/root" {
+		t.Fatalf("expected /root fallback for linux euid=0, got %q", got)
+	}
+	// 3. Does NOT fall back to /root on non-root euid or Windows.
+	if got := resolveDefaultHomeDir(emptyEnv, errHome, func() string { return "" }, "linux", 1000); got != "" {
+		t.Fatalf("expected empty home for non-root linux without lookup, got %q", got)
+	}
+	if got := resolveDefaultHomeDir(emptyEnv, errHome, func() string { return "" }, "windows", 0); got != "" {
+		t.Fatalf("expected empty home on windows without lookup, got %q", got)
+	}
+}
+
+func TestScannerDoesNotReadRelativeCredPathsWhenHomeEmpty(t *testing.T) {
+	tmp := t.TempDir()
+	// Create fake relative credential files inside tmp and chdir into tmp.
+	for _, rel := range []string{
+		filepath.Join(".gemini", "oauth_creds.json"),
+		filepath.Join(".codex", "auth.json"),
+		filepath.Join(".claude", ".credentials.json"),
+	} {
+		full := filepath.Join(tmp, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatalf("mkdir failed: %v", err)
+		}
+		if err := os.WriteFile(full, []byte(`{"token":"fake"}`), 0600); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd failed: %v", err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatalf("chdir failed: %v", err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	opts := ComputeScannerOptions{
+		Env:        PathsEnv{UserProfile: ""},
+		LookPathFn: func(name string) (string, error) { return "/usr/local/bin/" + name, nil },
+		VersionFn:  func(ctx context.Context, binPath string) string { return "1.0.0" },
+		ExtraEnv: map[string]string{
+			"ANTHROPIC_API_KEY": "",
+			"OPENAI_API_KEY":    "",
+			"GEMINI_API_KEY":    "",
+			"GOOGLE_API_KEY":    "",
+		},
+	}
+	if info := probeGeminiCLI(context.Background(), opts); info.AuthReady {
+		t.Fatalf("probeGeminiCLI must not read relative .gemini/oauth_creds.json when UserProfile is empty")
+	}
+	if info := probeCodexCLI(context.Background(), opts); info.AuthReady {
+		t.Fatalf("probeCodexCLI must not read relative .codex/auth.json when UserProfile is empty")
+	}
+	if info := probeClaudeCLI(context.Background(), opts); info.AuthReady {
+		t.Fatalf("probeClaudeCLI must not read relative .claude/.credentials.json when UserProfile is empty")
+	}
+}
