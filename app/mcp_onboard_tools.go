@@ -107,6 +107,19 @@ type OnboardFirmwareArtifactManifest struct {
 	SizeBytes   int64  `json:"size_bytes,omitempty"`
 }
 
+type OnboardStockRecoveryManifest struct {
+	Version      string `json:"version,omitempty"`
+	Type         string `json:"type,omitempty"`
+	Filename     string `json:"filename"`
+	URL          string `json:"url"`
+	FallbackURL  string `json:"fallback_url,omitempty"`
+	SHA256       string `json:"sha256"`
+	SizeBytes    int64  `json:"size_bytes,omitempty"`
+	TFTPFilename string `json:"tftp_filename,omitempty"`
+	TFTPServerIP string `json:"tftp_server_ip,omitempty"`
+	TFTPClientIP string `json:"tftp_client_ip,omitempty"`
+}
+
 type OnboardDeviceManifest struct {
 	Status         string                           `json:"status"`
 	DisplayName    string                           `json:"display_name"`
@@ -119,6 +132,7 @@ type OnboardDeviceManifest struct {
 	FallbackURL    string                           `json:"fallback_url,omitempty"`
 	Intermediate   *OnboardFirmwareArtifactManifest `json:"intermediate,omitempty"`
 	CairnOS        *OnboardFirmwareArtifactManifest `json:"cairnos,omitempty"`
+	StockRecovery  *OnboardStockRecoveryManifest    `json:"stock_recovery,omitempty"`
 }
 
 type OnboardFirmwareManifest struct {
@@ -314,11 +328,17 @@ func (c *pureGoOpenWrtSSHClient) UploadFile(ctx context.Context, localPath, remo
 	var errBuf strings.Builder
 	sess.Stderr = &errBuf
 
-	// Only allow constant safe target path /tmp/cairn-install.tar.gz
-	if remotePath != "/tmp/cairn-install.tar.gz" {
+	// Only allow constant safe target paths /tmp/cairn-install.tar.gz or /tmp/cairn-install.run
+	var remoteCmd string
+	switch remotePath {
+	case "/tmp/cairn-install.tar.gz":
+		remoteCmd = "cat > /tmp/cairn-install.tar.gz"
+	case "/tmp/cairn-install.run":
+		remoteCmd = "cat > /tmp/cairn-install.run"
+	default:
 		return fmt.Errorf("安全限制：拒绝写入非受控远端路径 %q", remotePath)
 	}
-	if err := sess.Start("cat > /tmp/cairn-install.tar.gz"); err != nil {
+	if err := sess.Start(remoteCmd); err != nil {
 		return fmt.Errorf("启动远端接收流失败: %w", err)
 	}
 	_, copyErr := io.Copy(stdin, f)
@@ -391,8 +411,11 @@ func isExpectedSubnetSwitchSSHDisconnect(err error, output string) bool {
 		"[6/6]",
 		"ADR-068",
 		"192.168.123.1",
+		"192.168.103.1",
+		"CAIRNOS",
 		"/ETC/INIT.D/NETWORK",
 		"NETWORK RESTART",
+		"REBOOT",
 	} {
 		if strings.Contains(up, marker) {
 			return true
@@ -622,8 +645,8 @@ func validateFlashFilePathInDirs(baseDirs []string, rawPath string) (string, err
 		return "", fmt.Errorf("安全限制：tarball_path 必须位于允许的固件目录内（%s）", strings.Join(resolvedBases, " 或 "))
 	}
 	low := strings.ToLower(realTarget)
-	if !strings.HasSuffix(low, ".tar.gz") && !strings.HasSuffix(low, ".tgz") {
-		return "", errors.New("tarball_path 必须为 .tar.gz 或 .tgz 安装包")
+	if !strings.HasSuffix(low, ".tar.gz") && !strings.HasSuffix(low, ".tgz") && !strings.HasSuffix(low, ".run") {
+		return "", errors.New("tarball_path 必须为 .tar.gz、.tgz 或 .run 安装包")
 	}
 	return realTarget, nil
 }
@@ -1192,66 +1215,92 @@ func (d *onboardToolDeps) downloadAndVerifyArtifact(ctx context.Context, destDir
 		_ = os.Remove(destPath)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return OnboardDownloadedFile{}, err
-	}
-	req.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
-	resp, err := d.getCOSClient().Do(req)
-	if err != nil {
-		return OnboardDownloadedFile{}, fmt.Errorf("下载 %s 失败: %w", safeName, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return OnboardDownloadedFile{}, fmt.Errorf("下载 %s 返回 HTTP %d", safeName, resp.StatusCode)
-	}
-
-	partPath := destPath + ".part"
-	_ = os.Remove(partPath)
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return OnboardDownloadedFile{}, fmt.Errorf("创建临时文件失败: %w", err)
-	}
-
-	h := sha256.New()
-	limited := io.LimitReader(resp.Body, onboardMaxFirmwareBytes+1)
-	written, copyErr := io.Copy(io.MultiWriter(f, h), limited)
-	closeErr := f.Close()
-	if copyErr != nil || closeErr != nil {
-		_ = os.Remove(partPath)
-		if copyErr != nil {
-			return OnboardDownloadedFile{}, fmt.Errorf("写入 %s 失败: %w", safeName, copyErr)
+	urls := []string{dlURL}
+	if fb := strings.TrimSpace(art.FallbackURL); fb != "" && !strings.EqualFold(fb, dlURL) {
+		if validFB, fbErr := validateHTTPSURL(fb); fbErr == nil {
+			urls = append(urls, validFB)
 		}
-		return OnboardDownloadedFile{}, fmt.Errorf("关闭 %s 失败: %w", safeName, closeErr)
-	}
-	if written > onboardMaxFirmwareBytes {
-		_ = os.Remove(partPath)
-		return OnboardDownloadedFile{}, fmt.Errorf("文件 %s 超出安全大小上限 (%d bytes)", safeName, onboardMaxFirmwareBytes)
 	}
 
-	gotHash := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(gotHash, expectedHash) {
-		// Mandatory: delete mismatched file immediately
-		_ = os.Remove(partPath)
-		_ = os.Remove(destPath)
-		return OnboardDownloadedFile{}, fmt.Errorf("SHA-256 校验失败（已自动删除异常文件）：期望 %s，实际 %s", expectedHash, gotHash)
-	}
+	var lastErr error
+	for idx, curURL := range urls {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, curURL, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
+		resp, err := d.getCOSClient().Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("下载 %s 失败: %w", safeName, err)
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("下载 %s 返回 HTTP %d", safeName, resp.StatusCode)
+			continue
+		}
 
-	if err := atomicReplaceFile(partPath, destPath); err != nil {
+		partPath := destPath + ".part"
 		_ = os.Remove(partPath)
-		return OnboardDownloadedFile{}, fmt.Errorf("落盘 %s 失败: %w", safeName, err)
-	}
+		f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			resp.Body.Close()
+			return OnboardDownloadedFile{}, fmt.Errorf("创建临时文件失败: %w", err)
+		}
 
-	return OnboardDownloadedFile{
-		Role:      role,
-		Filename:  safeName,
-		LocalPath: destPath,
-		SHA256:    gotHash,
-		SizeBytes: written,
-		Cached:    false,
-		Version:   art.Version,
-		Type:      art.Type,
-	}, nil
+		h := sha256.New()
+		limited := io.LimitReader(resp.Body, onboardMaxFirmwareBytes+1)
+		written, copyErr := io.Copy(io.MultiWriter(f, h), limited)
+		closeErr := f.Close()
+		resp.Body.Close()
+		if copyErr != nil || closeErr != nil {
+			_ = os.Remove(partPath)
+			if copyErr != nil {
+				lastErr = fmt.Errorf("写入 %s 失败: %w", safeName, copyErr)
+			} else {
+				lastErr = fmt.Errorf("关闭 %s 失败: %w", safeName, closeErr)
+			}
+			continue
+		}
+		if written > onboardMaxFirmwareBytes {
+			_ = os.Remove(partPath)
+			lastErr = fmt.Errorf("文件 %s 超出安全大小上限 (%d bytes)", safeName, onboardMaxFirmwareBytes)
+			continue
+		}
+
+		gotHash := hex.EncodeToString(h.Sum(nil))
+		if !strings.EqualFold(gotHash, expectedHash) {
+			// Mandatory: delete mismatched file immediately
+			_ = os.Remove(partPath)
+			_ = os.Remove(destPath)
+			lastErr = fmt.Errorf("SHA-256 校验失败（已自动删除异常文件）：期望 %s，实际 %s", expectedHash, gotHash)
+			if idx+1 < len(urls) {
+				continue
+			}
+			return OnboardDownloadedFile{}, lastErr
+		}
+
+		if err := atomicReplaceFile(partPath, destPath); err != nil {
+			_ = os.Remove(partPath)
+			return OnboardDownloadedFile{}, fmt.Errorf("落盘 %s 失败: %w", safeName, err)
+		}
+
+		return OnboardDownloadedFile{
+			Role:      role,
+			Filename:  safeName,
+			LocalPath: destPath,
+			SHA256:    gotHash,
+			SizeBytes: written,
+			Cached:    false,
+			Version:   art.Version,
+			Type:      art.Type,
+		}, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("下载 %s 失败", safeName)
+	}
+	return OnboardDownloadedFile{}, lastErr
 }
 
 // Tool 3: onboard_firmware_fetch
@@ -1516,7 +1565,7 @@ func (d *onboardToolDeps) runFlashWatch(ctx context.Context, action, gatewayIP s
 			Message:               fp.Detail,
 		}
 
-	case "install_tarball":
+	case "install_tarball", "install_run":
 		cleanIP, err := validateRFC1918IP(gatewayIP)
 		if err != nil {
 			return OnboardFlashWatchResult{OK: false, Action: act, WatchStatus: "error", Error: err.Error()}
@@ -1540,8 +1589,13 @@ func (d *onboardToolDeps) runFlashWatch(ctx context.Context, action, gatewayIP s
 		}
 
 		steps := []string{}
-		const remoteTarballPath = "/tmp/cairn-install.tar.gz"
-		const remoteInstallCmd = "rm -rf /tmp/cairn-install && mkdir -p /tmp/cairn-install && tar -xzf /tmp/cairn-install.tar.gz -C /tmp/cairn-install && cd /tmp/cairn-install && sh install.sh"
+		isRunInstaller := act == "install_run" || strings.HasSuffix(strings.ToLower(validTarball), ".run")
+		remoteTarballPath := "/tmp/cairn-install.tar.gz"
+		remoteInstallCmd := "rm -rf /tmp/cairn-install && mkdir -p /tmp/cairn-install && tar -xzf /tmp/cairn-install.tar.gz -C /tmp/cairn-install && cd /tmp/cairn-install && sh install.sh"
+		if isRunInstaller {
+			remoteTarballPath = "/tmp/cairn-install.run"
+			remoteInstallCmd = "trap 'rm -f /tmp/cairn-install.run' EXIT; chmod +x /tmp/cairn-install.run && sh /tmp/cairn-install.run"
+		}
 
 		// Prefer pure-Go golang.org/x/crypto/ssh (avoids Windows external ssh.exe BatchMode exit 255 on empty-password Dropbear).
 		// Legacy runCmd path is only used when unit tests inject a custom runCmd mock without dialSSH.
@@ -1587,7 +1641,13 @@ func (d *onboardToolDeps) runFlashWatch(ctx context.Context, action, gatewayIP s
 			}
 			steps = append(steps, fmt.Sprintf("board_name 校验通过: %s", boardName))
 
-			// Step 2: Stream tarball over pure-Go SSH session directly to /tmp/cairn-install.tar.gz
+			// Step 1.5: Clean any stale /tmp/cairn-install.run before uploading so retries never accumulate tmpfs usage
+			if isRunInstaller {
+				_, _ = sshCli.Run(ctx, "rm -f /tmp/cairn-install.run")
+				steps = append(steps, "已清理旧版 /tmp/cairn-install.run 缓存")
+			}
+
+			// Step 2: Stream installer over pure-Go SSH session directly to remoteTarballPath
 			if err := sshCli.UploadFile(ctx, validTarball, remoteTarballPath); err != nil {
 				return OnboardFlashWatchResult{
 					OK:           false,
@@ -1599,12 +1659,12 @@ func (d *onboardToolDeps) runFlashWatch(ctx context.Context, action, gatewayIP s
 					Error:        fmt.Sprintf("SSH 流式上传安装包失败: %v", err),
 				}
 			}
-			steps = append(steps, "纯 Go SSH 流式上传至 /tmp/cairn-install.tar.gz 成功")
+			steps = append(steps, fmt.Sprintf("纯 Go SSH 流式上传至 %s 成功", remoteTarballPath))
 
 			// Step 3: Constant remote shell command (zero user-controlled interpolation)
 			if instOut, err := sshCli.Run(ctx, remoteInstallCmd); err != nil {
 				if ctx.Err() == nil && isExpectedSubnetSwitchSSHDisconnect(err, instOut) {
-					steps = append(steps, "远端 install.sh 已触发切网段重启（192.168.123.1），旧 IP SSH 预期内断链")
+					steps = append(steps, "远端安装脚本已触发切网段或重启，旧 IP SSH 预期内断链")
 				} else {
 					return OnboardFlashWatchResult{
 						OK:           false,
@@ -1613,9 +1673,11 @@ func (d *onboardToolDeps) runFlashWatch(ctx context.Context, action, gatewayIP s
 						WatchStatus:  "error",
 						BoardName:    boardName,
 						InstallSteps: steps,
-						Error:        fmt.Sprintf("执行 install.sh 失败: %v (%s)", err, strings.TrimSpace(instOut)),
+						Error:        fmt.Sprintf("执行远端安装脚本失败: %v (%s)", err, strings.TrimSpace(instOut)),
 					}
 				}
+			} else if isRunInstaller {
+				steps = append(steps, "远端执行 sh /tmp/cairn-install.run 完成")
 			} else {
 				steps = append(steps, "远端解压并执行 sh install.sh 完成")
 			}
@@ -1664,6 +1726,13 @@ func (d *onboardToolDeps) runFlashWatch(ctx context.Context, action, gatewayIP s
 			}
 		}
 		steps = append(steps, fmt.Sprintf("board_name 校验通过: %s", boardName))
+
+		// Step 1.5: Clean any stale /tmp/cairn-install.run before uploading
+		if isRunInstaller {
+			cleanArgs := append(append([]string{}, sshCommon...), sshTarget, "rm -f /tmp/cairn-install.run")
+			_, _ = d.runCmd(ctx, "ssh", cleanArgs...)
+			steps = append(steps, "已清理旧版 /tmp/cairn-install.run 缓存")
+		}
 
 		// Step 2: Mandatory `scp -O` upload (OpenWrt 25.12 has no sftp-server by default)
 		scpArgs := append([]string{"-O"}, sshCommon...)

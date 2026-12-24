@@ -51,6 +51,7 @@ type RouterHelperMeta struct {
 	Filename       string `json:"filename,omitempty"`
 	Version        string `json:"version,omitempty"`
 	VersionDisplay string `json:"version_display,omitempty"`
+	MinCoreVersion string `json:"min_core_version,omitempty"`
 	SHA256         string `json:"sha256,omitempty"`
 	SizeBytes      int64  `json:"size_bytes,omitempty"`
 	ZipFilename    string `json:"zip_filename,omitempty"`

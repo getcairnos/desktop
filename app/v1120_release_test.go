@@ -294,13 +294,13 @@ func TestV1120WiFiDisableEndpointRejectsCrossOriginAndInjection(t *testing.T) {
 }
 
 func TestV1120BeginnerWizardUIAndPureWhiteCompliance(t *testing.T) {
-	if AppVersion != "1.12.1" {
-		t.Fatalf("expected AppVersion 1.12.1, got %q", AppVersion)
+	if AppVersion != "1.14.6" {
+		t.Fatalf("expected AppVersion 1.14.6, got %q", AppVersion)
 	}
-	if cairnVersionedIconFileName(AppVersion) != "cairn_v1121.ico" {
+	if cairnVersionedIconFileName(AppVersion) != "cairn_v1146.ico" {
 		t.Fatalf("unexpected cairn icon name: %s", cairnVersionedIconFileName(AppVersion))
 	}
-	if vaultVersionedIconFileName(AppVersion) != "vault_v1121.ico" {
+	if vaultVersionedIconFileName(AppVersion) != "vault_v1146.ico" {
 		t.Fatalf("unexpected vault icon name: %s", vaultVersionedIconFileName(AppVersion))
 	}
 
@@ -328,7 +328,7 @@ func TestV1120BeginnerWizardUIAndPureWhiteCompliance(t *testing.T) {
 		`id="wizSubstepLaunch"`,
 		`id="btnOpenBeginnerWizardOverview"`,
 		`id="btnOpenBeginnerWizardSettings"`,
-		`v1.12.1 · CairnOS`,
+		`v1.14.6 · CairnOS`,
 	} {
 		if !strings.Contains(panelBodyHTML, req) {
 			t.Errorf("panelBodyHTML missing v1.12.0 element %q", req)

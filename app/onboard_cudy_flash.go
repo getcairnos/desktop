@@ -986,6 +986,179 @@ func (d *onboardToolDeps) runFlashCudyStock(ctx context.Context, gatewayIP strin
 	}
 }
 
+// tryCudyFirstBootAutoSetPassword attempts a single-shot, zero-browser initial password creation
+// on a brand-new Cudy stock router showing the first-boot password creation page.
+// Safety invariants:
+//   - Strict RFC1918 + never 192.168.101.1.
+//   - Single-shot ONLY: sends at most 1 POST if and only if a valid same-origin <form> with
+//     recognized password input field(s) is found; NEVER retries or brute-forces.
+//   - On any unrecognized form, lockout, or HTTP/verification failure, returns (false, reason)
+//     so the caller gracefully falls back to the guided need_first_boot_password flow.
+func tryCudyFirstBootAutoSetPassword(ctx context.Context, td *onboardToolDeps, gatewayIP string, port int, newPassword string) (bool, string) {
+	cleanIP, err := validateRFC1918IP(gatewayIP)
+	if err != nil {
+		return false, err.Error()
+	}
+	if cleanIP == cudyProtectedProdGatewayIP {
+		return false, "安全红线：禁止操作生产主力路由 192.168.101.1"
+	}
+	cleanPort, err := validateOnboardPort(port)
+	if err != nil {
+		return false, err.Error()
+	}
+	pw := newPassword
+	if pw == "" {
+		pw = defaultCudyStockPassword
+	}
+	if len(pw) < 8 || len(pw) > 64 {
+		return false, "首次设密密码长度必须在 8~64 位之间"
+	}
+
+	baseURL := RouterBaseURL(cleanIP, cleanPort)
+	baseParsed, err := url.Parse(baseURL)
+	if err != nil {
+		return false, err.Error()
+	}
+	client := td.newDirectLANClient(10 * time.Second)
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	// Step 1: Read-only GET /cgi-bin/luci/ (follow at most 1 same-origin meta-refresh hop)
+	pageURL := baseURL + cudyLuciLoginPath
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+	if err != nil {
+		return false, err.Error()
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, fmt.Sprintf("读取原厂首次设密页失败: %v", err)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, cudyMaxHTMLResponseBytes))
+	resp.Body.Close()
+	body := string(raw)
+
+	if !isCudyFirstBootHTML(body) {
+		if hopURL := extractMetaRefreshSameOriginURL(resp.Request, baseURL, body); hopURL != "" {
+			hopReq, hErr := http.NewRequestWithContext(ctx, http.MethodGet, hopURL, nil)
+			if hErr == nil {
+				if hopResp, dErr := client.Do(hopReq); dErr == nil {
+					hopRaw, _ := io.ReadAll(io.LimitReader(hopResp.Body, cudyMaxHTMLResponseBytes))
+					hopResp.Body.Close()
+					body = string(hopRaw)
+				}
+			}
+		}
+	}
+	if !isCudyFirstBootHTML(body) {
+		return false, "页面未处于首次未设密状态"
+	}
+	if cudyIsLockedOut(body) {
+		return false, "原厂管理页处于防爆破锁定状态，已中止"
+	}
+
+	// Step 2: Must contain a recognizable <form> with at least one password field
+	if !strings.Contains(strings.ToLower(body), "<form") {
+		return false, "未识别到标准首次设密表单（已安全降级为手动设密引导）"
+	}
+	form := parseHTMLForm(body, cudyLuciLoginPath)
+	actionURL, err := resolveSameOriginURL(baseParsed, form.Action, cudyLuciLoginPath)
+	if err != nil {
+		return false, fmt.Sprintf("首次设密表单 action 越界: %v", err)
+	}
+
+	// Locate recognized password & optional confirm fields
+	primaryPwField := ""
+	confirmPwField := ""
+	for _, f := range form.Fields {
+		lowName := strings.ToLower(strings.TrimSpace(f.Name))
+		if lowName == "" {
+			continue
+		}
+		switch lowName {
+		case "luci_password", "luci_password_create", "password", "new_password":
+			if primaryPwField == "" {
+				primaryPwField = f.Name
+			}
+		case "luci_password_confirm", "confirm_password", "password_confirm", "password2", "luci_password2":
+			if confirmPwField == "" {
+				confirmPwField = f.Name
+			}
+		}
+	}
+	if primaryPwField == "" {
+		return false, "未识别到标准首次设密密码字段（已安全降级为手动设密引导）"
+	}
+
+	// Fetch fresh token if available (single read-only helper call)
+	freshToken, _, tokErr := cudyHTTPPostEmpty(ctx, client, baseURL+cudyLuciGetTokenPath, "")
+	if tokErr != nil || strings.TrimSpace(freshToken) == "" {
+		freshToken = form.value("token")
+	}
+	freshToken = strings.TrimSpace(freshToken)
+
+	formVals := url.Values{}
+	for _, f := range form.Fields {
+		if f.Name == "" || f.Type == "file" || f.Type == "submit" || f.Type == "button" {
+			continue
+		}
+		formVals.Set(f.Name, f.Value)
+	}
+	if csrfVal := form.value("_csrf"); csrfVal != "" {
+		formVals.Set("_csrf", csrfVal)
+	}
+	if freshToken != "" {
+		formVals.Set("token", freshToken)
+	}
+	formVals.Set("zonename", "Asia/Shanghai")
+	formVals.Set("timeclock", strconv.FormatInt(time.Now().Unix(), 10))
+	if formVals.Get("luci_language") == "" {
+		formVals.Set("luci_language", "auto")
+	}
+	if formVals.Get("luci_username") == "" {
+		formVals.Set("luci_username", "admin")
+	}
+	formVals.Set(primaryPwField, pw)
+	if confirmPwField != "" {
+		formVals.Set(confirmPwField, pw)
+	}
+
+	// Step 3: Strictly single-shot POST — NEVER retry
+	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, actionURL, strings.NewReader(formVals.Encode()))
+	if err != nil {
+		return false, err.Error()
+	}
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postResp, err := client.Do(postReq)
+	if err != nil {
+		return false, fmt.Sprintf("提交首次设密表单失败: %v", err)
+	}
+	postRaw, _ := io.ReadAll(io.LimitReader(postResp.Body, cudyMaxHTMLResponseBytes))
+	postResp.Body.Close()
+	postBody := string(postRaw)
+
+	if postResp.StatusCode == http.StatusForbidden || postResp.StatusCode == http.StatusUnauthorized || cudyIsLockedOut(postBody) {
+		return false, fmt.Sprintf("首次设密表单被原厂页面拒绝（HTTP %d）", postResp.StatusCode)
+	}
+
+	// Positive verification 1: sysauth cookie issued
+	if extractCookieHeader(postResp.Cookies(), "sysauth") != "" || extractCookieHeader(postResp.Cookies(), "sysauth_http") != "" {
+		return true, "已自动完成原厂首次设密（检测到 sysauth 会话）"
+	}
+	// Positive verification 2: same-origin redirect to /cgi-bin/luci/admin
+	if loc := strings.TrimSpace(postResp.Header.Get("Location")); loc != "" && (postResp.StatusCode == http.StatusFound || postResp.StatusCode == http.StatusSeeOther) {
+		if resolvedLoc, rErr := resolveSameOriginURL(baseParsed, loc, ""); rErr == nil && strings.Contains(strings.ToLower(resolvedLoc), "/cgi-bin/luci/admin") {
+			return true, "已自动完成原厂首次设密（已跳转管理页）"
+		}
+	}
+	// Positive verification 3: single read-only GET confirms first-boot screen is gone
+	afterHTML, afterStatus, afterErr := cudyHTTPGetText(ctx, client, baseURL+cudyLuciLoginPath, "")
+	if afterErr == nil && afterStatus == http.StatusOK && !isCudyFirstBootHTML(afterHTML) && !cudyIsLockedOut(afterHTML) {
+		return true, "已自动完成原厂首次设密（已切换至标准登录页）"
+	}
+	return false, "提交后页面仍停留在首次设密态，已安全降级为手动设密引导"
+}
+
 func (d *onboardToolDeps) resolveIntermediateManifest(ctx context.Context, model, manifestURL string) (*OnboardFirmwareArtifactManifest, error) {
 	explicitURL := strings.TrimSpace(manifestURL)
 	if explicitURL == "" {

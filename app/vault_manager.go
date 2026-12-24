@@ -793,6 +793,11 @@ func HardenVaultChromeProfile(profileDir, vaultName, themeColor string, ep *Exit
 	autogenTheme := ensureJSONObjectMap(autogenObj, "theme")
 	autogenTheme["color"] = chromeARGB
 
+	bookmarkBarObj := ensureJSONObjectMap(prefs, "bookmark_bar")
+	if _, exists := bookmarkBarObj["show_on_all_tabs"]; !exists {
+		bookmarkBarObj["show_on_all_tabs"] = true
+	}
+
 	if err := writeJSONMapAtomic(prefPath, prefs); err != nil {
 		return fmt.Errorf("写入安全舱 Preferences 失败: %w", err)
 	}
@@ -812,6 +817,102 @@ func HardenVaultChromeProfile(profileDir, vaultName, themeColor string, ep *Exit
 
 	if err := writeJSONMapAtomic(localStatePath, localState); err != nil {
 		return fmt.Errorf("写入安全舱 Local State 失败: %w", err)
+	}
+	return nil
+}
+
+// VaultDefaultBookmark defines a single official pre-seeded bookmark for a fresh AI Safe Cabin.
+type VaultDefaultBookmark struct {
+	Name string
+	URL  string
+}
+
+// DefaultVaultOfficialBookmarks returns the exact 8 pre-seeded official bookmarks for newly created AI Safe Cabins.
+func DefaultVaultOfficialBookmarks() []VaultDefaultBookmark {
+	return []VaultDefaultBookmark{
+		{Name: "ChatGPT", URL: "https://chatgpt.com/"},
+		{Name: "Claude", URL: "https://claude.ai/"},
+		{Name: "Gemini", URL: "https://gemini.google.com/"},
+		{Name: "Grok", URL: "https://grok.com/"},
+		{Name: "TikTok", URL: "https://www.tiktok.com/"},
+		{Name: "X", URL: "https://x.com/"},
+		{Name: "Facebook", URL: "https://www.facebook.com/"},
+		{Name: "YouTube", URL: "https://www.youtube.com/"},
+	}
+}
+
+// SeedVaultDefaultBookmarks writes Chromium's Default/Bookmarks JSON with the 8 official bookmarks
+// when creating a fresh AI Safe Cabin. Strictly non-destructive: if Default/Bookmarks already exists
+// and is non-empty, it does nothing.
+func SeedVaultDefaultBookmarks(profileDir string) error {
+	cleanDir := filepath.Clean(strings.TrimSpace(profileDir))
+	if cleanDir == "" || cleanDir == "." {
+		return errors.New("安全舱 Profile 目录无效")
+	}
+	defaultDir := filepath.Join(cleanDir, "Default")
+	if err := os.MkdirAll(defaultDir, 0o755); err != nil {
+		return fmt.Errorf("创建安全舱 Default 目录失败: %w", err)
+	}
+	bookmarksPath := filepath.Join(defaultDir, "Bookmarks")
+	if st, err := os.Stat(bookmarksPath); err == nil && !st.IsDir() && st.Size() > 0 {
+		return nil
+	}
+
+	// Chromium WebKit epoch: microseconds since 1601-01-01T00:00:00Z.
+	const webkitEpochOffsetSec int64 = 11644473600
+	nowWebKit := fmt.Sprintf("%d", (time.Now().UTC().Unix()+webkitEpochOffsetSec)*1000000)
+
+	items := DefaultVaultOfficialBookmarks()
+	children := make([]map[string]any, 0, len(items))
+	for i, bm := range items {
+		children = append(children, map[string]any{
+			"date_added":     nowWebKit,
+			"date_last_used": "0",
+			"guid":           fmt.Sprintf("cairn-vault-bm-%04d-4000-8000-0000000000%02d", i+1, i+1),
+			"id":             fmt.Sprintf("%d", i+4),
+			"name":           bm.Name,
+			"type":           "url",
+			"url":            bm.URL,
+		})
+	}
+
+	doc := map[string]any{
+		"roots": map[string]any{
+			"bookmark_bar": map[string]any{
+				"children":       children,
+				"date_added":     nowWebKit,
+				"date_last_used": "0",
+				"date_modified":  nowWebKit,
+				"guid":           "0bc5d13f-2cba-5d74-951f-3f233fe6c908",
+				"id":             "1",
+				"name":           "Bookmarks bar",
+				"type":           "folder",
+			},
+			"other": map[string]any{
+				"children":       []any{},
+				"date_added":     nowWebKit,
+				"date_last_used": "0",
+				"date_modified":  "0",
+				"guid":           "82b081ec-3dd3-529c-8475-ab6c344590dd",
+				"id":             "2",
+				"name":           "Other bookmarks",
+				"type":           "folder",
+			},
+			"synced": map[string]any{
+				"children":       []any{},
+				"date_added":     nowWebKit,
+				"date_last_used": "0",
+				"date_modified":  "0",
+				"guid":           "4cf2e351-0e85-532b-bb37-df045d8f8d0f",
+				"id":             "3",
+				"name":           "Mobile bookmarks",
+				"type":           "folder",
+			},
+		},
+		"version": 1,
+	}
+	if err := writeJSONMapAtomic(bookmarksPath, doc); err != nil {
+		return fmt.Errorf("写入安全舱默认书签失败: %w", err)
 	}
 	return nil
 }
@@ -916,6 +1017,9 @@ func (vm *VaultManager) CreateVault(ctx context.Context, req VaultCreateReq) (AI
 	}
 
 	if err := HardenVaultChromeProfile(profileDir, name, themeColor, epRes.Profile); err != nil {
+		return AIVault{}, err
+	}
+	if err := SeedVaultDefaultBookmarks(profileDir); err != nil {
 		return AIVault{}, err
 	}
 

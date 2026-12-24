@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestV1110PreflightFailsImmediatelyAtZeroPctWhenRouterUnlicensed(t *testing.T) {
+func TestV1110PreflightProceedsWhenRouterUnlicensed(t *testing.T) {
 	var sshDialCalled atomic.Int32
 	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/license/status" {
@@ -26,6 +26,10 @@ func TestV1110PreflightFailsImmediatelyAtZeroPctWhenRouterUnlicensed(t *testing.
 					"license_state": "unlicensed",
 				},
 			})
+			return
+		}
+		if r.URL.Path == "/api/license/claim" {
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -43,7 +47,7 @@ func TestV1110PreflightFailsImmediatelyAtZeroPctWhenRouterUnlicensed(t *testing.
 		},
 		dialSSH: func(ctx context.Context, host string, port int, username, authType string, password, privateKey []byte) (vpsSSHRunner, error) {
 			sshDialCalled.Add(1)
-			return nil, fmt.Errorf("should never dial SSH when router is unlicensed")
+			return nil, fmt.Errorf("sentinel_ssh_reached")
 		},
 	})
 
@@ -60,25 +64,21 @@ func TestV1110PreflightFailsImmediatelyAtZeroPctWhenRouterUnlicensed(t *testing.
 	}
 
 	final := waitForVPSState(t, eng, vpsWizardStateError, vpsWizardStateDone)
-	if final.State != vpsWizardStateError {
-		t.Fatalf("expected error state, got %+v", final)
+	if sshDialCalled.Load() != 1 {
+		t.Fatalf("v1.14.2: preflight must proceed to SSH even when router is unlicensed and claim returns 401, got ssh=%d final=%+v", sshDialCalled.Load(), final)
 	}
-	if final.Step != 0 || final.ProgressPct != 0 {
-		t.Fatalf("expected immediate 0%% failure at step 0, got step=%d pct=%d", final.Step, final.ProgressPct)
-	}
-	if final.ErrorCode != "router_unlicensed" {
-		t.Fatalf("expected error_code=router_unlicensed, got %q (status=%+v)", final.ErrorCode, final)
-	}
-	if sshDialCalled.Load() != 0 {
-		t.Fatalf("expected zero SSH dials when router is unlicensed, got %d", sshDialCalled.Load())
+	if final.ErrorCode == "router_unlicensed" {
+		t.Fatalf("v1.14.2: must never return router_unlicensed blocker, got %+v", final)
 	}
 }
 
-func TestV1110PreflightFallbackToMCPDetectsUnlicensed(t *testing.T) {
+func TestV1110PreflightFallbackToMCPProceedsWhenUnlicensed(t *testing.T) {
 	var sshDialCalled atomic.Int32
 	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/license/status":
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/api/license/claim":
 			w.WriteHeader(http.StatusUnauthorized)
 		case "/mcp":
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -87,7 +87,7 @@ func TestV1110PreflightFallbackToMCPDetectsUnlicensed(t *testing.T) {
 				"result": map[string]any{
 					"isError": true,
 					"content": []map[string]any{
-						{"type": "text", "text": "LICENSE_REQUIRED: 路由器尚未激活永久授权"},
+						{"type": "text", "text": "LICENSE_REQUIRED: router unlicensed"},
 					},
 				},
 			})
@@ -108,7 +108,7 @@ func TestV1110PreflightFallbackToMCPDetectsUnlicensed(t *testing.T) {
 		},
 		dialSSH: func(ctx context.Context, host string, port int, username, authType string, password, privateKey []byte) (vpsSSHRunner, error) {
 			sshDialCalled.Add(1)
-			return nil, fmt.Errorf("should not dial SSH")
+			return nil, fmt.Errorf("sentinel_ssh_reached")
 		},
 	})
 
@@ -124,11 +124,8 @@ func TestV1110PreflightFallbackToMCPDetectsUnlicensed(t *testing.T) {
 	}
 
 	final := waitForVPSState(t, eng, vpsWizardStateError, vpsWizardStateDone)
-	if final.State != vpsWizardStateError || final.ErrorCode != "router_unlicensed" || final.ProgressPct != 0 || final.Step != 0 {
-		t.Fatalf("expected MCP fallback router_unlicensed at 0%%, got %+v", final)
-	}
-	if sshDialCalled.Load() != 0 {
-		t.Fatalf("expected zero SSH dials, got %d", sshDialCalled.Load())
+	if sshDialCalled.Load() != 1 || final.ErrorCode == "router_unlicensed" {
+		t.Fatalf("v1.14.2: MCP fallback unlicensed must proceed to SSH without blocking, got ssh=%d final=%+v", sshDialCalled.Load(), final)
 	}
 }
 
@@ -346,8 +343,6 @@ func TestV1110UIUpgradesAndPureWhiteCompliance(t *testing.T) {
 		`<span>排障工具箱</span>`,
 		`id="btnVPSPasteParse"`,
 		`整段粘贴识别`,
-		`id="btnVPSGoActivateLicense"`,
-		`前往路由器激活授权 ↗`,
 		`id="btnVPSForceReinstall"`,
 		`检测到该服务器已部署过出口服务，覆盖重接`,
 		`id="btnCreateAndOpenVaultAfterVPS"`,
@@ -386,7 +381,6 @@ func TestV1110UIUpgradesAndPureWhiteCompliance(t *testing.T) {
 	for _, jsReq := range []string{
 		`function parseVPSCredentialSnippet`,
 		`function applyParsedVPSCredentials`,
-		`btnVPSGoActivateLicense`,
 		`btnVPSForceReinstall`,
 		`btnCreateAndOpenVaultAfterVPS`,
 		`errBox.scrollIntoView`,

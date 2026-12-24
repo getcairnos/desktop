@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -20,8 +22,13 @@ const (
 	wizardStateDone                  = "done"
 	wizardStateError                 = "error"
 
-	wizardDefaultCudyPassword = "95020994"
+	wizardDefaultCudyPassword = "12345678"
+	wizardDefaultWiFiInfo     = "默认 Wi-Fi：OpenWrt（2.4G）/ OpenWrt-5G（5G），密码：12345678"
 	wizardMaxLogEntries       = 20
+
+	wizardCollisionSubnetOldIP = "192.168.1.1"
+	wizardTargetSafeLANIP      = "192.168.123.1"
+	wizardTargetSafeLANMask    = "255.255.255.0"
 )
 
 // OnboardWizardStartRequest is the optional JSON body for POST /api/onboard/wizard/start.
@@ -46,23 +53,38 @@ type OnboardWizardStatus struct {
 	DisconnectRisk bool     `json:"disconnect_risk"`
 	ErrorDetail    string   `json:"error_detail,omitempty"`
 	NeedsPairCode  bool     `json:"needs_pair_code,omitempty"`
-	DeviceModel    string   `json:"device_model,omitempty"`
-	GatewayIP      string   `json:"gateway_ip,omitempty"`
-	UpdatedAt      string   `json:"updated_at,omitempty"`
+	DeviceModel      string   `json:"device_model,omitempty"`
+	GatewayIP        string   `json:"gateway_ip,omitempty"`
+	FallbackAction   string   `json:"fallback_action,omitempty"`
+	IntermediatePath string   `json:"intermediate_path,omitempty"`
+	DefaultWiFiInfo  string   `json:"default_wifi_info,omitempty"`
+	UpdatedAt        string   `json:"updated_at,omitempty"`
+}
+
+type OnboardWizardSetupRouterRequest struct {
+	GatewayIP        string `json:"gateway_ip,omitempty"`
+	Password         string `json:"password"`
+	ConfirmPassword  string `json:"confirm_password"`
+	AcceptCompliance bool   `json:"accept_compliance"`
 }
 
 type onboardWizardDeps struct {
-	toolDeps         *onboardToolDeps
-	probeFirstBoot   func(ctx context.Context, gatewayIP string, port int) (bool, error)
-	tryAutoPair      func(ctx context.Context, gatewayIP string, port int, pairCode string) (PairingCache, bool, error)
-	onPaired         func(creds PairingCache)
-	openWrtPollEvery time.Duration
-	openWrtTimeout   time.Duration
-	cairnPollEvery   time.Duration
-	cairnTimeout     time.Duration
-	setupPollEvery   time.Duration
-	setupTimeout     time.Duration
-	nowFn            func() time.Time
+	toolDeps            *onboardToolDeps
+	probeFirstBoot      func(ctx context.Context, gatewayIP string, port int) (bool, error)
+	tryFirstBootAutoSet func(ctx context.Context, gatewayIP string, port int, password string) (bool, string)
+	setupRouterPassword    func(ctx context.Context, gatewayIP string, port int, password string) ([]*http.Cookie, error)
+	onRouterCookies        func(baseURL string, cookies []*http.Cookie)
+	switchDefaultLANSubnet func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string) (newIP string, switched bool, note string)
+	tryAutoPair            func(ctx context.Context, gatewayIP string, port int, pairCode string) (PairingCache, bool, error)
+	onPaired            func(creds PairingCache)
+	onTelemetryOutcome  func(payload OnboardOutcomePayload)
+	openWrtPollEvery    time.Duration
+	openWrtTimeout      time.Duration
+	cairnPollEvery      time.Duration
+	cairnTimeout        time.Duration
+	setupPollEvery      time.Duration
+	setupTimeout        time.Duration
+	nowFn               func() time.Time
 }
 
 // OnboardWizardEngine orchestrates the deterministic 6-step native flashing & pairing flow
@@ -98,8 +120,24 @@ func NewOnboardWizardEngine(app *AppController) *OnboardWizardEngine {
 	e.deps.probeFirstBoot = func(ctx context.Context, gatewayIP string, port int) (bool, error) {
 		return detectCudyFirstBootPage(ctx, e.deps.toolDeps, gatewayIP, port)
 	}
+	e.deps.tryFirstBootAutoSet = func(ctx context.Context, gatewayIP string, port int, password string) (bool, string) {
+		return tryCudyFirstBootAutoSetPassword(ctx, e.deps.toolDeps, gatewayIP, port, password)
+	}
+	e.deps.setupRouterPassword = func(ctx context.Context, gatewayIP string, port int, password string) ([]*http.Cookie, error) {
+		return defaultWizardSetupRouterPassword(ctx, e.deps.toolDeps, gatewayIP, port, password)
+	}
+	e.deps.switchDefaultLANSubnet = func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string) (string, bool, string) {
+		return defaultWizardSwitchDefaultLANSubnet(ctx, e.deps.toolDeps, oldIP, port, cookies, mcpToken)
+	}
 	e.deps.tryAutoPair = func(ctx context.Context, gatewayIP string, port int, pairCode string) (PairingCache, bool, error) {
 		return defaultWizardTryAutoPair(ctx, e.deps.toolDeps, gatewayIP, port, pairCode)
+	}
+	e.deps.onTelemetryOutcome = func(payload OnboardOutcomePayload) {
+		settings := ReadHelperSettingsAt(GetHelperSettingsPath())
+		if !settings.TelemetryOptIn {
+			return
+		}
+		NewTelemetryFlywheelClient("").ReportOnboardOutcomeAsync(true, payload)
 	}
 	e.status = e.initialIdleStatus()
 	return e
@@ -113,6 +151,24 @@ func newOnboardWizardEngineWithDeps(deps onboardWizardDeps) *OnboardWizardEngine
 		td := deps.toolDeps
 		deps.probeFirstBoot = func(ctx context.Context, gatewayIP string, port int) (bool, error) {
 			return detectCudyFirstBootPage(ctx, td, gatewayIP, port)
+		}
+	}
+	if deps.tryFirstBootAutoSet == nil {
+		td := deps.toolDeps
+		deps.tryFirstBootAutoSet = func(ctx context.Context, gatewayIP string, port int, password string) (bool, string) {
+			return tryCudyFirstBootAutoSetPassword(ctx, td, gatewayIP, port, password)
+		}
+	}
+	if deps.setupRouterPassword == nil {
+		td := deps.toolDeps
+		deps.setupRouterPassword = func(ctx context.Context, gatewayIP string, port int, password string) ([]*http.Cookie, error) {
+			return defaultWizardSetupRouterPassword(ctx, td, gatewayIP, port, password)
+		}
+	}
+	if deps.switchDefaultLANSubnet == nil {
+		td := deps.toolDeps
+		deps.switchDefaultLANSubnet = func(ctx context.Context, oldIP string, port int, cookies []*http.Cookie, mcpToken string) (string, bool, string) {
+			return defaultWizardSwitchDefaultLANSubnet(ctx, td, oldIP, port, cookies, mcpToken)
 		}
 	}
 	if deps.tryAutoPair == nil {
@@ -332,13 +388,33 @@ func (e *OnboardWizardEngine) clearMemoryPassword() {
 }
 
 func (e *OnboardWizardEngine) runPipeline(ctx context.Context, seq uint64, req OnboardWizardStartRequest) {
+	startedAt := e.now()
 	defer func() {
+		var finalSnap OnboardWizardStatus
+		var shouldReport bool
 		e.mu.Lock()
 		if e.runSeq == seq {
 			e.memPassword = ""
 			e.cancel = nil
+			finalSnap = cloneWizardStatus(e.status)
+			shouldReport = finalSnap.State == wizardStateDone || finalSnap.State == wizardStateError
 		}
 		e.mu.Unlock()
+		if shouldReport && e.deps.onTelemetryOutcome != nil {
+			elapsed := e.now().Sub(startedAt)
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			payload := BuildOnboardOutcomePayload(
+				finalSnap.DeviceModel,
+				finalSnap.DetectedStage,
+				finalSnap.State,
+				finalSnap.Step,
+				firstNonEmptyStr(finalSnap.ErrorDetail, finalSnap.Message),
+				elapsed,
+			)
+			e.deps.onTelemetryOutcome(payload)
+		}
 	}()
 
 	td := e.deps.toolDeps
@@ -503,16 +579,41 @@ func (e *OnboardWizardEngine) runPipeline(ctx context.Context, seq uint64, req O
 			return
 		}
 		if probeErr == nil && isFirstBoot {
-			e.updateLocked(seq, func(s *OnboardWizardStatus) {
-				s.State = wizardStateNeedFirstBootPassword
-				s.Step = 3
-				s.StepTitle = "刷入原厂过渡包"
-				s.ProgressPct = 42
-				s.RouterURL = routerURL
-				s.Message = fmt.Sprintf("检测到原厂新机尚未创建密码，请先打开 %s 创建管理员密码（建议填 %s），完成后点击「我已创建，继续刷机」。", routerURL, wizardDefaultCudyPassword)
-				s.ErrorDetail = ""
-			}, "检测到首次未设密页面，已暂停（未消耗防爆破次数）等待用户创建密码", reqPw)
-			return
+			autoSetOK := false
+			autoSetDetail := ""
+			if e.deps.tryFirstBootAutoSet != nil {
+				autoSetOK, autoSetDetail = e.deps.tryFirstBootAutoSet(ctx, gatewayIP, 80, wizardDefaultCudyPassword)
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if autoSetOK {
+				reqPw = wizardDefaultCudyPassword
+				if !e.updateLocked(seq, func(s *OnboardWizardStatus) {
+					s.Step = 3
+					s.StepTitle = "刷入原厂过渡包"
+					s.ProgressPct = 44
+					s.RouterURL = routerURL
+					s.Message = "已 0 浏览器自动完成原厂首次设密，正在继续刷入过渡固件..."
+				}, firstNonEmptyStr(autoSetDetail, "已自动完成原厂首次设密，继续刷入过渡固件"), wizardDefaultCudyPassword) {
+					return
+				}
+			} else {
+				logLine := "检测到首次未设密页面，已暂停（未消耗防爆破次数）等待用户创建密码"
+				if autoSetDetail != "" {
+					logLine = "检测到首次未设密页面（" + autoSetDetail + "），已暂停等待用户创建密码"
+				}
+				e.updateLocked(seq, func(s *OnboardWizardStatus) {
+					s.State = wizardStateNeedFirstBootPassword
+					s.Step = 3
+					s.StepTitle = "刷入原厂过渡包"
+					s.ProgressPct = 42
+					s.RouterURL = routerURL
+					s.Message = fmt.Sprintf("检测到原厂新机尚未创建密码，请先打开 %s 创建管理员密码（建议填 %s），完成后点击「我已创建，继续刷机」。", routerURL, wizardDefaultCudyPassword)
+					s.ErrorDetail = ""
+				}, logLine, reqPw)
+				return
+			}
 		}
 
 		// 3b. Single-shot zero-popup flash (strictly 1 login attempt, never brute-force)
@@ -556,9 +657,12 @@ func (e *OnboardWizardEngine) runPipeline(ctx context.Context, seq uint64, req O
 				s.State = wizardStateError
 				s.Step = 3
 				s.StepTitle = "刷入原厂过渡包"
-				s.Message = "原厂过渡包刷写失败，已安全中止"
+				s.RouterURL = routerURL
+				s.FallbackAction = "manual_cudy_flash"
+				s.IntermediatePath = intermediatePath
+				s.Message = "原厂自动上传未成功，已为你准备好手动兜底：点击下方「打开原厂页」+「定位过渡固件」，在原厂页手动上传后点击「继续自动装机」即可续跑。"
 				s.ErrorDetail = errMsg
-			}, "过渡包刷写失败: "+errMsg, pw)
+			}, "过渡包自动刷写失败，已切换手动上传兜底引导: "+errMsg, pw)
 			return
 		}
 
@@ -794,7 +898,7 @@ func (e *OnboardWizardEngine) waitForCairnOS(ctx context.Context, seq uint64) (s
 		if refreshDHCP {
 			_ = td.runNetInspect(ctx, true)
 		}
-		for _, ip := range []string{"192.168.123.1", "192.168.1.1"} {
+		for _, ip := range []string{"192.168.1.1", "192.168.123.1", "192.168.103.1"} {
 			if ctx.Err() != nil {
 				return "", OnboardFingerprintResult{}, false
 			}
@@ -835,8 +939,9 @@ func (e *OnboardWizardEngine) waitForCairnOS(ctx context.Context, seq uint64) (s
 func (e *OnboardWizardEngine) runStep6SetupAndPair(ctx context.Context, seq uint64, gatewayIP string, fp OnboardFingerprintResult, pairCode string) {
 	td := e.deps.toolDeps
 	routerURL := RouterBaseURL(gatewayIP, 80) + "/"
+	wasFreshOnboarding := fp.NeedsOnboarding != nil && *fp.NeedsOnboarding
 
-	if fp.NeedsOnboarding != nil && *fp.NeedsOnboarding {
+	if wasFreshOnboarding {
 		if !e.updateLocked(seq, func(s *OnboardWizardStatus) {
 			s.State = wizardStateNeedRouterSetup
 			s.Step = 6
@@ -846,9 +951,9 @@ func (e *OnboardWizardEngine) runStep6SetupAndPair(ctx context.Context, seq uint
 			s.RouterURL = routerURL
 			s.DetectedStage = "cairnos_ready"
 			s.NeedsPairCode = false
-			s.Message = fmt.Sprintf("请打开路由器设密页（%s）设置管理员密码并保持默认勾选「同时授权本机电脑助手」，设完后本页将自动完成配对…", routerURL)
+			s.Message = "路由器已上线！请直接在下方设置管理员密码，设置完成后将自动配对（无需跳转浏览器）。"
 			s.ErrorDetail = ""
-		}, "路由器尚未初始化设密，等待用户完成设密（后台每 3 秒自动检测）") {
+		}, "路由器尚未初始化设密，等待在助手内直接设置管理密码") {
 			return
 		}
 
@@ -899,8 +1004,29 @@ func (e *OnboardWizardEngine) runStep6SetupAndPair(ctx context.Context, seq uint
 		return
 	}
 	if err == nil && strings.TrimSpace(creds.McpToken) != "" {
+		var subnetSwitchNote string
+		if wasFreshOnboarding && strings.TrimSpace(gatewayIP) == wizardCollisionSubnetOldIP && e.deps.switchDefaultLANSubnet != nil {
+			e.updateLocked(seq, func(s *OnboardWizardStatus) {
+				s.ProgressPct = 98
+				s.Message = "正在将新装路由器网段从 192.168.1.1 安全切换至 192.168.123.1/24（防与光猫冲突）..."
+			}, "检测到新装路由器仍处于默认 192.168.1.1，开始安全切换至 192.168.123.1/24")
+			if newIP, switched, note := e.deps.switchDefaultLANSubnet(ctx, gatewayIP, 80, nil, creds.McpToken); switched && newIP != "" {
+				creds = rewritePairingCredsRouterIP(creds, newIP, 80)
+				gatewayIP = newIP
+				routerURL = RouterBaseURL(newIP, 80) + "/"
+				subnetSwitchNote = note
+			} else if note != "" {
+				e.updateLocked(seq, func(_ *OnboardWizardStatus) {}, note)
+			}
+		}
 		if e.deps.onPaired != nil {
 			e.deps.onPaired(creds)
+		}
+		doneMsg := "全部 6 步自动装机与配对已完成！" + wizardDefaultWiFiInfo + "，现在可以直接畅享稳定 AI 网络。"
+		doneLog := "自动配对成功，一键全自动装机全部完成（" + wizardDefaultWiFiInfo + "）"
+		if subnetSwitchNote != "" {
+			doneMsg = "全部 6 步自动装机与配对已完成！管理地址已自动切至 " + gatewayIP + "（防光猫撞 IP），" + wizardDefaultWiFiInfo + "。"
+			doneLog = subnetSwitchNote + "；" + doneLog
 		}
 		e.updateLocked(seq, func(s *OnboardWizardStatus) {
 			s.State = wizardStateDone
@@ -910,9 +1036,11 @@ func (e *OnboardWizardEngine) runStep6SetupAndPair(ctx context.Context, seq uint
 			s.GatewayIP = gatewayIP
 			s.RouterURL = routerURL
 			s.NeedsPairCode = false
+			s.FallbackAction = ""
 			s.ErrorDetail = ""
-			s.Message = "全部 6 步自动装机与配对已完成！现在可以直接畅享稳定 AI 网络。"
-		}, "自动配对成功，一键全自动装机全部完成")
+			s.DefaultWiFiInfo = wizardDefaultWiFiInfo
+			s.Message = doneMsg
+		}, doneLog)
 		return
 	}
 
@@ -1046,13 +1174,417 @@ func defaultWizardTryAutoPair(ctx context.Context, td *onboardToolDeps, gatewayI
 // WebPanel HTTP Handlers (strict 127.0.0.1 same-origin protected)
 // -----------------------------------------------------------------------------
 
+// validateCairnOSAdminPassword mirrors CairnOS's validateAdminPasscode rules
+// (8~64 printable ASCII characters, no whitespace or control characters).
+// Never echoes the password value in error messages.
+func validateCairnOSAdminPassword(pass string) error {
+	if len(pass) < 8 || len(pass) > 64 {
+		return fmt.Errorf("路由器管理密码长度须为 8~64 位字符")
+	}
+	for i := 0; i < len(pass); i++ {
+		if pass[i] <= 0x20 || pass[i] >= 0x7f {
+			return fmt.Errorf("路由器管理密码仅支持可见英文、数字及符号，不能包含空格或控制字符")
+		}
+	}
+	return nil
+}
+
+func defaultWizardSetupRouterPassword(ctx context.Context, td *onboardToolDeps, gatewayIP string, port int, password string) ([]*http.Cookie, error) {
+	cleanIP, err := validateRFC1918IP(gatewayIP)
+	if err != nil {
+		return nil, err
+	}
+	if cleanIP == cudyProtectedProdGatewayIP {
+		return nil, fmt.Errorf("安全拦截：禁止对生产主力路由 %s 执行初始化设密", cudyProtectedProdGatewayIP)
+	}
+	if port <= 0 {
+		port = 80
+	}
+	baseURL := RouterBaseURL(cleanIP, port)
+	bodyBytes, err := json.Marshal(map[string]any{
+		"passcode":                password,
+		"accept_compliance":       true,
+		"authorize_local_desktop": true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("构造初始化设密请求失败")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/onboarding/complete", strings.NewReader(string(bodyBytes)))
+	if err != nil {
+		return nil, fmt.Errorf("创建路由器设密请求失败")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
+	client := newRouterManageHTTPClient(15 * time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("连接路由器设密接口失败，请确认网线连接正常: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	var doc map[string]any
+	_ = json.Unmarshal(raw, &doc)
+	if resp.StatusCode != http.StatusOK {
+		if msg, _ := doc["error"].(string); strings.TrimSpace(msg) != "" {
+			return nil, fmt.Errorf("%s", strings.TrimSpace(msg))
+		}
+		return nil, fmt.Errorf("路由器设密返回 HTTP %d", resp.StatusCode)
+	}
+	return resp.Cookies(), nil
+}
+
+// rewritePairingCredsRouterIP updates RouterIP, McpURL, and direct LAN BusURL after a confirmed
+// LAN subnet switch (while preserving any local loopback roaming BusURL).
+func rewritePairingCredsRouterIP(creds PairingCache, newIP string, port int) PairingCache {
+	if port <= 0 {
+		port = DefaultRouterPort
+	}
+	creds.RouterIP = newIP
+	creds.RouterPort = port
+	creds.McpURL = McpEndpointURL(newIP, port, DefaultMcpPath)
+	if loopbackBaseFromBusURL(creds.BusURL) == "" {
+		creds.BusURL = BusEndpointURL(newIP, port)
+	}
+	return creds
+}
+
+// defaultWizardSwitchDefaultLANSubnet safely migrates a freshly-installed CairnOS router
+// off the default 192.168.1.1 subnet (which collides with Chinese ISP optical modems) onto
+// 192.168.123.1/24 via CairnOS's dual-address watchdog API (/api/network/safe-apply + safe-confirm).
+// Strict safety guard: ONLY executes when oldIP == "192.168.1.1"; any other IP is a guaranteed no-op.
+// If safe-apply is rejected (e.g. WAN overlap or older firmware) or safe-confirm cannot reach
+// 192.168.123.1, it returns switched=false cleanly and the router's 90s watchdog auto-reverts.
+func defaultWizardSwitchDefaultLANSubnet(ctx context.Context, td *onboardToolDeps, oldIP string, port int, cookies []*http.Cookie, mcpToken string) (string, bool, string) {
+	if strings.TrimSpace(oldIP) != wizardCollisionSubnetOldIP {
+		return oldIP, false, ""
+	}
+	if port <= 0 {
+		port = 80
+	}
+	oldBase := RouterBaseURL(wizardCollisionSubnetOldIP, port)
+	newBase := RouterBaseURL(wizardTargetSafeLANIP, port)
+	client := newRouterManageHTTPClient(10 * time.Second)
+
+	applyPayload, err := json.Marshal(map[string]any{
+		"action": "lan",
+		"payload": map[string]any{
+			"ipaddr":  wizardTargetSafeLANIP,
+			"netmask": wizardTargetSafeLANMask,
+		},
+	})
+	if err != nil {
+		return oldIP, false, ""
+	}
+	applyReq, err := http.NewRequestWithContext(ctx, http.MethodPost, oldBase+"/api/network/safe-apply", bytes.NewReader(applyPayload))
+	if err != nil {
+		return oldIP, false, ""
+	}
+	applyReq.Header.Set("Content-Type", "application/json")
+	applyReq.Header.Set("Origin", oldBase)
+	applyReq.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
+	for _, c := range cookies {
+		if c != nil {
+			applyReq.AddCookie(c)
+		}
+	}
+	if len(cookies) == 0 && strings.TrimSpace(mcpToken) != "" {
+		applyReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(mcpToken))
+	}
+
+	applyResp, err := client.Do(applyReq)
+	if err != nil {
+		return oldIP, false, ""
+	}
+	applyRaw, _ := io.ReadAll(io.LimitReader(applyResp.Body, 32*1024))
+	applyResp.Body.Close()
+	if applyResp.StatusCode != http.StatusOK {
+		return oldIP, false, ""
+	}
+	var applyDoc map[string]any
+	if json.Unmarshal(applyRaw, &applyDoc) != nil {
+		return oldIP, false, ""
+	}
+	changeID := extractJSONString(applyDoc, "id")
+	confirmToken := extractJSONString(applyDoc, "confirm_token")
+	if changeID == "" || confirmToken == "" {
+		return oldIP, false, ""
+	}
+
+	confirmPayload, err := json.Marshal(map[string]any{
+		"id":            changeID,
+		"confirm_token": confirmToken,
+	})
+	if err != nil {
+		return oldIP, false, ""
+	}
+
+	confirmClient := newRouterManageHTTPClient(3 * time.Second)
+	confirmed := false
+	for attempt := 0; attempt < 5; attempt++ {
+		if ctx.Err() != nil {
+			break
+		}
+		if attempt == 2 && td != nil {
+			_ = td.runNetInspect(ctx, true)
+		}
+		cReq, cErr := http.NewRequestWithContext(ctx, http.MethodPost, newBase+"/api/network/safe-confirm", bytes.NewReader(confirmPayload))
+		if cErr == nil {
+			cReq.Header.Set("Content-Type", "application/json")
+			cReq.Header.Set("Origin", oldBase)
+			cReq.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
+			if cResp, dErr := confirmClient.Do(cReq); dErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(cResp.Body, 8*1024))
+				cResp.Body.Close()
+				if cResp.StatusCode == http.StatusOK {
+					confirmed = true
+					break
+				}
+			}
+		}
+		if attempt < 4 {
+			t := time.NewTimer(1500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return oldIP, false, ""
+			case <-t.C:
+			}
+		}
+	}
+
+	if !confirmed {
+		return oldIP, false, "新网段 192.168.123.1 暂未完成确认，已安全保留 192.168.1.1（路由器看门狗将自动保持原网段连通）"
+	}
+
+	// Best-effort finish transition so the old 192.168.1.1 secondary address is cleaned up promptly.
+	if finReq, fErr := http.NewRequestWithContext(ctx, http.MethodPost, newBase+"/api/network/lan-transition/finish", bytes.NewReader([]byte(`{}`))); fErr == nil {
+		finReq.Header.Set("Content-Type", "application/json")
+		finReq.Header.Set("Origin", newBase)
+		finReq.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
+		for _, c := range cookies {
+			if c != nil {
+				finReq.AddCookie(c)
+			}
+		}
+		if len(cookies) == 0 && strings.TrimSpace(mcpToken) != "" {
+			finReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(mcpToken))
+		}
+		if finResp, dErr := confirmClient.Do(finReq); dErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(finResp.Body, 4*1024))
+			finResp.Body.Close()
+		}
+	}
+
+	return wizardTargetSafeLANIP, true, "已自动将新装路由器网段从 192.168.1.1 切换至 192.168.123.1/24（避免与光猫冲突）"
+}
+
+// SetupRouterAndPair performs in-app CairnOS first-time admin password setup over direct LAN
+// (POST /api/onboarding/complete with authorize_local_desktop=true) and immediately invokes
+// tryAutoPair so Step 6 jumps from 92% -> 100% Done with zero browser jump.
+// Password is NEVER logged or persisted to disk.
+func (e *OnboardWizardEngine) SetupRouterAndPair(ctx context.Context, req OnboardWizardSetupRouterRequest) (OnboardWizardStatus, int, error) {
+	if !req.AcceptCompliance {
+		return e.Status(), http.StatusBadRequest, fmt.Errorf("请先勾选同意《用户服务协议》")
+	}
+	pass := req.Password
+	confirm := req.ConfirmPassword
+	if err := validateCairnOSAdminPassword(pass); err != nil {
+		return e.Status(), http.StatusBadRequest, err
+	}
+	if pass != confirm {
+		return e.Status(), http.StatusBadRequest, fmt.Errorf("两次输入的管理密码不一致，请核对后重试")
+	}
+
+	e.mu.Lock()
+	if e.status.State == wizardStateRunning && e.status.Step >= 1 && e.status.Step < 6 {
+		e.mu.Unlock()
+		return e.Status(), http.StatusConflict, fmt.Errorf("当前正在执行刷机流程，请等待路由器上线后再设置管理密码")
+	}
+	gw := strings.TrimSpace(req.GatewayIP)
+	if gw == "" {
+		gw = strings.TrimSpace(e.status.GatewayIP)
+	}
+	if gw == "" {
+		gw = "192.168.123.1"
+	}
+	e.mu.Unlock()
+
+	cleanIP, err := validateRFC1918IP(gw)
+	if err != nil {
+		return e.Status(), http.StatusBadRequest, err
+	}
+	if cleanIP == cudyProtectedProdGatewayIP {
+		return e.Status(), http.StatusForbidden, fmt.Errorf("安全拦截：禁止对生产主力路由 %s 执行初始化设密", cudyProtectedProdGatewayIP)
+	}
+
+	// Cancel any lingering background setup poller and claim the active sequence
+	e.mu.Lock()
+	if e.cancel != nil {
+		e.cancel()
+		e.cancel = nil
+	}
+	e.runSeq++
+	seq := e.runSeq
+	routerURL := RouterBaseURL(cleanIP, 80) + "/"
+	e.status.OK = true
+	e.status.State = wizardStateRunning
+	e.status.Step = 6
+	e.status.StepTitle = "路由器设密与自动配对"
+	e.status.ProgressPct = 94
+	e.status.GatewayIP = cleanIP
+	e.status.RouterURL = routerURL
+	e.status.NeedsPairCode = false
+	e.status.ErrorDetail = ""
+	e.status.Message = "正在通过局域网直连提交路由器管理密码并授权本机..."
+	e.status.UpdatedAt = e.now().Format(time.RFC3339)
+	e.appendLogLocked("正在向路由器提交初始化管理密码（密码零落盘、不打日志）")
+	e.mu.Unlock()
+
+	cookies, setupErr := e.deps.setupRouterPassword(ctx, cleanIP, 80, pass)
+	if setupErr != nil {
+		safeErr := redactWizardSecrets(setupErr.Error(), pass)
+		e.updateLocked(seq, func(s *OnboardWizardStatus) {
+			s.State = wizardStateNeedRouterSetup
+			s.Step = 6
+			s.StepTitle = "路由器设密与自动配对"
+			s.ProgressPct = 92
+			s.GatewayIP = cleanIP
+			s.RouterURL = routerURL
+			s.ErrorDetail = safeErr
+			s.Message = "设置路由器管理密码失败，请核对提示后重试或点击「打开路由器设密页」。"
+		}, "路由器初始化设密失败: "+safeErr, pass)
+		return e.Status(), http.StatusBadRequest, fmt.Errorf("%s", safeErr)
+	}
+
+	if e.deps.onRouterCookies != nil && len(cookies) > 0 {
+		e.deps.onRouterCookies(RouterBaseURL(cleanIP, 80), cookies)
+	}
+
+	e.updateLocked(seq, func(s *OnboardWizardStatus) {
+		s.State = wizardStateRunning
+		s.Step = 6
+		s.StepTitle = "路由器设密与自动配对"
+		s.ProgressPct = 96
+		s.GatewayIP = cleanIP
+		s.RouterURL = routerURL
+		s.ErrorDetail = ""
+		s.Message = "路由器管理密码设置成功，正在自动完成本机配对..."
+	}, "路由器管理密码设置成功，触发自动静默配对")
+
+	creds, needsPairCode, pairErr := e.deps.tryAutoPair(ctx, cleanIP, 80, "")
+	if pairErr == nil && strings.TrimSpace(creds.McpToken) != "" {
+		var subnetSwitchNote string
+		if cleanIP == wizardCollisionSubnetOldIP && e.deps.switchDefaultLANSubnet != nil {
+			e.updateLocked(seq, func(s *OnboardWizardStatus) {
+				s.ProgressPct = 98
+				s.Message = "配对成功，正在将新装路由器网段从 192.168.1.1 安全切换至 192.168.123.1/24（防与光猫冲突）..."
+			}, "检测到新装路由器仍处于默认 192.168.1.1，开始安全切换至 192.168.123.1/24")
+			if newIP, switched, note := e.deps.switchDefaultLANSubnet(ctx, cleanIP, 80, cookies, creds.McpToken); switched && newIP != "" {
+				creds = rewritePairingCredsRouterIP(creds, newIP, 80)
+				cleanIP = newIP
+				routerURL = RouterBaseURL(newIP, 80) + "/"
+				subnetSwitchNote = note
+				if e.deps.onRouterCookies != nil && len(cookies) > 0 {
+					e.deps.onRouterCookies(RouterBaseURL(newIP, 80), cookies)
+				}
+			} else if note != "" {
+				e.updateLocked(seq, func(_ *OnboardWizardStatus) {}, note)
+			}
+		}
+		if e.deps.onPaired != nil {
+			e.deps.onPaired(creds)
+		}
+		doneMsg := "全部 6 步自动装机与配对已完成！" + wizardDefaultWiFiInfo + "，现在可以直接畅享稳定 AI 网络。"
+		doneLog := "自动配对成功，一键全自动装机全部完成（" + wizardDefaultWiFiInfo + "）"
+		if subnetSwitchNote != "" {
+			doneMsg = "全部 6 步自动装机与配对已完成！管理地址已自动切至 " + cleanIP + "（防光猫撞 IP），" + wizardDefaultWiFiInfo + "。"
+			doneLog = subnetSwitchNote + "；" + doneLog
+		}
+		e.updateLocked(seq, func(s *OnboardWizardStatus) {
+			s.State = wizardStateDone
+			s.Step = 6
+			s.StepTitle = "装机与配对已完成"
+			s.ProgressPct = 100
+			s.GatewayIP = cleanIP
+			s.RouterURL = routerURL
+			s.NeedsPairCode = false
+			s.FallbackAction = ""
+			s.ErrorDetail = ""
+			s.DefaultWiFiInfo = wizardDefaultWiFiInfo
+			s.Message = doneMsg
+		}, doneLog)
+		return e.Status(), http.StatusOK, nil
+	}
+
+	if needsPairCode {
+		e.updateLocked(seq, func(s *OnboardWizardStatus) {
+			s.State = wizardStateNeedRouterSetup
+			s.Step = 6
+			s.StepTitle = "路由器设密与自动配对"
+			s.ProgressPct = 95
+			s.GatewayIP = cleanIP
+			s.RouterURL = routerURL
+			s.NeedsPairCode = true
+			s.ErrorDetail = ""
+			s.Message = "路由器管理密码已设置完成！请输入路由器管理台显示的 8 位配对码完成最后一步配对。"
+		}, "路由器设密已完成，请使用 8 位配对码完成配对")
+		return e.Status(), http.StatusOK, nil
+	}
+
+	errMsg := "自动配对失败"
+	if pairErr != nil {
+		errMsg = redactWizardSecrets(pairErr.Error(), pass)
+	}
+	e.updateLocked(seq, func(s *OnboardWizardStatus) {
+		s.State = wizardStateError
+		s.Step = 6
+		s.StepTitle = "路由器设密与自动配对"
+		s.Message = "密码已设置，但自动配对失败，请点击「我已设密，继续配对」重试"
+		s.ErrorDetail = errMsg
+	}, "自动配对失败: "+errMsg, pass)
+	return e.Status(), http.StatusBadGateway, fmt.Errorf("%s", errMsg)
+}
+
 func (wp *WebPanelServer) wizardEngine() *OnboardWizardEngine {
 	wp.wizardOnce.Do(func() {
 		if wp.wizard == nil {
 			wp.wizard = NewOnboardWizardEngine(wp.app)
+			wp.wizard.deps.onRouterCookies = wp.setRouterAdminCookies
 		}
 	})
 	return wp.wizard
+}
+
+func (wp *WebPanelServer) handleOnboardWizardSetupRouter(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
+	var req OnboardWizardSetupRouterRequest
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取请求失败"})
+		return
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 格式不正确"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	st, code, setupErr := wp.wizardEngine().SetupRouterAndPair(ctx, req)
+	if setupErr != nil {
+		writeJSON(w, code, map[string]any{
+			"ok":     false,
+			"error":  setupErr.Error(),
+			"status": st,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (wp *WebPanelServer) handleOnboardWizardStart(w http.ResponseWriter, r *http.Request) {
@@ -1105,4 +1637,60 @@ func (wp *WebPanelServer) handleOnboardWizardCancel(w http.ResponseWriter, r *ht
 	}
 	st := wp.wizardEngine().Cancel()
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (wp *WebPanelServer) handleOnboardWizardRevealFirmware(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
+	st := wp.wizardEngine().Status()
+	target := strings.TrimSpace(st.IntermediatePath)
+	if target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "当前尚未下载过渡固件，请先点击「一键开始自动装机」"})
+		return
+	}
+	// Verify target stays within allowed firmware base directories before revealing in Explorer
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "固件路径无效"})
+		return
+	}
+	realTarget, err := filepath.EvalSymlinks(absTarget)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "固件文件不存在或已移动"})
+		return
+	}
+	td := wp.wizardEngine().deps.toolDeps
+	allowed := false
+	for _, base := range td.allowedFlashBaseDirs() {
+		absBase, bErr := filepath.Abs(base)
+		if bErr != nil {
+			continue
+		}
+		realBase, sErr := filepath.EvalSymlinks(absBase)
+		if sErr != nil {
+			realBase = absBase
+		}
+		if isPathWithinBaseDir(realBase, realTarget) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "安全限制：仅允许定位官方固件缓存目录内的文件"})
+		return
+	}
+	revealFn := td.revealInExplorer
+	if revealFn == nil {
+		revealFn = revealInExplorerPlatform
+	}
+	if err := revealFn(realTarget); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": realTarget})
 }

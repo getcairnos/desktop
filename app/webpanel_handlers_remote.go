@@ -895,6 +895,7 @@ func (wp *WebPanelServer) handleSavedRouterSwitch(w http.ResponseWriter, r *http
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": snap})
 		return
 	}
+	wp.clearRouterAdminCookies("")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": snap, "routers": snap.SavedRouters})
 }
 
@@ -915,6 +916,7 @@ func (wp *WebPanelServer) handleSavedRouterDelete(w http.ResponseWriter, r *http
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "routers": routers})
 		return
 	}
+	wp.clearRouterAdminCookies("")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "routers": routers})
 }
 

@@ -572,3 +572,150 @@ func (wp *WebPanelServer) handleOnboardCudyFlash(w http.ResponseWriter, r *http.
 		return
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Built-in Pure-Go TFTP Stock Recovery Wizard Handlers (loopback + same-origin)
+// -----------------------------------------------------------------------------
+
+func (wp *WebPanelServer) tftpRecoveryEngine() *TFTPRecoveryEngine {
+	wp.tftpOnce.Do(func() {
+		if wp.tftpRecovery == nil {
+			wp.tftpRecovery = NewTFTPRecoveryEngine()
+		}
+	})
+	return wp.tftpRecovery
+}
+
+func (wp *WebPanelServer) handleOnboardTFTPStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, false) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	st := wp.tftpRecoveryEngine().Status(ctx)
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (wp *WebPanelServer) handleOnboardTFTPPrepare(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
+	var req TFTPRecoveryPrepareRequest
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取请求失败"})
+		return
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 格式不正确"})
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+	st := wp.tftpRecoveryEngine().PrepareFirmware(ctx, req)
+	status := http.StatusOK
+	if !st.OK {
+		status = http.StatusBadRequest
+	}
+	writeJSON(w, status, st)
+}
+
+func (wp *WebPanelServer) handleOnboardTFTPNetPrep(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
+	var req TFTPRecoveryNetRequest
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取请求失败"})
+		return
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 格式不正确"})
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+	st := wp.tftpRecoveryEngine().PrepNetwork(ctx, req.AdapterName)
+	status := http.StatusOK
+	if !st.OK && !st.ManualFallback {
+		status = http.StatusBadRequest
+	}
+	writeJSON(w, status, st)
+}
+
+func (wp *WebPanelServer) handleOnboardTFTPStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	st := wp.tftpRecoveryEngine().StartServer(ctx)
+	status := http.StatusOK
+	if !st.OK {
+		status = http.StatusBadRequest
+	}
+	writeJSON(w, status, st)
+}
+
+func (wp *WebPanelServer) handleOnboardTFTPStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
+	st := wp.tftpRecoveryEngine().StopServer()
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (wp *WebPanelServer) handleOnboardTFTPNetRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
+	var req TFTPRecoveryNetRequest
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取请求失败"})
+		return
+	}
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 格式不正确"})
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+	st := wp.tftpRecoveryEngine().RestoreNetwork(ctx, req.AdapterName)
+	status := http.StatusOK
+	if !st.OK {
+		status = http.StatusBadRequest
+	}
+	writeJSON(w, status, st)
+}

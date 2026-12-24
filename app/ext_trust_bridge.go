@@ -742,11 +742,15 @@ func (wp *WebPanelServer) handleLocalStatus(w http.ResponseWriter, r *http.Reque
 	deviceName := ""
 	if paired {
 		routerOrigin = RouterBaseURL(routerIP, routerPort)
-		deviceName = strings.TrimSpace(wp.app.StatusSnapshot().ClientName)
+		wp.app.mu.RLock()
+		deviceName = strings.TrimSpace(wp.app.clientName)
+		wp.app.mu.RUnlock()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                       true,
 		"paired":                   paired,
+		"router_ip":                routerIP,
+		"router_port":              routerPort,
 		"router_origin":            routerOrigin,
 		"device_name":              deviceName,
 		"version":                  AppVersion,
@@ -829,6 +833,15 @@ func (wp *WebPanelServer) handleLocalPairingInheritExt(w http.ResponseWriter, r 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	respMap, _, _, err := rc.doJSON(ctx, http.MethodPost, rc.baseURL()+"/api/pairing/inherit-ext", mcpToken, payload, 10*time.Second)
+	if err != nil && wp != nil && wp.app != nil && !IsHTTPStatus(err, http.StatusUnauthorized) && !IsHTTPStatus(err, http.StatusForbidden) {
+		// v1.14.5: If the paired router changed LAN subnet, attempt silent verified migration and retry once.
+		if migrated, _, _ := wp.app.TryAutoMigrateRouterIP(ctx, false); migrated {
+			if rc2, tok2, ip2, port2, fnErr := routerFn(); fnErr == nil && rc2 != nil && strings.TrimSpace(tok2) != "" {
+				rc, mcpToken, routerIP, routerPort = rc2, tok2, ip2, port2
+				respMap, _, _, err = rc.doJSON(ctx, http.MethodPost, rc.baseURL()+"/api/pairing/inherit-ext", mcpToken, payload, 10*time.Second)
+			}
+		}
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"ok":    false,
@@ -838,6 +851,13 @@ func (wp *WebPanelServer) handleLocalPairingInheritExt(w http.ResponseWriter, r 
 	}
 
 	res := parseExtTrustResult(respMap, routerIP, routerPort, time.Now().UTC())
+	// Always prefer the live verified routerIP/routerPort over any stale router_ip echoed by the router.
+	if strings.TrimSpace(routerIP) != "" {
+		res.RouterIP = strings.TrimSpace(routerIP)
+	}
+	if routerPort > 0 {
+		res.RouterPort = routerPort
+	}
 	if strings.TrimSpace(res.ExtToken) == "" {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"ok":    false,
@@ -848,6 +868,8 @@ func (wp *WebPanelServer) handleLocalPairingInheritExt(w http.ResponseWriter, r 
 	effectiveOrigin := RouterBaseURL(res.RouterIP, res.RouterPort)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
+		"router_ip":     res.RouterIP,
+		"router_port":   res.RouterPort,
 		"router_origin": effectiveOrigin,
 		"token":         res.ExtToken,
 		"ext_token":     res.ExtToken,

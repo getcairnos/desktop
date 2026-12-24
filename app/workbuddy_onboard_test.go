@@ -846,25 +846,24 @@ func TestOnboardHTTPStatusAndBootstrapSecurityGuards(t *testing.T) {
 }
 
 func TestWebPanelPhase2OnboardCardMarkup(t *testing.T) {
+	// v1.14.0: WorkBuddy UI clutter removed from main Overview; native 6-step wizard is sole hero.
 	for _, want := range []string{
 		`id="onboardQuickStartCard"`,
-		`id="btnOnboardBootstrapWB"`,
-		`id="btnOnboardCopyPrompt"`,
-		`id="btnOnboardRescan"`,
-		`10 分钟 AI 极速装机`,
+		`id="btnWizardPrimary"`,
+		`id="wizardInlineSetupForm"`,
+		`id="btnWizardSetupRouterPw"`,
 	} {
 		if !strings.Contains(panelBodyHTML, want) {
 			t.Fatalf("panelBodyHTML missing %q", want)
 		}
 	}
-	for _, want := range []string{
-		"/api/onboard/status",
-		"/api/onboard/bootstrap-workbuddy",
-		"renderOnboardQuickStart",
-		"copyOnboardOpeningPrompt",
+	for _, forbidden := range []string{
+		`id="onboardWorkBuddyDetails"`,
+		`id="btnOnboardBootstrapWB"`,
+		`使用 WorkBuddy AI 对话装机`,
 	} {
-		if !strings.Contains(panelScriptHTML, want) {
-			t.Fatalf("panelScriptHTML missing %q", want)
+		if strings.Contains(panelBodyHTML, forbidden) {
+			t.Fatalf("panelBodyHTML must not contain removed WorkBuddy UI %q", forbidden)
 		}
 	}
 }

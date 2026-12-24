@@ -389,6 +389,16 @@ html[data-active-tab="settings"] .tab-btn[data-tab="settings"] {
   line-height: 1;
   flex-shrink: 0;
 }
+.tab-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+  flex-shrink: 0;
+}
 /* Scrollable Body (symmetric 4px custom scrollbar via both-edges gutter, zero scrollbar-width override) */
 .popover-body {
   flex: 1;
@@ -3531,6 +3541,68 @@ html[data-theme-pref="dark"] .seg-btn[data-theme-choice="dark"] {
   flex: 1;
   min-width: 0;
 }
+.tftp-tips-box {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border);
+  background: var(--bg-soft, var(--bg));
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.tftp-step-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tftp-step-row select {
+  flex: 1;
+  min-width: 110px;
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  box-sizing: border-box;
+}
+.tftp-progress-box {
+  padding: 7px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border);
+  background: var(--bg-soft, var(--bg));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.tftp-progress-box.hidden,
+.tftp-countdown-banner.hidden,
+.tftp-manual-box.hidden {
+  display: none;
+}
+.tftp-countdown-banner {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.1);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.45;
+  font-weight: 500;
+}
+.tftp-manual-box {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.08);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
 .ai-env-audit-summary {
   font-size: 11px;
   line-height: 1.45;
@@ -4752,6 +4824,98 @@ input.vps-input {
   background: var(--card-alt);
   padding: 6px 9px;
 }
+.bw-day0-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.bw-day0-btn {
+  width: 100%;
+  justify-content: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vault-radar-bar {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--text-1);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.telemetry-audit-box {
+  background: var(--card-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.telemetry-audit-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.telemetry-blackbox-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.telemetry-select {
+  height: 30px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.telemetry-preview-trigger {
+  width: 100%;
+  justify-content: center;
+}
+.telemetry-preview-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--card-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.telemetry-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.telemetry-preview-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.telemetry-preview-pre {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-1);
+  max-height: 200px;
+  overflow: auto;
+  white-space: pre;
+}
+.telemetry-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 .bw-fold-summary {
   font-size: 11.5px;
   color: var(--muted);
@@ -4845,6 +5009,213 @@ input.vps-input {
   color: var(--muted);
   white-space: nowrap;
   flex-shrink: 0;
+}
+.wizard-inline-setup-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.wizard-inline-setup-form.hidden {
+  display: none;
+}
+.wizard-inline-setup-form input[type="password"] {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 12px;
+  padding: 6px 8px;
+}
+.wizard-eula-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+.wizard-eula-label input[type="checkbox"] {
+  margin: 0;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+.wizard-setup-submit-btn {
+  width: 100%;
+  min-height: 34px;
+  font-size: 12.5px;
+  font-weight: 600;
+  justify-content: center;
+}
+.router-manage-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.router-manage-row:first-of-type {
+  border-top: none;
+  padding-top: 2px;
+}
+.router-manage-info {
+  min-width: 0;
+  flex: 1;
+}
+.router-manage-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.router-manage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.router-manage-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 6px;
+}
+.router-manage-inline-row.hidden {
+  display: none;
+}
+.router-manage-inline-row input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.router-manage-auth-row {
+  margin: 6px 0;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+.router-manage-auth-row.hidden {
+  display: none;
+}
+.router-manage-auth-label {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.router-manage-pass-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+}
+.router-manage-pass-wrap input {
+  width: 100%;
+  padding-right: 30px;
+}
+.router-manage-eye-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0;
+}
+.router-manage-eye-btn:hover {
+  color: var(--text);
+  background: var(--surface-2, rgba(127,127,127,0.12));
+}
+.pw-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  flex: 1;
+  min-width: 0;
+}
+.pw-input-wrap > input {
+  width: 100%;
+  padding-right: 32px;
+  box-sizing: border-box;
+}
+.pw-eye-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0;
+}
+.pw-eye-btn:hover {
+  color: var(--text);
+  background: var(--surface-2, rgba(127,127,127,0.12));
+}
+.bw-pass-pair-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: var(--surface-2, rgba(127,127,127,0.06));
+}
+.bw-pass-pair-box.hidden {
+  display: none;
+}
+.bw-pass-pair-title {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.vps-collapse-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+.vps-collapse-bar.hidden {
+  display: none;
+}
+.vps-reopen-link {
+  font-size: 12px;
+  color: var(--muted);
+}
+.vps-deploy-mode-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  width: 100%;
+}
+.vps-deploy-mode-seg .vps-auth-btn {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11.5px;
+  padding: 5px 6px;
 }
 </style>
 </head>

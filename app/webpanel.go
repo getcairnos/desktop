@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -83,8 +84,15 @@ type WebPanelServer struct {
 	onboardExePath   string
 	wizardOnce       sync.Once
 	wizard           *OnboardWizardEngine
+	tftpOnce         sync.Once
+	tftpRecovery     *TFTPRecoveryEngine
 	vpsWizardOnce    sync.Once
 	vpsWizard        *OnboardVPSWizardEngine
+	telemetryOnce               sync.Once
+	telemetry                   *TelemetryFlywheelClient
+	routerCookieMu              sync.RWMutex
+	routerAdminCookies          map[string][]*http.Cookie
+	routerManageBaseURLOverride string
 }
 
 func resolveWebPanelRuntimePath(app *AppController) string {
@@ -131,6 +139,8 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/router/reconnect", wp.handleRouterReconnect)
 	mux.HandleFunc("/api/router/open-admin", wp.handleRouterOpenAdmin)
 	mux.HandleFunc("/api/pair/start", wp.handlePairStart)
+	mux.HandleFunc("/api/pair/silent", wp.handlePairSilent)
+	mux.HandleFunc("/api/pair/password", wp.handlePairWithPassword)
 	mux.HandleFunc("/api/pair/code", wp.handlePairCode)
 	mux.HandleFunc("/api/doctor", wp.handleDoctor)
 	mux.HandleFunc("/api/flush-dns", wp.handleFlushDNS)
@@ -300,8 +310,22 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/onboard/diag-summary", wp.handleOnboardDiagSummary)
 	mux.HandleFunc("/api/onboard/cudy-flash", wp.handleOnboardCudyFlash)
 	mux.HandleFunc("/api/onboard/wizard/start", wp.handleOnboardWizardStart)
+	mux.HandleFunc("/api/onboard/wizard/setup-router", wp.handleOnboardWizardSetupRouter)
 	mux.HandleFunc("/api/onboard/wizard/status", wp.handleOnboardWizardStatus)
 	mux.HandleFunc("/api/onboard/wizard/cancel", wp.handleOnboardWizardCancel)
+	mux.HandleFunc("/api/onboard/wizard/reveal-firmware", wp.handleOnboardWizardRevealFirmware)
+	mux.HandleFunc("/api/router/manage/status", wp.handleRouterManageStatus)
+	mux.HandleFunc("/api/router/manage/auth", wp.handleRouterManageAuth)
+	mux.HandleFunc("/api/router/license/claim", wp.handleRouterLicenseClaim)
+	mux.HandleFunc("/api/router/license/activate", wp.handleRouterLicenseActivate)
+	mux.HandleFunc("/api/router/update/check", wp.handleRouterUpdateCheck)
+	mux.HandleFunc("/api/router/update/apply", wp.handleRouterUpdateApply)
+	mux.HandleFunc("/api/onboard/tftp/status", wp.handleOnboardTFTPStatus)
+	mux.HandleFunc("/api/onboard/tftp/prepare", wp.handleOnboardTFTPPrepare)
+	mux.HandleFunc("/api/onboard/tftp/net-prep", wp.handleOnboardTFTPNetPrep)
+	mux.HandleFunc("/api/onboard/tftp/start", wp.handleOnboardTFTPStart)
+	mux.HandleFunc("/api/onboard/tftp/stop", wp.handleOnboardTFTPStop)
+	mux.HandleFunc("/api/onboard/tftp/net-restore", wp.handleOnboardTFTPNetRestore)
 	mux.HandleFunc("/api/onboard/vps/start", wp.handleOnboardVPSStart)
 	mux.HandleFunc("/api/onboard/vps/status", wp.handleOnboardVPSStatus)
 	mux.HandleFunc("/api/onboard/vps/cancel", wp.handleOnboardVPSCancel)
@@ -323,6 +347,10 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 	mux.HandleFunc("/api/vaults/open-additional-clocks", wp.handleVaultsOpenAdditionalClocks)
 	mux.HandleFunc("/api/vaults/self-heal-tz", wp.handleVaultsSelfHealTZ)
 	mux.HandleFunc("/api/vaults/prepare-extension", wp.handleVaultsPrepareExtension)
+	mux.HandleFunc("/api/telemetry/status", wp.handleTelemetryStatus)
+	mux.HandleFunc("/api/telemetry/config", wp.handleTelemetryConfig)
+	mux.HandleFunc("/api/telemetry/blackbox/preview", wp.handleTelemetryBlackboxPreview)
+	mux.HandleFunc("/api/telemetry/blackbox/submit", wp.handleTelemetryBlackboxSubmit)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Global write-request guard: enforce loopback RemoteAddr, loopback Host (anti-DNS-rebinding),
@@ -339,7 +367,21 @@ func StartWebPanelServer(app *AppController) (*WebPanelServer, error) {
 				r.URL.Path == "/api/onboard/env-audit/clean" ||
 				r.URL.Path == "/api/onboard/cudy-flash" ||
 				r.URL.Path == "/api/onboard/wizard/start" ||
+				r.URL.Path == "/api/onboard/wizard/setup-router" ||
 				r.URL.Path == "/api/onboard/wizard/cancel" ||
+				r.URL.Path == "/api/onboard/wizard/reveal-firmware" ||
+				r.URL.Path == "/api/pair/silent" ||
+				r.URL.Path == "/api/pair/password" ||
+				r.URL.Path == "/api/router/manage/auth" ||
+				r.URL.Path == "/api/router/license/claim" ||
+				r.URL.Path == "/api/router/license/activate" ||
+				r.URL.Path == "/api/router/update/check" ||
+				r.URL.Path == "/api/router/update/apply" ||
+				r.URL.Path == "/api/onboard/tftp/prepare" ||
+				r.URL.Path == "/api/onboard/tftp/net-prep" ||
+				r.URL.Path == "/api/onboard/tftp/start" ||
+				r.URL.Path == "/api/onboard/tftp/stop" ||
+				r.URL.Path == "/api/onboard/tftp/net-restore" ||
 				r.URL.Path == "/api/onboard/vps/start" ||
 				r.URL.Path == "/api/onboard/vps/cancel" ||
 				r.URL.Path == "/api/onboard/vps/rebind-existing" ||
@@ -409,6 +451,9 @@ func (wp *WebPanelServer) IsRecentlyActive(window time.Duration) bool {
 }
 
 func (wp *WebPanelServer) Close() {
+	if wp.tftpRecovery != nil {
+		wp.tftpRecovery.StopServer()
+	}
 	if wp.runtimePath != "" {
 		RemovePanelRuntimeInfoIfOwned(wp.runtimePath, os.Getpid(), wp.ipcToken)
 	}
@@ -532,6 +577,72 @@ func (wp *WebPanelServer) handlePairStart(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (wp *WebPanelServer) handlePairSilent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
+	var req struct {
+		RouterIP string `json:"router_ip"`
+	}
+	if raw, err := io.ReadAll(io.LimitReader(r.Body, 4096)); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		_ = json.Unmarshal(raw, &req)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	res := wp.app.TrySilentLanPair(ctx, req.RouterIP)
+	if res.SilentPaired {
+		wp.clearRouterAdminCookies("")
+	}
+	code := http.StatusOK
+	if !res.OK {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, res)
+}
+
+func (wp *WebPanelServer) handlePairWithPassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !wp.requireOnboardSameOrigin(w, r, true) {
+		return
+	}
+	var req struct {
+		RouterIP string `json:"router_ip"`
+		Passcode string `json:"passcode"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+		return
+	}
+	if strings.TrimSpace(req.Passcode) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请输入路由器管理密码"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	snap, err := wp.app.PairWithRouterPassword(ctx, req.RouterIP, req.Passcode)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":     false,
+			"error":  err.Error(),
+			"status": snap,
+		})
+		return
+	}
+	wp.clearRouterAdminCookies("")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": "已通过管理密码完成 1 秒配对",
+		"status":  snap,
+	})
+}
+
 func (wp *WebPanelServer) handlePairCode(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
@@ -565,6 +676,7 @@ func (wp *WebPanelServer) handlePairCode(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "status": snap})
 		return
 	}
+	wp.clearRouterAdminCookies("")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": snap})
 }
 

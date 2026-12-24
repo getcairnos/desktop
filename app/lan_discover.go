@@ -22,13 +22,16 @@ const (
 
 // DiscoveredRouter describes a Cairn router discovered on the local active LAN gateway.
 type DiscoveredRouter struct {
-	IP        string `json:"ip"`
-	Port      int    `json:"port"`
-	URL       string `json:"url"`
-	Model     string `json:"model,omitempty"`
-	Version   string `json:"version,omitempty"`
-	LatencyMs int64  `json:"latency_ms"`
-	IsGateway bool   `json:"is_gateway"`
+	IP              string `json:"ip"`
+	Port            int    `json:"port"`
+	URL             string `json:"url"`
+	Model           string `json:"model,omitempty"`
+	Version         string `json:"version,omitempty"`
+	LatencyMs       int64  `json:"latency_ms"`
+	IsGateway       bool   `json:"is_gateway"`
+	NeedsOnboarding bool   `json:"needs_onboarding,omitempty"`
+	Authenticated   bool   `json:"authenticated,omitempty"`
+	AdminAccessMode string `json:"admin_access_mode,omitempty"`
 }
 
 type lanDiscoverCandidate struct {
@@ -195,14 +198,31 @@ func probeSingleLanRouter(ctx context.Context, client *http.Client, cand lanDisc
 		latency = 1
 	}
 
+	inner := nestedPayload(parsed)
+	needsOnboard, _ := mapBool(inner, "needs_onboarding")
+	if !needsOnboard {
+		needsOnboard, _ = mapBool(parsed, "needs_onboarding")
+	}
+	authed, _ := mapBool(inner, "authenticated")
+	if !authed {
+		authed, _ = mapBool(parsed, "authenticated")
+	}
+	accessMode := firstString(inner, "admin_access_mode")
+	if accessMode == "" {
+		accessMode = firstString(parsed, "admin_access_mode")
+	}
+
 	return DiscoveredRouter{
-		IP:        cand.IP,
-		Port:      cand.Port,
-		URL:       RouterBaseURL(cand.IP, cand.Port),
-		Model:     model,
-		Version:   version,
-		LatencyMs: latency,
-		IsGateway: cand.IsGateway,
+		IP:              cand.IP,
+		Port:            cand.Port,
+		URL:             RouterBaseURL(cand.IP, cand.Port),
+		Model:           model,
+		Version:         version,
+		LatencyMs:       latency,
+		IsGateway:       cand.IsGateway,
+		NeedsOnboarding: needsOnboard,
+		Authenticated:   authed,
+		AdminAccessMode: accessMode,
 	}, true
 }
 

@@ -171,8 +171,13 @@ func validateEthernetAdapterName(raw string) (string, error) {
 	if len(name) > 128 {
 		return "", errors.New("网卡名称过长，已拒绝操作")
 	}
-	if strings.ContainsAny(name, "\r\n\t\x00\"';&|`$<>") {
+	if strings.ContainsAny(name, "\r\n\t\x00\"';&|`$<>\\") {
 		return "", errors.New("安全限制：网卡名称包含非法字符，已拒绝操作")
+	}
+	for _, r := range name {
+		if r < 0x20 {
+			return "", errors.New("安全限制：网卡名称包含非法控制字符，已拒绝操作")
+		}
 	}
 	return name, nil
 }

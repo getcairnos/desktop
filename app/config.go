@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	AppVersion        = "1.12.1"
+	AppVersion        = "1.14.6"
 	AppNameCN         = "AI 电脑助手"
 	AppNameEN         = "CairnHelper"
 	DefaultRouterIP   = "192.168.101.1"
@@ -489,6 +489,7 @@ type HelperSettings struct {
 	CustomAIEndpoints           []CustomLocalAIEndpoint `json:"custom_ai_endpoints,omitempty"`
 	PreflightGuardEnabled       bool                    `json:"preflight_guard_enabled"`
 	ProcessTelemetryEnabled    bool                 `json:"process_telemetry_enabled"`
+	TelemetryOptIn             bool                 `json:"telemetry_opt_in"`
 	AutoPurityPatrolEnabled    bool                 `json:"auto_purity_patrol_enabled"`
 	RoamingAutoTunnelEnabled   bool                 `json:"roaming_auto_tunnel_enabled"`
 	RoamingTunMode             bool                 `json:"roaming_tun_mode"`
@@ -589,6 +590,7 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		ComputeGatewayKeepAwake:    true, // Default to keep system awake (display off allowed) while sharing
 		PreflightGuardEnabled:      true, // Pre-flight account guard defaults to ON
 		ProcessTelemetryEnabled:    true, // Zero-NIC process telemetry defaults to ON
+		TelemetryOptIn:             true, // Anonymous zero-PII network & troubleshooting telemetry defaults to ON (opt-out)
 		RoamingAutoTunnelEnabled:   true, // Auto-roaming tunnel defaults to ON
 		RoamingTunMode:             true, // Original-IP TUN transparent direct defaults to ON
 		RoamingLocalProxyPort:      DefaultRoamingLocalProxyPort,
@@ -627,6 +629,7 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 		CustomAIEndpoints          *[]CustomLocalAIEndpoint `json:"custom_ai_endpoints"`
 		PreflightGuardEnabled      *bool                    `json:"preflight_guard_enabled"`
 		ProcessTelemetryEnabled    *bool               `json:"process_telemetry_enabled"`
+		TelemetryOptIn             *bool               `json:"telemetry_opt_in"`
 		AutoPurityPatrolEnabled    bool                `json:"auto_purity_patrol_enabled"`
 		RoamingAutoTunnelEnabled   *bool                 `json:"roaming_auto_tunnel_enabled"`
 		RoamingTunMode             *bool                 `json:"roaming_tun_mode"`
@@ -690,6 +693,9 @@ func ReadHelperSettingsAt(path string) HelperSettings {
 	}
 	if parsed.ProcessTelemetryEnabled != nil {
 		out.ProcessTelemetryEnabled = *parsed.ProcessTelemetryEnabled
+	}
+	if parsed.TelemetryOptIn != nil {
+		out.TelemetryOptIn = *parsed.TelemetryOptIn
 	}
 	out.AutoPurityPatrolEnabled = parsed.AutoPurityPatrolEnabled
 	if parsed.RoamingAutoTunnelEnabled != nil {

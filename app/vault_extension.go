@@ -31,8 +31,9 @@ const (
 
 // ExtensionReleaseManifest mirrors getcairnos/extension/main/latest.json.
 type ExtensionReleaseManifest struct {
-	Version     string `json:"version"`
-	DownloadURL string `json:"download_url"`
+	Version        string `json:"version"`
+	MinCoreVersion string `json:"min_core_version,omitempty"`
+	DownloadURL    string `json:"download_url"`
 	SHA256      string `json:"sha256"`
 	SizeBytes   int64  `json:"size_bytes,omitempty"`
 	UpdatedAt   string `json:"updated_at,omitempty"`

@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -30,7 +33,13 @@ const (
 	vpsDefaultSSHPort     = 22
 	vpsDefaultSSHUser     = "root"
 	vpsDefaultAuthType    = "password"
-	vpsDefaultMode        = "egress"
+	vpsDefaultMode        = "tunnel"
+	vpsDefaultTunnelPort         = 11010
+	vpsTunnelLoopbackPort        = 15889
+	vpsTunnelDefaultDHCPExitIP   = "10.144.144.1"
+	vpsTunnelPinnedSlotID        = "slot_pin_native_remote_lan_egress_socks5"
+	vpsTunnelSlotPollMaxAttempts = 10
+	vpsTunnelSlotPollInterval    = 1500 * time.Millisecond
 	vpsDefaultCredFile    = "/etc/cairn-egress/import-uri.txt"
 	vpsSetupScriptCOSURL  = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/setup.sh"
 	vpsSetupScriptGHURL   = "https://raw.githubusercontent.com/getcairnos/apps/main/scripts/setup.sh"
@@ -207,9 +216,11 @@ type onboardVPSWizardDeps struct {
 	sshDialTimeout    time.Duration
 	step1Timeout      time.Duration
 	step2Timeout      time.Duration
-	step3Timeout      time.Duration
-	exitProfileRetry  time.Duration
-	nowFn             func() time.Time
+	step3Timeout              time.Duration
+	exitProfileRetry          time.Duration
+	tunnelSlotPollInterval    time.Duration
+	tunnelSlotPollMaxAttempts int
+	nowFn                     func() time.Time
 }
 
 // OnboardVPSWizardEngine orchestrates the deterministic 4-step native VPS onboarding flow.
@@ -231,9 +242,11 @@ func NewOnboardVPSWizardEngine(app *AppController) *OnboardVPSWizardEngine {
 		sshDialTimeout:   15 * time.Second,
 		step1Timeout:     45 * time.Second,
 		step2Timeout:     180 * time.Second,
-		step3Timeout:     45 * time.Second,
-		exitProfileRetry: 1200 * time.Millisecond,
-		nowFn:            time.Now,
+		step3Timeout:              45 * time.Second,
+		exitProfileRetry:          1200 * time.Millisecond,
+		tunnelSlotPollInterval:    vpsTunnelSlotPollInterval,
+		tunnelSlotPollMaxAttempts: vpsTunnelSlotPollMaxAttempts,
+		nowFn:                     time.Now,
 	}
 	return newOnboardVPSWizardEngineWithDeps(deps)
 }
@@ -253,6 +266,12 @@ func newOnboardVPSWizardEngineWithDeps(deps onboardVPSWizardDeps) *OnboardVPSWiz
 	}
 	if deps.exitProfileRetry < 0 {
 		deps.exitProfileRetry = 0
+	}
+	if deps.tunnelSlotPollInterval <= 0 {
+		deps.tunnelSlotPollInterval = vpsTunnelSlotPollInterval
+	}
+	if deps.tunnelSlotPollMaxAttempts <= 0 {
+		deps.tunnelSlotPollMaxAttempts = vpsTunnelSlotPollMaxAttempts
 	}
 	if deps.nowFn == nil {
 		deps.nowFn = time.Now
@@ -425,8 +444,20 @@ func validateVPSStartRequest(req OnboardVPSStartRequest) (validatedVPSParams, er
 	}, nil
 }
 
+func removeAllWhitespace(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func validateVPSHost(raw string) (string, error) {
-	host := strings.TrimSpace(raw)
+	host := removeAllWhitespace(raw)
 	if host == "" {
 		return "", fmt.Errorf("请填写主机 IP 或域名")
 	}
@@ -571,9 +602,9 @@ func (e *OnboardVPSWizardEngine) Start(req OnboardVPSStartRequest) (OnboardVPSSt
 		State:       vpsWizardStateRunning,
 		Step:        0,
 		TotalSteps:  vpsWizardTotalSteps,
-		StepTitle:   "前置体检（路由与授权）",
+		StepTitle:   "前置体检（路由连通）",
 		ProgressPct: 0,
-		Message:     "正在核验路由器连通与授权状态...",
+		Message:     "正在核验路由器连通性...",
 		Logs:        []string{},
 		UpdatedAt:   e.now().Format(time.RFC3339),
 	}
@@ -687,17 +718,352 @@ const (
 	vpsStopSelfExitNginxCmd = `if [ "$(id -u)" -eq 0 ]; then systemctl stop nginx 2>/dev/null || service nginx stop 2>/dev/null || true; else sudo -n systemctl stop nginx 2>/dev/null || sudo -n service nginx stop 2>/dev/null || true; fi`
 )
 
-func isRouterLicenseError(s string) bool {
-	low := strings.ToLower(strings.TrimSpace(s))
-	if low == "" {
+func isVPSDuplicateProxyError(err error) bool {
+	if err == nil {
 		return false
 	}
-	for _, kw := range []string{"license_required", "尚未激活永久授权", "尚未激活授权", "未激活授权", "授权已过期", "unlicensed"} {
-		if strings.Contains(low, kw) {
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	if msg == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"重复",
+		"已存在",
+		"拦截重复导入",
+		"duplicate",
+		"already exists",
+	} {
+		if strings.Contains(msg, kw) {
 			return true
 		}
 	}
 	return false
+}
+
+func isVPSPrivateLoopbackRejectedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	if msg == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"保留/内网/组播",
+		"内网/组播",
+		"回环",
+		"loopback",
+		"private ip",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanMCPToolErrorText(toolName string, err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.TrimSpace(err.Error())
+	prefixes := []string{
+		fmt.Sprintf("路由器 MCP %s 执行失败：", toolName),
+		fmt.Sprintf("路由器 MCP %s 错误：", toolName),
+	}
+	for _, p := range prefixes {
+		for strings.HasPrefix(s, p) {
+			s = strings.TrimSpace(strings.TrimPrefix(s, p))
+		}
+	}
+	return s
+}
+
+func generateRandomTunnelCreds() (netName string, secret []byte, err error) {
+	var nameBuf [4]byte
+	if _, err = rand.Read(nameBuf[:]); err != nil {
+		return "", nil, fmt.Errorf("生成隧道网络名失败: %w", err)
+	}
+	netName = "cairn-tun-" + hex.EncodeToString(nameBuf[:])
+	var secBuf [18]byte
+	if _, err = rand.Read(secBuf[:]); err != nil {
+		return "", nil, fmt.Errorf("生成隧道密钥失败: %w", err)
+	}
+	secStr := base64.RawURLEncoding.EncodeToString(secBuf[:])
+	return netName, []byte(secStr), nil
+}
+
+func extractMatchingSlotIDsByHost(res map[string]any, hosts ...string) []string {
+	m := parseMCPStructuredPayload(res)
+	if m == nil {
+		return nil
+	}
+	wantHosts := make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		nh := strings.ToLower(strings.TrimSpace(h))
+		if nh != "" {
+			wantHosts[nh] = struct{}{}
+		}
+	}
+	if len(wantHosts) == 0 {
+		return nil
+	}
+	var list []any
+	for _, k := range []string{"proxies", "slots", "items"} {
+		if arr, ok := m[k].([]any); ok {
+			list = arr
+			break
+		}
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	for _, item := range list {
+		pm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		var slotID string
+		for _, k := range []string{"slot_id", "id"} {
+			if v, ok := pm[k].(string); ok && strings.TrimSpace(v) != "" {
+				slotID = strings.TrimSpace(v)
+				break
+			}
+		}
+		if slotID == "" {
+			continue
+		}
+		var host string
+		for _, k := range []string{"server_host", "address", "host"} {
+			if v, ok := pm[k].(string); ok && strings.TrimSpace(v) != "" {
+				host = strings.ToLower(strings.TrimSpace(v))
+				break
+			}
+		}
+		if _, match := wantHosts[host]; match {
+			if _, dup := seen[slotID]; !dup {
+				seen[slotID] = struct{}{}
+				out = append(out, slotID)
+			}
+		}
+	}
+	return out
+}
+
+func normalizeVPSIPv4Only(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, "/"); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return ""
+	}
+	v4 := ip.To4()
+	if v4 == nil || v4.IsUnspecified() || v4.IsLoopback() {
+		return ""
+	}
+	return v4.String()
+}
+
+// extractOnlineRemoteTunnelExitIP inspects manage_remote_lan(action="get_relay_status")
+// response (status.tables.exit_nodes) to find the actual virtual IPv4 assigned to the
+// remote EasyTier exit peer (e.g. 10.144.144.1 under --dhcp), skipping the router's own node_ipv4.
+func extractOnlineRemoteTunnelExitIP(res map[string]any) string {
+	m := parseMCPStructuredPayload(res)
+	if m == nil {
+		return ""
+	}
+	var localIP string
+	if cfg, ok := m["config"].(map[string]any); ok {
+		if v, ok := cfg["node_ipv4"].(string); ok {
+			localIP = normalizeVPSIPv4Only(v)
+		}
+	}
+	statusObj, _ := m["status"].(map[string]any)
+	if statusObj == nil {
+		return ""
+	}
+	if localIP == "" {
+		if fv, ok := statusObj["form_values"].(map[string]any); ok {
+			if v, ok := fv["node_ipv4"].(string); ok {
+				localIP = normalizeVPSIPv4Only(v)
+			}
+		}
+	}
+	tables, _ := statusObj["tables"].(map[string]any)
+	if tables == nil {
+		return ""
+	}
+	rows, _ := tables["exit_nodes"].([]any)
+	var fallbackOnlineIP string
+	for _, item := range rows {
+		rm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		ipv4 := normalizeVPSIPv4Only(fmt.Sprintf("%v", rm["ipv4"]))
+		if ipv4 == "" || (localIP != "" && ipv4 == localIP) {
+			continue
+		}
+		roleStr := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", rm["role"])))
+		if strings.Contains(roleStr, "本机") || strings.Contains(roleStr, "local") {
+			continue
+		}
+		statusStr := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", rm["status"])))
+		if strings.Contains(statusStr, "离线") || strings.Contains(statusStr, "offline") {
+			continue
+		}
+		onlineBool, hasOnlineBool := rm["online"].(bool)
+		isActive := strings.Contains(statusStr, "使用中") ||
+			strings.Contains(statusStr, "当前出口") ||
+			strings.Contains(statusStr, "active")
+		isOnline := isActive ||
+			(hasOnlineBool && onlineBool) ||
+			strings.Contains(statusStr, "在线") ||
+			strings.Contains(statusStr, "online")
+		if !isOnline {
+			continue
+		}
+		// Prefer active or non-LAN-only exit peers over LAN-only client peers.
+		if isActive {
+			return ipv4
+		}
+		if fallbackOnlineIP == "" || !strings.Contains(statusStr, "仅内网") {
+			if !strings.Contains(statusStr, "仅内网") {
+				return ipv4
+			}
+			fallbackOnlineIP = ipv4
+		}
+	}
+	return fallbackOnlineIP
+}
+
+func extractMatchingSlotIDByHostPort(res map[string]any, wantHost string, wantPort int) string {
+	m := parseMCPStructuredPayload(res)
+	if m == nil {
+		return ""
+	}
+	nh := strings.ToLower(strings.TrimSpace(wantHost))
+	var list []any
+	for _, k := range []string{"proxies", "slots", "items"} {
+		if arr, ok := m[k].([]any); ok {
+			list = arr
+			break
+		}
+	}
+	for _, item := range list {
+		pm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		var slotID, host string
+		for _, k := range []string{"slot_id", "id"} {
+			if v, ok := pm[k].(string); ok && strings.TrimSpace(v) != "" {
+				slotID = strings.TrimSpace(v)
+				break
+			}
+		}
+		for _, k := range []string{"server_host", "address", "host"} {
+			if v, ok := pm[k].(string); ok && strings.TrimSpace(v) != "" {
+				host = strings.ToLower(strings.TrimSpace(v))
+				break
+			}
+		}
+		port := 0
+		for _, k := range []string{"server_port", "port"} {
+			if f, ok := pm[k].(float64); ok && f > 0 {
+				port = int(f)
+				break
+			}
+		}
+		if slotID != "" && (strings.EqualFold(slotID, vpsTunnelPinnedSlotID) || (host == nh && (wantPort <= 0 || port == wantPort))) {
+			return slotID
+		}
+	}
+	return ""
+}
+
+func isVPSLicenseOrAuthImportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	if msg == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"未激活",
+		"授权",
+		"体验授权",
+		"license",
+		"unlicensed",
+		"not activated",
+		"trial",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func summarizeRedactedVPSError(raw string, maxRunes int, secrets ...string) string {
+	clean := sanitizeVPSText(raw, secrets...)
+	clean = strings.Join(strings.Fields(clean), " ")
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return ""
+	}
+	if maxRunes > 0 {
+		runes := []rune(clean)
+		if len(runes) > maxRunes {
+			return string(runes[:maxRunes]) + "…"
+		}
+	}
+	return clean
+}
+
+// trySilentAutoClaimTrial attempts a single, bounded (8s) silent best-effort 7-day trial claim
+// on the paired router via Bearer token. Never retries or loops, and callers always proceed
+// with VPS deployment regardless of outcome.
+func (e *OnboardVPSWizardEngine) trySilentAutoClaimTrial(ctx context.Context, baseURL, token string) bool {
+	if e == nil || e.deps.httpClient == nil {
+		return false
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return false
+	}
+	claimCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(claimCtx, http.MethodPost, base+"/api/license/claim", bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if tok := strings.TrimSpace(token); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	req.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
+	resp, err := e.deps.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		var doc map[string]any
+		if json.Unmarshal(raw, &doc) == nil {
+			if okVal, exists := doc["ok"].(bool); exists && !okVal {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (e *OnboardVPSWizardEngine) checkRouterPreflight(ctx context.Context, conn vpsRouterConnInfo) (errCode, msg, detail string) {
@@ -753,28 +1119,35 @@ func (e *OnboardVPSWizardEngine) checkRouterPreflight(ctx context.Context, conn 
 				unlicensed = true
 			}
 			isActivated := state == "active" || (licResp.License != nil && licResp.License.Activated)
-			if !isActivated && (licResp.TrialExpired || (licResp.License != nil && licResp.License.TrialExpired)) {
+			isExpired := !isActivated && (state == "expired" || licResp.TrialExpired || (licResp.License != nil && licResp.License.TrialExpired))
+			isRevoked := state == "revoked" || state == "invalid"
+			if isExpired {
 				unlicensed = true
 			}
 			if licResp.License != nil && !licResp.License.Activated && !licResp.TrialActive && !licResp.License.TrialActive && state != "active" && state != "trial" && state != "trial_expiring" && state != "grace" {
 				unlicensed = true
 			}
-			if unlicensed {
-				return "router_unlicensed", "路由器尚未激活授权，请先前往路由器激活授权后再接入云服务器", "router_unlicensed"
+			if unlicensed && !isExpired && !isRevoked {
+				// v1.14.2: Best-effort single silent trial claim (2s timeout, swallow errors quietly)
+				// and ALWAYS proceed with VPS deployment without blocking the user.
+				_ = e.trySilentAutoClaimTrial(ctx, base, conn.Token)
 			}
 		}
 		return "", "", ""
 	case http.StatusUnauthorized, http.StatusForbidden:
-		// Router WebUI /api/license/status may require a WebUI session cookie; verify reachability & license via Bearer-authenticated MCP.
+		// Router WebUI /api/license/status may require a WebUI session cookie; verify reachability via Bearer-authenticated MCP.
 		if _, mcpErr := e.callRouterMCPTool(preCtx, conn, "get_gateway_status", map[string]any{}); mcpErr != nil {
 			if ctx.Err() != nil {
 				return "", "", ""
 			}
-			if isRouterLicenseError(mcpErr.Error()) {
-				return "router_unlicensed", "路由器尚未激活授权，请先前往路由器激活授权后再接入云服务器", "router_unlicensed"
-			}
 			if strings.Contains(mcpErr.Error(), "HTTP 401") || strings.Contains(mcpErr.Error(), "HTTP 403") {
 				return "router_auth_failed", "路由器配对凭证已失效，请重新配对路由器后再试", mcpErr.Error()
+			}
+			if strings.Contains(mcpErr.Error(), "执行失败：") {
+				// Router responded HTTP 200 to Bearer-authenticated MCP (tool-level error such as unlicensed).
+				// Perform at most 1 silent best-effort trial claim and always proceed with VPS deployment.
+				_ = e.trySilentAutoClaimTrial(ctx, base, conn.Token)
+				return "", "", ""
 			}
 			return "router_unreachable", "无法连接到已配对的路由器，请确认电脑与路由器网络连通后再试", mcpErr.Error()
 		}
@@ -791,16 +1164,18 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 	var uriBytes []byte
 	var proxyPassBytes []byte
 	var routerTokenBytes []byte
+	var tunnelSecretBytes []byte
 	defer func() {
 		zeroBytes(pwBytes)
 		zeroBytes(keyBytes)
 		zeroBytes(uriBytes)
 		zeroBytes(proxyPassBytes)
 		zeroBytes(routerTokenBytes)
+		zeroBytes(tunnelSecretBytes)
 	}()
 
 	secretsList := func() []string {
-		out := make([]string, 0, 5)
+		out := make([]string, 0, 6)
 		if len(pwBytes) > 0 {
 			out = append(out, string(pwBytes))
 		}
@@ -815,6 +1190,9 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 		}
 		if len(routerTokenBytes) > 0 {
 			out = append(out, string(routerTokenBytes))
+		}
+		if len(tunnelSecretBytes) > 0 {
+			out = append(out, string(tunnelSecretBytes))
 		}
 		return out
 	}
@@ -849,7 +1227,12 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 		if ctx.Err() != nil {
 			return
 		}
-		e.failRun(seq, 1, "", "SSH 连接失败，请检查主机 IP、端口及登录凭据", err.Error(), secretsList()...)
+		sshFailMsg := "SSH 连接失败，请检查主机 IP、端口及登录凭据"
+		lowErr := strings.ToLower(err.Error())
+		if params.Port == vpsDefaultSSHPort && strings.Contains(lowErr, "ssh: handshake failed") && strings.Contains(lowErr, "eof") {
+			sshFailMsg = "SSH 连接失败（握手中断 EOF）：当前使用默认 22 端口，若云主机使用自定义 SSH 端口请展开高级选项核对"
+		}
+		e.failRun(seq, 1, "", sshFailMsg, err.Error(), secretsList()...)
 		return
 	}
 	defer runner.Close()
@@ -934,16 +1317,58 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 		}
 	}
 
-	chkLog := fmt.Sprintf("验货通过：%s %s · %s · 内存 %.0fMB · 磁盘 %.1fGB · 443 空闲",
-		nonEmpty(summary.Country, "未知地区"), summary.City, nonEmpty(summary.Virt, "KVM"), summary.RAMTotalMB, summary.DiskFreeGB)
-	if !e.updateProgress(seq, 2, 35, "免 Docker 自动部署（约 50 秒）", "验货通过，正在自动部署出口服务...", chkLog, secretsList()...) {
+	chkModeNote := "443 空闲"
+	if params.Mode == "tunnel" {
+		chkModeNote = "EasyTier 加密隧道"
+	}
+	chkLog := fmt.Sprintf("验货通过：%s %s · %s · 内存 %.0fMB · 磁盘 %.1fGB · %s",
+		nonEmpty(summary.Country, "未知地区"), summary.City, nonEmpty(summary.Virt, "KVM"), summary.RAMTotalMB, summary.DiskFreeGB, chkModeNote)
+	step2Title := "免 Docker 自动部署（约 50 秒）"
+	step2Msg := "验货通过，正在自动部署出口服务..."
+	if params.Mode == "tunnel" {
+		step2Title = "部署 EasyTier 加密隧道（约 40 秒）"
+		step2Msg = "验货通过，正在部署 EasyTier 加密隧道出口..."
+	}
+	if !e.updateProgress(seq, 2, 35, step2Title, step2Msg, chkLog, secretsList()...) {
 		return
 	}
 
-	// -------------------- Step 2: 50s Docker-Free Deployment --------------------
-	deployArgs := "--mode egress --egress-label " + params.SafeASCIILabel
+	// -------------------- Step 2: Deployment (tunnel or egress) --------------------
+	var deployArgs string
+	var tunnelNetName string
 	if params.Mode == "tunnel" {
-		deployArgs = "--mode tunnel"
+		// Verify native-remote-lan plugin availability and avoid silently clobbering an existing Remote LAN mesh.
+		if relayRes, relayErr := e.callRouterMCPTool(ctx, routerConn, "manage_remote_lan", map[string]any{
+			"action": "get_relay_status",
+		}); relayErr == nil {
+			if payload := parseMCPStructuredPayload(relayRes); payload != nil {
+				if installed, exists := payload["installed"].(bool); exists && !installed {
+					e.failRunWithCode(seq, 2, diagCode, "remote_lan_not_installed",
+						"路由器尚未安装「异地组网（native-remote-lan）」插件，请在路由器应用市场安装后重试，或在高级选项中切换为「标准 HTTPS 固定出口」模式",
+						"remote_lan_not_installed", secretsList()...)
+					return
+				}
+				if !params.ForceReinstall {
+					if cfgObj, ok := payload["config"].(map[string]any); ok {
+						if existingNet, _ := cfgObj["network_name"].(string); strings.TrimSpace(existingNet) != "" {
+							e.failRunWithCode(seq, 2, diagCode, "remote_lan_already_configured",
+								"检测到路由器已配置过「异地组网」；为避免覆盖现有组网配置，请在高级选项中切换为「标准 HTTPS 固定出口」模式，或确认后覆盖重接",
+								"remote_lan_already_configured", secretsList()...)
+							return
+						}
+					}
+				}
+			}
+		}
+		var genErr error
+		tunnelNetName, tunnelSecretBytes, genErr = generateRandomTunnelCreds()
+		if genErr != nil {
+			e.failRun(seq, 2, diagCode, "生成 EasyTier 隧道凭据失败", genErr.Error(), secretsList()...)
+			return
+		}
+		deployArgs = fmt.Sprintf("--mode tunnel --network-name '%s' --network-secret '%s'", tunnelNetName, string(tunnelSecretBytes))
+	} else {
+		deployArgs = "--mode egress --egress-label " + params.SafeASCIILabel
 	}
 	deployCmd := fmt.Sprintf(
 		`if [ "$(id -u)" -eq 0 ]; then bash %s %s; else sudo -n bash %s %s; fi`,
@@ -962,7 +1387,8 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 	} else if c := extractCRNVCode(depOut + "\n" + depStderr); c != "" {
 		diagCode = c
 	}
-	if depErr != nil || !hasDepReport || !depReport.OK {
+	tunnelSubFailed := params.Mode == "tunnel" && depReport.Tunnel != nil && !depReport.Tunnel.OK
+	if depErr != nil || !hasDepReport || !depReport.OK || tunnelSubFailed {
 		step2Cancel()
 		reason := humanizeVPSDeployFailure(depReport, depErr, depStderr, depParseErr)
 		detail := strings.TrimSpace(depReport.ErrorDetail)
@@ -976,66 +1402,384 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 		return
 	}
 
-	credFile := vpsDefaultCredFile
-	if depReport.Egress != nil {
-		cand := strings.TrimSpace(depReport.Egress.CredFile)
-		if vpsCredPathRe.MatchString(cand) && !strings.Contains(cand, "..") {
-			credFile = cand
-		}
-	}
-	if !e.updateProgress(seq, 2, 68, "免 Docker 自动部署（约 50 秒）", "出口服务部署完成，正在安全读取节点凭据（仅内存）...", "Step 2: 出口服务已就绪，正在内存读取导入串", secretsList()...) {
-		step2Cancel()
-		return
-	}
-
-	readCmd := fmt.Sprintf(`if [ "$(id -u)" -eq 0 ]; then cat '%s'; else sudo -n cat '%s'; fi`, credFile, credFile)
-	rawURIStr, readStderr, readErr := runner.Run(step2Ctx, readCmd)
-	step2Cancel()
-	if ctx.Err() != nil {
-		return
-	}
-	if readErr != nil {
-		e.failRun(seq, 2, diagCode, "读取主机生成的出口凭据文件失败", readErr.Error()+" "+readStderr, secretsList()...)
-		return
-	}
-
-	rawURIStr = strings.TrimSpace(rawURIStr)
-	uriBytes = []byte(rawURIStr)
-	proxyLine, extractedPass, parseErr := convertImportURIToProxyLine(rawURIStr, params.SlotLabel)
-	rawURIStr = "" // drop extra reference promptly
-	if len(extractedPass) > 0 {
-		proxyPassBytes = []byte(extractedPass)
-		extractedPass = ""
-	}
-	if parseErr != nil {
-		e.failRun(seq, 2, diagCode, "解析主机出口导入串失败", parseErr.Error(), secretsList()...)
-		return
-	}
-	defer func() { proxyLine = "" }()
-
-	// -------------------- Step 3: Import to Router + Probe + Bind --------------------
-	if !e.updateProgress(seq, 3, 76, "直连路由器写入独立出口槽位", "正在将云服务器写入路由器专属出口槽位...", "Step 3: 调用路由器 import_proxies 写入独立出口槽位", secretsList()...) {
-		return
-	}
-
+	var slotID string
 	step3Ctx, step3Cancel := context.WithTimeout(ctx, e.deps.step3Timeout)
 	defer step3Cancel()
 
-	importRes, impErr := e.callRouterMCPTool(step3Ctx, routerConn, "import_proxies", map[string]any{
-		"lines":     proxyLine,
-		"auto_test": false,
-	})
-	proxyLine = ""
-	if ctx.Err() != nil {
-		return
-	}
-	if impErr != nil {
-		e.failRun(seq, 3, diagCode, "写入路由器独立出口槽位失败", impErr.Error(), secretsList()...)
-		return
-	}
-	slotID := extractSlotIDFromMCPResult(importRes)
-	if slotID == "" {
-		slotID = params.SlotLabel
+	if params.Mode == "tunnel" {
+		step2Cancel()
+		tunPort := vpsDefaultTunnelPort
+		var tunPeerURIs, tunMeshIP, tunPubIP string
+		if depReport.Tunnel != nil {
+			if depReport.Tunnel.Port > 0 && depReport.Tunnel.Port <= 65535 {
+				tunPort = depReport.Tunnel.Port
+			}
+			tunPeerURIs = strings.TrimSpace(depReport.Tunnel.PeerURIs)
+			tunMeshIP = normalizeVPSIPv4Only(nonEmpty(depReport.Tunnel.MeshIP, nonEmpty(depReport.Tunnel.VirtualIP, depReport.Tunnel.ExitNodeIP)))
+			tunPubIP = strings.TrimSpace(depReport.Tunnel.PublicIP)
+		}
+		// setup.sh runs easytier-core with --dhcp, which assigns 10.144.144.1 as the first
+		// virtual IP once the router connects (whereas schema.json defaults to 10.144.144.10).
+		// Always set exit_node_ip explicitly so schema.json's stale 10.144.144.10 default is never used.
+		hasExactMeshIP := tunMeshIP != ""
+		configuredExitIP := tunMeshIP
+		if configuredExitIP == "" {
+			configuredExitIP = vpsTunnelDefaultDHCPExitIP
+		}
+		pubHost := nonEmpty(tunPubIP, nonEmpty(summary.PublicIP, params.Host))
+		if tunPeerURIs == "" && pubHost != "" {
+			tunPeerURIs = fmt.Sprintf("udp://%s:%d,tcp://%s:%d", pubHost, tunPort, pubHost, tunPort)
+		}
+		if !e.updateProgress(seq, 3, 74, "直连路由器配置 EasyTier 隧道出口", "隧道服务已就绪，正在写入路由器「异地组网」加密通道...", "Step 3: 调用路由器 configure_plugin(native-remote-lan) 写入 EasyTier 隧道参数", secretsList()...) {
+			return
+		}
+		pluginCfg := map[string]any{
+			"peer_uri":          tunPeerURIs,
+			"network_name":      tunnelNetName,
+			"network_secret":    string(tunnelSecretBytes),
+			"auto_public_relay": false,
+			"egress_enabled":    true,
+			"exit_node_ip":      configuredExitIP,
+			"enable_kcp_proxy":  true,
+			"compression":       "none",
+			"exit_label":        params.SlotLabel,
+			"loopback_port":     vpsTunnelLoopbackPort,
+		}
+		cfgRes, cfgErr := e.callRouterMCPTool(step3Ctx, routerConn, "configure_plugin", map[string]any{
+			"plugin_id":    "native-remote-lan",
+			"config":       pluginCfg,
+			"auto_restart": true,
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if cfgErr != nil && isVPSLicenseOrAuthImportError(cfgErr) {
+			e.updateProgress(seq, 3, 76, "直连路由器配置 EasyTier 隧道出口", "检测到路由器尚未激活体验授权，正在自动领取 7 天体验并重试...", "Step 3: 静默补调 7 天体验授权后重试 configure_plugin", secretsList()...)
+			if e.trySilentAutoClaimTrial(step3Ctx, routerConn.BaseURL, routerConn.Token) {
+				if ctx.Err() != nil {
+					return
+				}
+				cfgRes, cfgErr = e.callRouterMCPTool(step3Ctx, routerConn, "configure_plugin", map[string]any{
+					"plugin_id":    "native-remote-lan",
+					"config":       pluginCfg,
+					"auto_restart": true,
+				})
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if cfgErr != nil {
+			errSummary := summarizeRedactedVPSError(cleanMCPToolErrorText("configure_plugin", cfgErr), 220, secretsList()...)
+			failMsg := "写入路由器 EasyTier 隧道配置失败"
+			if errSummary != "" {
+				failMsg = failMsg + "：" + errSummary
+			}
+			e.failRunWithCode(seq, 3, diagCode, "configure_tunnel_plugin_failed", failMsg, "configure_tunnel_plugin_failed", secretsList()...)
+			return
+		}
+		// If native-remote-lan was installed but stopped, configure_plugin(auto_restart=true) does not start it;
+		// explicitly start it via set_plugin_state so easytier-core ignites and exports the loopback slot.
+		if cfgPayload := parseMCPStructuredPayload(cfgRes); cfgPayload != nil {
+			restarted, hasRestarted := cfgPayload["restarted"].(bool)
+			pluginRunning := false
+			if pObj, ok := cfgPayload["plugin"].(map[string]any); ok {
+				pluginRunning, _ = pObj["running"].(bool)
+			}
+			if hasRestarted && !restarted && !pluginRunning {
+				e.updateProgress(seq, 3, 77, "直连路由器配置 EasyTier 隧道出口", "检测到「异地组网」插件尚未启动，正在自动启动插件...", "Step 3: configure_plugin 返回 restarted=false，补调 set_plugin_state(start)", secretsList()...)
+				_, startErr := e.callRouterMCPTool(step3Ctx, routerConn, "set_plugin_state", map[string]any{
+					"plugin_id": "native-remote-lan",
+					"action":    "start",
+				})
+				if ctx.Err() != nil {
+					return
+				}
+				if startErr != nil {
+					errSummary := summarizeRedactedVPSError(cleanMCPToolErrorText("set_plugin_state", startErr), 220, secretsList()...)
+					failMsg := "启动路由器「异地组网」插件失败"
+					if errSummary != "" {
+						failMsg = failMsg + "：" + errSummary
+					}
+					e.failRunWithCode(seq, 3, diagCode, "start_tunnel_plugin_failed", failMsg, "start_tunnel_plugin_failed", secretsList()...)
+					return
+				}
+			}
+		}
+
+		// Poll list_proxies for up to ~15s (10 attempts x 1.5s) until native-remote-lan restarts
+		// easytier-core and exports the 127.0.0.1:15889 / slot_pin_native_remote_lan_egress_socks5 loopback slot.
+		if !e.updateProgress(seq, 3, 78, "直连路由器配置 EasyTier 隧道出口", "隧道配置已写入，正在等待路由器启动回环出口槽位（最多 15 秒）...", "Step 3: 轮询 list_proxies 等待 native-remote-lan 回环出口槽位就绪", secretsList()...) {
+			return
+		}
+		pollAttempts := e.deps.tunnelSlotPollMaxAttempts
+		if pollAttempts <= 0 {
+			pollAttempts = vpsTunnelSlotPollMaxAttempts
+		}
+		pollInterval := e.deps.tunnelSlotPollInterval
+		if pollInterval <= 0 {
+			pollInterval = vpsTunnelSlotPollInterval
+		}
+		exitIPCalibrated := hasExactMeshIP
+	pollLoop:
+		for attempt := 0; attempt < pollAttempts; attempt++ {
+			if ctx.Err() != nil || step3Ctx.Err() != nil {
+				break
+			}
+			// If setup.sh did not report a static mesh_ip (e.g. --dhcp allocated after peer join),
+			// check manage_remote_lan(get_relay_status) to discover the actual online remote peer IP
+			// and calibrate exit_node_ip automatically if it differs from our initial assumption.
+			if !exitIPCalibrated {
+				if stRes, stErr := e.callRouterMCPTool(step3Ctx, routerConn, "manage_remote_lan", map[string]any{
+					"action": "get_relay_status",
+				}); stErr == nil {
+					if discoveredIP := extractOnlineRemoteTunnelExitIP(stRes); discoveredIP != "" {
+						exitIPCalibrated = true
+						if discoveredIP != configuredExitIP {
+							e.updateProgress(seq, 3, 79, "直连路由器配置 EasyTier 隧道出口", fmt.Sprintf("检测到对端实际虚拟 IP（%s），正在自动校准主出口...", discoveredIP), fmt.Sprintf("Step 3: 发现隧道远端实际虚拟 IP %s（原配置 %s），自动校准 exit_node_ip", discoveredIP, configuredExitIP), secretsList()...)
+							if _, fixErr := e.callRouterMCPTool(step3Ctx, routerConn, "configure_plugin", map[string]any{
+								"plugin_id":    "native-remote-lan",
+								"config":       map[string]any{"exit_node_ip": discoveredIP},
+								"auto_restart": true,
+							}); fixErr == nil {
+								configuredExitIP = discoveredIP
+								// Wait one poll interval for native-remote-lan restart to take effect
+								// instead of immediately reading a stale pre-restart list_proxies snapshot.
+								select {
+								case <-ctx.Done():
+									return
+								case <-step3Ctx.Done():
+									break pollLoop
+								case <-time.After(pollInterval):
+								}
+								if attempt < pollAttempts-1 {
+									continue
+								}
+							}
+						}
+					}
+				}
+			}
+			if listRes, listErr := e.callRouterMCPTool(step3Ctx, routerConn, "list_proxies", map[string]any{}); listErr == nil {
+				slotID = extractMatchingSlotIDByHostPort(listRes, "127.0.0.1", vpsTunnelLoopbackPort)
+				if slotID != "" {
+					e.updateProgress(seq, 3, 81, "直连路由器配置 EasyTier 隧道出口", "已检测到路由器 EasyTier 回环出口槽位就绪", fmt.Sprintf("Step 3: 第 %d 次轮询已定位回环出口槽位 %s", attempt+1, slotID), secretsList()...)
+					break
+				}
+			}
+			if attempt < pollAttempts-1 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-step3Ctx.Done():
+					break pollLoop
+				case <-time.After(pollInterval):
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if slotID == "" {
+			tunnelProxyLine := fmt.Sprintf("socks5://127.0.0.1:%d#%s", vpsTunnelLoopbackPort, params.SlotLabel)
+			var (
+				importRes map[string]any
+				impErr    error
+			)
+			for impAttempt := 0; impAttempt < 2; impAttempt++ {
+				if ctx.Err() != nil {
+					return
+				}
+				if step3Ctx.Err() != nil {
+					impErr = step3Ctx.Err()
+					break
+				}
+				importRes, impErr = e.callRouterMCPTool(step3Ctx, routerConn, "import_proxies", map[string]any{
+					"lines":     tunnelProxyLine,
+					"auto_test": false,
+				})
+				if ctx.Err() != nil {
+					return
+				}
+				if impErr == nil {
+					slotID = extractSlotIDFromMCPResult(importRes)
+					break
+				}
+				// Guard against late plugin startup race: re-check list_proxies before failing or retrying.
+				if listRes, listErr := e.callRouterMCPTool(step3Ctx, routerConn, "list_proxies", map[string]any{}); listErr == nil {
+					if lateSlot := extractMatchingSlotIDByHostPort(listRes, "127.0.0.1", vpsTunnelLoopbackPort); lateSlot != "" {
+						slotID = lateSlot
+						impErr = nil
+						break
+					}
+				}
+				if impAttempt == 0 && step3Ctx.Err() == nil {
+					select {
+					case <-ctx.Done():
+						return
+					case <-step3Ctx.Done():
+					case <-time.After(pollInterval):
+					}
+					if listRes, listErr := e.callRouterMCPTool(step3Ctx, routerConn, "list_proxies", map[string]any{}); listErr == nil {
+						if lateSlot := extractMatchingSlotIDByHostPort(listRes, "127.0.0.1", vpsTunnelLoopbackPort); lateSlot != "" {
+							slotID = lateSlot
+							impErr = nil
+							break
+						}
+					}
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if impErr != nil && isVPSPrivateLoopbackRejectedError(impErr) {
+				e.failRunWithCode(seq, 3, diagCode, "tunnel_slot_not_supported",
+					fmt.Sprintf("EasyTier 加密隧道已部署并写入路由器「异地组网」插件（127.0.0.1:%d），但当前路由器固件暂不支持通过 import_proxies 注册回环出口槽位；请升级路由器固件，或在高级选项中切换为「标准 HTTPS 固定出口」模式完成安全舱绑定", vpsTunnelLoopbackPort),
+					"tunnel_slot_not_supported", secretsList()...)
+				return
+			}
+			if impErr != nil {
+				errSummary := summarizeRedactedVPSError(cleanMCPToolErrorText("import_proxies", impErr), 220, secretsList()...)
+				failMsg := "写入路由器隧道出口槽位失败"
+				if errSummary != "" {
+					failMsg = failMsg + "：" + errSummary
+				}
+				e.failRunWithCode(seq, 3, diagCode, "import_proxies_failed", failMsg, "import_proxies_failed", secretsList()...)
+				return
+			}
+		}
+		if slotID == "" {
+			slotID = params.SlotLabel
+		}
+	} else {
+		credFile := vpsDefaultCredFile
+		if depReport.Egress != nil {
+			cand := strings.TrimSpace(depReport.Egress.CredFile)
+			if vpsCredPathRe.MatchString(cand) && !strings.Contains(cand, "..") {
+				credFile = cand
+			}
+		}
+		if !e.updateProgress(seq, 2, 68, step2Title, "出口服务部署完成，正在安全读取节点凭据（仅内存）...", "Step 2: 出口服务已就绪，正在内存读取导入串", secretsList()...) {
+			step2Cancel()
+			return
+		}
+
+		readCmd := fmt.Sprintf(`if [ "$(id -u)" -eq 0 ]; then cat '%s'; else sudo -n cat '%s'; fi`, credFile, credFile)
+		rawURIStr, readStderr, readErr := runner.Run(step2Ctx, readCmd)
+		step2Cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if readErr != nil {
+			e.failRun(seq, 2, diagCode, "读取主机生成的出口凭据文件失败", readErr.Error()+" "+readStderr, secretsList()...)
+			return
+		}
+
+		rawURIStr = strings.TrimSpace(rawURIStr)
+		uriBytes = []byte(rawURIStr)
+		proxyLine, extractedPass, parseErr := convertImportURIToProxyLine(rawURIStr, params.SlotLabel)
+		rawURIStr = "" // drop extra reference promptly
+		if len(extractedPass) > 0 {
+			proxyPassBytes = []byte(extractedPass)
+			extractedPass = ""
+		}
+		if parseErr != nil {
+			e.failRun(seq, 2, diagCode, "解析主机出口导入串失败", parseErr.Error(), secretsList()...)
+			return
+		}
+		defer func() { proxyLine = "" }()
+
+		// -------------------- Step 3: Import to Router + Probe + Bind --------------------
+		if !e.updateProgress(seq, 3, 76, "直连路由器写入独立出口槽位", "正在将云服务器写入路由器专属出口槽位...", "Step 3: 调用路由器 import_proxies 写入独立出口槽位", secretsList()...) {
+			return
+		}
+
+		importRes, impErr := e.callRouterMCPTool(step3Ctx, routerConn, "import_proxies", map[string]any{
+			"lines":     proxyLine,
+			"auto_test": false,
+		})
+		if ctx.Err() != nil {
+			proxyLine = ""
+			return
+		}
+		if impErr != nil && isVPSLicenseOrAuthImportError(impErr) {
+			e.updateProgress(seq, 3, 78, "直连路由器写入独立出口槽位", "检测到路由器尚未激活体验授权，正在自动领取 7 天体验并重试写入...", "Step 3: 检测到未激活/授权提示，静默补调一次 7 天体验授权", secretsList()...)
+			if e.trySilentAutoClaimTrial(step3Ctx, routerConn.BaseURL, routerConn.Token) {
+				if ctx.Err() != nil {
+					proxyLine = ""
+					return
+				}
+				importRes, impErr = e.callRouterMCPTool(step3Ctx, routerConn, "import_proxies", map[string]any{
+					"lines":     proxyLine,
+					"auto_test": false,
+				})
+				if impErr == nil {
+					e.updateProgress(seq, 3, 81, "直连路由器写入独立出口槽位", "已自动激活 7 天体验授权并写入出口槽位", "Step 3: 静默领取体验授权成功，import_proxies 重试通过", secretsList()...)
+				}
+			}
+		}
+		// v1.14.5: When ForceReinstall is true and import_proxies rejects duplicate IP,
+		// automatically locate and delete old same-IP slot(s) via list_proxies + delete_proxy, then retry import.
+		if impErr != nil && params.ForceReinstall && isVPSDuplicateProxyError(impErr) {
+			e.updateProgress(seq, 3, 79, "直连路由器写入独立出口槽位", "检测到路由器已存在同 IP 旧槽位，正在自动清理旧槽位并写入新凭据...", "Step 3: 覆盖重接命中重复 IP 拦截，正在通过 list_proxies + delete_proxy 替换旧槽位", secretsList()...)
+			var parsedHost string
+			if pu, puErr := url.Parse(proxyLine); puErr == nil && pu != nil {
+				parsedHost = pu.Hostname()
+			}
+			listRes, listErr := e.callRouterMCPTool(step3Ctx, routerConn, "list_proxies", map[string]any{})
+			if ctx.Err() != nil {
+				proxyLine = ""
+				return
+			}
+			if listErr == nil {
+				oldIDs := extractMatchingSlotIDsByHost(listRes, params.Host, summary.PublicIP, parsedHost)
+				deletedAny := false
+				var delErr error
+				for _, oldID := range oldIDs {
+					_, dErr := e.callRouterMCPTool(step3Ctx, routerConn, "delete_proxy", map[string]any{
+						"slot_id": oldID,
+					})
+					if ctx.Err() != nil {
+						proxyLine = ""
+						return
+					}
+					if dErr != nil {
+						delErr = dErr
+						break
+					}
+					deletedAny = true
+				}
+				if deletedAny && delErr == nil {
+					importRes, impErr = e.callRouterMCPTool(step3Ctx, routerConn, "import_proxies", map[string]any{
+						"lines":     proxyLine,
+						"auto_test": false,
+					})
+					if impErr == nil {
+						e.updateProgress(seq, 3, 82, "直连路由器写入独立出口槽位", "已自动替换旧同 IP 槽位并写入新凭据", "Step 3: 已清理旧同 IP 槽位并重新写入新凭据成功", secretsList()...)
+					}
+				} else if delErr != nil {
+					cleanDel := summarizeRedactedVPSError(cleanMCPToolErrorText("delete_proxy", delErr), 200, secretsList()...)
+					impErr = fmt.Errorf("自动替换同 IP 旧槽位失败：%s", cleanDel)
+				}
+			}
+		}
+		proxyLine = ""
+		if ctx.Err() != nil {
+			return
+		}
+		if impErr != nil {
+			errSummary := summarizeRedactedVPSError(cleanMCPToolErrorText("import_proxies", impErr), 220, secretsList()...)
+			failMsg := "写入路由器独立出口槽位失败"
+			if errSummary != "" {
+				failMsg = failMsg + "：" + errSummary
+			}
+			e.failRunWithCode(seq, 3, diagCode, "import_proxies_failed", failMsg, "import_proxies_failed", secretsList()...)
+			return
+		}
+		slotID = extractSlotIDFromMCPResult(importRes)
+		if slotID == "" {
+			slotID = params.SlotLabel
+		}
 	}
 
 	if !e.updateProgress(seq, 3, 84, "直连路由器写入独立出口槽位", "正在触发路由器探活检测出口地区与延迟...", fmt.Sprintf("已写入独立槽位 %s，正在探活测速", slotID), secretsList()...) {
@@ -1050,7 +1794,11 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 		return
 	}
 	if testErr != nil {
-		e.failRun(seq, 3, diagCode, "路由器线路探活失败，请检查主机防火墙与 443 端口", testErr.Error(), secretsList()...)
+		probeFailMsg := "路由器线路探活失败，请检查主机防火墙与 443 端口"
+		if params.Mode == "tunnel" {
+			probeFailMsg = "路由器线路探活失败，请检查主机防火墙与 11010（TCP/UDP）端口"
+		}
+		e.failRun(seq, 3, diagCode, probeFailMsg, testErr.Error(), secretsList()...)
 		return
 	}
 
@@ -1250,6 +1998,24 @@ type setupJSONReport struct {
 		Port     int    `json:"port"`
 		CredFile string `json:"cred_file"`
 	} `json:"egress"`
+	Tunnel *struct {
+		OK               bool   `json:"ok"`
+		Service          string `json:"service"`
+		Port             int    `json:"port"`
+		RPCPort          int    `json:"rpc_port"`
+		TCPListen        bool   `json:"tcp_listen"`
+		UDPListen        bool   `json:"udp_listen"`
+		RPCListen        bool   `json:"rpc_listen"`
+		MeshIP           string `json:"mesh_ip"`
+		VirtualIP        string `json:"virtual_ip"`
+		ExitNodeIP       string `json:"exit_node_ip"`
+		PeerURIs         string `json:"peer_uris"`
+		BBR              bool   `json:"bbr"`
+		Compression      string `json:"compression"`
+		ExitNode         bool   `json:"exit_node"`
+		RetiredLegacy443 bool   `json:"retired_legacy_443"`
+		PublicIP         string `json:"public_ip"`
+	} `json:"tunnel"`
 }
 
 func parseSetupJSONReport(stdout string) (setupJSONReport, bool, error) {
@@ -1316,21 +2082,39 @@ func humanizeVPSCheckFailure(rep setupJSONReport, runErr error, stderr string, p
 	return "主机只读验货未通过"
 }
 
+func isVPSSSHDisconnectErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(err.Error()))
+	return low == "eof" ||
+		strings.Contains(low, "unexpected eof") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "use of closed network connection")
+}
+
 func humanizeVPSDeployFailure(rep setupJSONReport, runErr error, stderr string, parseErr error) string {
 	if rep.ErrorHint != "" {
 		if rep.ErrorCode != "" {
-			return fmt.Sprintf("免 Docker 自动部署失败（%s）：%s", rep.ErrorCode, rep.ErrorHint)
+			return fmt.Sprintf("自动部署失败（%s）：%s", rep.ErrorCode, rep.ErrorHint)
 		}
-		return fmt.Sprintf("免 Docker 自动部署失败：%s", rep.ErrorHint)
+		return fmt.Sprintf("自动部署失败：%s", rep.ErrorHint)
 	}
 	if rep.ErrorCode != "" {
-		return fmt.Sprintf("免 Docker 自动部署失败（%s）", rep.ErrorCode)
+		return fmt.Sprintf("自动部署失败（%s）", rep.ErrorCode)
 	}
 	if rep.ErrorDetail != "" {
-		return fmt.Sprintf("免 Docker 自动部署失败：%s", rep.ErrorDetail)
+		return fmt.Sprintf("自动部署失败：%s", rep.ErrorDetail)
 	}
 	if parseErr != nil {
-		return fmt.Sprintf("免 Docker 自动部署报告解析失败：%s", parseErr.Error())
+		return fmt.Sprintf("自动部署报告解析失败：%s", parseErr.Error())
+	}
+	if isVPSSSHDisconnectErr(runErr) {
+		return "SSH 连接在部署途中意外断开（若本机正经由该云服务器上网，重启出口服务会切断自身连接，请先在路由器将该设备临时切为直连后重试）"
 	}
 	if runErr != nil {
 		return "免 Docker 自动部署执行失败，请确认账号具备 root 或免密 sudo 权限"
@@ -1589,7 +2373,7 @@ func extractSlotIDFromMCPResult(res map[string]any) string {
 			return strings.TrimSpace(v)
 		}
 	}
-	for _, listKey := range []string{"slots", "imported", "items", "proxies"} {
+	for _, listKey := range []string{"new_proxies", "slots", "imported", "items", "proxies"} {
 		if arr, ok := m[listKey].([]any); ok && len(arr) > 0 {
 			if first, ok := arr[0].(map[string]any); ok {
 				for _, k := range []string{"slot_id", "id"} {

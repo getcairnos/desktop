@@ -211,17 +211,15 @@ func TestV1101PureWhiteUIAndUltraCleanVPSForm(t *testing.T) {
 		}
 	}
 
-	// Required clean 2-field VPS form + collapsed advanced options + WorkBuddy handoff + Overview CTA
+	// Required clean 2-field VPS form + collapsed advanced options + Overview CTA (WorkBuddy handoff removed in v1.14.0)
 	for _, required := range []string{
 		"一键接入云服务器（VPS）",
 		"服务器公网 IP",
 		"服务器登录密码（root 密码）",
-		"高级选项（端口 / 私钥 / 备注）",
-		"不懂云控制台？交给 WorkBuddy 代操作",
+		"高级选项（传输模式 / 端口 / 私钥 / 备注）",
 		"去一键接入云服务器 →",
 		"id=\"overviewExitCtaBar\"",
 		"id=\"vpsAdvancedDetails\"",
-		"id=\"btnVPSWorkBuddyHandoff\"",
 	} {
 		if !strings.Contains(panelBodyHTML, required) {
 			t.Errorf("panelBodyHTML missing required v1.10.1 element/copy %q", required)

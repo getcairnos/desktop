@@ -32,6 +32,9 @@ func main() {
 	uninstallRoamingService := flag.Bool("uninstall-roaming-service", false, "停止并彻底卸载 CairnRoamingSvc 轻量系统服务（需管理员权限）")
 	uninstallRoamingSvcAlias := flag.Bool("uninstall-roaming-svc", false, "停止并彻底卸载 CairnRoamingSvc 轻量系统服务（需管理员权限，简写）")
 	cleanHostsConflicts := flag.Bool("clean-hosts-conflicts", false, "内部提权参数：备份并注释本机 hosts 中的 AI 域名冲突条目后退出（需管理员权限）")
+	tftpNetPrep := flag.Bool("tftp-net-prep", false, "内部提权参数：备份有线网卡并设为 192.168.1.88/24（无网关）且放行 UDP 69")
+	tftpNetRestore := flag.Bool("tftp-net-restore", false, "内部提权参数：恢复有线网卡 DHCP 并清理 TFTP 临时防火墙规则")
+	tftpAdapter := flag.String("adapter", "", "配合 --tftp-net-prep / --tftp-net-restore 使用的目标有线网卡名称")
 	doInstall := flag.Bool("install", false, "无 UAC 安装至当前用户目录并创建快捷方式与标准卸载项")
 	doUninstall := flag.Bool("uninstall", false, "彻底卸载当前用户安装的 AI 电脑助手（零残留）")
 	desktopShortcut := flag.Bool("desktop-shortcut", true, "配合 --install 使用：是否创建桌面快捷方式")
@@ -69,6 +72,22 @@ func main() {
 	if *cleanHostsConflicts {
 		if _, err := CleanSystemHostsConflictsDirect(); err != nil {
 			fmt.Fprintf(os.Stderr, "清理冲突 hosts 失败: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *tftpNetPrep {
+		if err := RunTFTPNetPrepDirect(*tftpAdapter); err != nil {
+			fmt.Fprintf(os.Stderr, "配置 TFTP 恢复网卡失败: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *tftpNetRestore {
+		if err := RunTFTPNetRestoreDirect(*tftpAdapter); err != nil {
+			fmt.Fprintf(os.Stderr, "恢复 TFTP 网卡与防火墙失败: %v\n", err)
 			os.Exit(1)
 		}
 		return

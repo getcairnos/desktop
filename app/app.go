@@ -61,6 +61,7 @@ type AppController struct {
 	pairPendingReqID   string
 	pairPendingRouter  string
 	pairPendingExpires time.Time
+	silentPairCooldown map[string]time.Time
 	lastSync           []McpClientSyncResult
 	lastToolCall     string
 	panelURL         string
@@ -151,6 +152,15 @@ type AppController struct {
 	roamingAutoSyncLastAt       time.Time
 	roamingAutoSyncLastRouter   string
 	roamingAutoSyncCooldown     time.Duration
+
+	// v1.14.5: Auto-migrate router_ip when paired router changes LAN subnet
+	busConsecDisconnects  int
+	routerMigrateMu       sync.Mutex
+	routerMigrateInFlight bool
+	routerMigrateLastAt   time.Time
+	routerMigrateCooldown time.Duration
+	routerDiscoverFn      func(ctx context.Context) []DiscoveredRouter
+	routerVerifyTokenFn   func(ctx context.Context, routerIP string, routerPort int, token string) bool
 }
 
 func NewAppController(routerIP string, routerPort int) *AppController {
@@ -1031,12 +1041,27 @@ func (a *AppController) onBusStateChanged(st BusState, detail string) {
 	a.busState = st
 	a.busDetail = detail
 	// Clear any stale pairing failure text once the tool bus is connected.
-	if st == BusStateConnected && !a.pairing {
-		a.pairMessage = ""
+	shouldAutoMigrate := false
+	if st == BusStateConnected {
+		a.busConsecDisconnects = 0
+		if !a.pairing {
+			a.pairMessage = ""
+		}
+	} else if st == BusStateDisconnected && a.creds != nil && strings.TrimSpace(a.creds.McpToken) != "" && !a.pairing && !a.shuttingDown {
+		a.busConsecDisconnects++
+		if a.busConsecDisconnects >= routerMigrateDisconnectTrigger {
+			shouldAutoMigrate = true
+		}
 	}
 	tray := a.tray
 	roaming := a.roaming
 	a.mu.Unlock()
+
+	if shouldAutoMigrate {
+		a.runAsync(func(ctx context.Context) {
+			_, _, _ = a.TryAutoMigrateRouterIP(ctx, false)
+		})
+	}
 
 	if st == BusStateConnected && prev != BusStateConnected && roaming != nil {
 		roaming.ProbeNow()
@@ -1690,6 +1715,132 @@ func (a *AppController) OpenRouterAdmin() {
 	openRouterAdminURLFn(u)
 }
 
+type SilentLanPairResult struct {
+	OK              bool            `json:"ok"`
+	SilentPaired    bool            `json:"silent_paired"`
+	AlreadyPaired   bool            `json:"already_paired,omitempty"`
+	NeedsOnboarding bool            `json:"needs_onboarding,omitempty"`
+	NeedsApproval   bool            `json:"needs_approval,omitempty"`
+	CooldownSkipped bool            `json:"cooldown_skipped,omitempty"`
+	RequestID       string          `json:"request_id,omitempty"`
+	RouterIP        string          `json:"router_ip,omitempty"`
+	Message         string          `json:"message,omitempty"`
+	Error           string          `json:"error,omitempty"`
+	Status          *StatusSnapshot `json:"status,omitempty"`
+}
+
+const silentLanPairCooldownWindow = 5 * time.Minute
+
+// TrySilentLanPair attempts zero-popup local pairing against a discovered RFC1918 LAN CairnOS
+// router when the desktop is currently unpaired. It never lowers the router's security boundary:
+// it only succeeds immediately if the router already granted local host pre-approval (e.g. after
+// in-app password setup or local admin login). If the router requires admin approval or password,
+// it smoothly degrades without showing popups and enforces a per-IP cooldown to avoid spamming.
+func (a *AppController) TrySilentLanPair(ctx context.Context, targetIP string) SilentLanPairResult {
+	cleanIP := strings.TrimSpace(targetIP)
+	if !isPrivateLanIPv4(cleanIP) {
+		return SilentLanPairResult{
+			OK:       false,
+			RouterIP: cleanIP,
+			Error:    "仅允许对局域网私网地址尝试本地静默配对",
+		}
+	}
+
+	a.mu.Lock()
+	if a.creds != nil && strings.TrimSpace(a.creds.McpToken) != "" {
+		a.mu.Unlock()
+		snap := a.StatusSnapshot()
+		return SilentLanPairResult{
+			OK:            true,
+			SilentPaired:  false,
+			AlreadyPaired: true,
+			RouterIP:      cleanIP,
+			Status:        &snap,
+		}
+	}
+	if a.silentPairCooldown != nil {
+		if last, ok := a.silentPairCooldown[cleanIP]; ok && time.Since(last) < silentLanPairCooldownWindow {
+			a.mu.Unlock()
+			return SilentLanPairResult{
+				OK:              true,
+				SilentPaired:    false,
+				CooldownSkipped: true,
+				RouterIP:        cleanIP,
+			}
+		}
+	}
+	if a.silentPairCooldown == nil {
+		a.silentPairCooldown = make(map[string]time.Time)
+	}
+	a.silentPairCooldown[cleanIP] = time.Now()
+	port := a.routerPort
+	if port <= 0 {
+		port = DefaultRouterPort
+	}
+	cid := a.clientID
+	cname := a.clientName
+	pairOvr := a.pairClientOvr
+	a.mu.Unlock()
+
+	rc := pairOvr
+	if rc == nil {
+		rc = NewRouterClient(cleanIP, port)
+	}
+
+	// Probe /api/session first so uninitialized routers (needs_onboarding=true) are guided to
+	// in-app password setup instead of creating a premature pairing request.
+	sessURL := rc.baseURL() + "/api/session"
+	if sessParsed, _, _, sessErr := rc.doJSON(ctx, http.MethodGet, sessURL, "", nil, 4*time.Second); sessErr == nil && sessParsed != nil {
+		inner := nestedPayload(sessParsed)
+		needsOnboard, _ := mapBool(inner, "needs_onboarding")
+		if !needsOnboard {
+			needsOnboard, _ = mapBool(sessParsed, "needs_onboarding")
+		}
+		if needsOnboard {
+			return SilentLanPairResult{
+				OK:              true,
+				SilentPaired:    false,
+				NeedsOnboarding: true,
+				RouterIP:        cleanIP,
+				Message:         "路由器尚未初始化设密，请先完成管理密码设置",
+			}
+		}
+	}
+
+	reqID, imm, err := rc.CreatePairRequest(ctx, cid, cname)
+	if err != nil {
+		return SilentLanPairResult{
+			OK:           false,
+			SilentPaired: false,
+			RouterIP:     cleanIP,
+			Error:        err.Error(),
+		}
+	}
+	if imm != nil && strings.TrimSpace(imm.McpToken) != "" {
+		a.mu.Lock()
+		a.routerIP = cleanIP
+		a.mu.Unlock()
+		a.finishPairing(*imm)
+		snap := a.StatusSnapshot()
+		return SilentLanPairResult{
+			OK:           true,
+			SilentPaired: true,
+			RouterIP:     cleanIP,
+			Message:      "已自动静默完成路由器安全配对",
+			Status:       &snap,
+		}
+	}
+
+	return SilentLanPairResult{
+		OK:            true,
+		SilentPaired:  false,
+		NeedsApproval: true,
+		RequestID:     reqID,
+		RouterIP:      cleanIP,
+		Message:       "路由器需要管理员确认或 8 位配对码完成接入",
+	}
+}
+
 func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 	a.mu.Lock()
 	if strings.TrimSpace(targetIP) != "" {
@@ -1849,6 +2000,73 @@ func (a *AppController) StartWebApprovalPairing(targetIP string) error {
 	}
 
 	return nil
+}
+
+// PairWithRouterPassword performs an instant 1-second LAN pairing by authenticating with the
+// router's admin password in memory (never persisted or logged) and approving the pairing request.
+func (a *AppController) PairWithRouterPassword(ctx context.Context, targetIP, passcode string) (StatusSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(passcode) == "" {
+		return a.StatusSnapshot(), errors.New("请输入路由器管理密码")
+	}
+
+	a.mu.RLock()
+	ip := strings.TrimSpace(targetIP)
+	if ip == "" {
+		ip = strings.TrimSpace(a.routerIP)
+	}
+	port := a.routerPort
+	if port <= 0 {
+		port = DefaultRouterPort
+	}
+	pairOvr := a.pairClientOvr
+	cid := a.clientID
+	cname := a.clientName
+	existingReqID := ""
+	targetKey := fmt.Sprintf("%s:%d", strings.ToLower(ip), port)
+	if a.pairing && a.pairPendingRouter == targetKey && a.pairPendingReqID != "" && time.Now().Before(a.pairPendingExpires) {
+		existingReqID = a.pairPendingReqID
+	}
+	a.mu.RUnlock()
+
+	cleanIP := ip
+	if pairOvr == nil {
+		var vErr error
+		cleanIP, vErr = validateRFC1918IP(ip)
+		if vErr != nil {
+			return a.StatusSnapshot(), fmt.Errorf("路由器地址不合法（仅允许局域网私网 IP）: %v", vErr)
+		}
+	}
+
+	rc := pairOvr
+	if rc == nil {
+		rc = NewRouterClient(cleanIP, port)
+	}
+
+	creds, err := rc.PairWithAdminPasscode(ctx, existingReqID, cid, cname, passcode)
+	if err != nil {
+		return a.StatusSnapshot(), err
+	}
+
+	a.mu.Lock()
+	if a.pairCancel != nil {
+		a.pairCancel()
+		a.pairCancel = nil
+	}
+	a.pairGen++
+	a.pairing = false
+	a.pairPendingReqID = ""
+	a.pairPendingRouter = ""
+	a.pairPendingExpires = time.Time{}
+	if cleanIP != "" {
+		a.routerIP = cleanIP
+	}
+	a.mu.Unlock()
+
+	a.finishPairing(creds)
+	return a.StatusSnapshot(), nil
 }
 
 func (a *AppController) ClaimPairCode(targetIP, code string) (StatusSnapshot, error) {

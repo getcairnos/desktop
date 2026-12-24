@@ -542,9 +542,10 @@ func TestOnboardWizardFrontendMarkupContracts(t *testing.T) {
 		`id="wizardFirstBootPanel"`,
 		`id="wizardCudyPwPanel"`,
 		`id="wizardRouterSetupPanel"`,
+		`id="wizardInlineSetupForm"`,
+		`id="btnWizardSetupRouterPw"`,
+		`id="btnWizardResumeRouterSetup"`,
 		`id="wizardLogDetails"`,
-		`id="onboardWorkBuddyDetails"`,
-		`使用 WorkBuddy AI 对话装机（可选高级模式）`,
 	} {
 		if !strings.Contains(panelBodyHTML, want) {
 			t.Fatalf("panelBodyHTML missing %q", want)
@@ -552,6 +553,7 @@ func TestOnboardWizardFrontendMarkupContracts(t *testing.T) {
 	}
 	for _, want := range []string{
 		"/api/onboard/wizard/start",
+		"/api/onboard/wizard/setup-router",
 		"/api/onboard/wizard/status",
 		"/api/onboard/wizard/cancel",
 		"renderOnboardWizard",

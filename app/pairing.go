@@ -325,6 +325,7 @@ const (
 	PairingRequestPath = "/api/pairing/request"
 	PairingStatusPath  = "/api/pairing/status"
 	PairingClaimPath   = "/api/pairing/claim"
+	PairingApprovePath = "/api/pairing/approve"
 
 	PairingClientTypeHost = "host"
 
@@ -462,6 +463,25 @@ func (c *RouterClient) CreatePairRequest(ctx context.Context, clientID, clientNa
 	if requestID == "" {
 		return "", nil, fmt.Errorf("配对请求未返回 request_id：%s", raw)
 	}
+
+	// If the router already pre-approved this local host (e.g. after in-app password setup
+	// or recent admin login on the same LAN IP), fetch the token from /api/pairing/status
+	// immediately with zero wait and zero approval popup.
+	reqState := strings.ToLower(strings.TrimSpace(firstString(inner, "status", "state")))
+	if reqState == "" {
+		reqState = strings.ToLower(strings.TrimSpace(firstString(parsed, "status", "state")))
+	}
+	switch reqState {
+	case "approved", "paired", "authorized", "accepted", "completed":
+		statusURL := c.baseURL() + PairingStatusPath + "?request_id=" + url.QueryEscape(requestID)
+		if stParsed, _, _, stErr := c.doJSON(ctx, http.MethodGet, statusURL, "", nil, 6*time.Second); stErr == nil {
+			creds := ExtractPairingCredentials(stParsed, c.RouterIP, c.RouterPort, DefaultMcpPath)
+			if creds.McpToken != "" {
+				return "", &creds, nil
+			}
+		}
+	}
+
 	return requestID, nil, nil
 }
 
@@ -544,4 +564,147 @@ func (c *RouterClient) RequestWebApproval(ctx context.Context, clientID, clientN
 		return *imm, nil
 	}
 	return c.WaitWebApproval(ctx, requestID, pollInterval, timeout, onStatus)
+}
+
+// PairWithAdminPasscode authenticates directly with the router's POST /api/login using the
+// administrator passcode (in memory only, never persisted or logged), approves the pending
+// pairing request via POST /api/pairing/approve using only the admin session cookie (never
+// sending Bearer/Host tokens), and immediately retrieves the issued PairingCache from
+// GET /api/pairing/status.
+func (c *RouterClient) PairWithAdminPasscode(ctx context.Context, existingReqID, clientID, clientName, passcode string) (PairingCache, error) {
+	pass := strings.TrimSpace(passcode)
+	if pass == "" {
+		return PairingCache{}, errors.New("请输入路由器管理密码")
+	}
+
+	var transport http.RoundTripper
+	if c.HTTP != nil && c.HTTP.Transport != nil {
+		transport = c.HTTP.Transport
+	} else {
+		transport = &http.Transport{
+			Proxy: nil, // Direct LAN only; never route router admin credentials through system/VPN proxy
+		}
+	}
+	adminClient := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Login to router admin session (cookie-only, no Bearer token).
+	loginBody, err := json.Marshal(map[string]any{
+		"passcode": pass,
+		"remember": false,
+	})
+	if err != nil {
+		return PairingCache{}, errors.New("构造路由器登录请求失败")
+	}
+	loginReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/api/login", bytes.NewReader(loginBody))
+	if err != nil {
+		return PairingCache{}, errors.New("创建路由器登录请求失败")
+	}
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
+	loginResp, err := adminClient.Do(loginReq)
+	if err != nil {
+		return PairingCache{}, fmt.Errorf("无法连接路由器管理接口: %v", err)
+	}
+	loginRaw, _ := io.ReadAll(io.LimitReader(loginResp.Body, 64*1024))
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		var errDoc map[string]any
+		_ = json.Unmarshal(loginRaw, &errDoc)
+		if msg := strings.TrimSpace(firstString(errDoc, "error", "message")); msg != "" {
+			return PairingCache{}, errors.New(msg)
+		}
+		if loginResp.StatusCode == http.StatusUnauthorized || loginResp.StatusCode == http.StatusForbidden {
+			return PairingCache{}, errors.New("路由器管理密码错误，请核对后重试")
+		}
+		return PairingCache{}, fmt.Errorf("路由器密码验证失败（HTTP %d）", loginResp.StatusCode)
+	}
+	cookies := loginResp.Cookies()
+
+	// 2. Ensure a pending pairing request_id exists.
+	reqID := strings.TrimSpace(existingReqID)
+	reusedExisting := reqID != ""
+	if reqID == "" {
+		newID, imm, createErr := c.CreatePairRequest(ctx, clientID, clientName)
+		if createErr != nil {
+			return PairingCache{}, createErr
+		}
+		if imm != nil && strings.TrimSpace(imm.McpToken) != "" {
+			return *imm, nil
+		}
+		reqID = newID
+	}
+
+	approveOnce := func(id string) (int, string, error) {
+		body, mErr := json.Marshal(map[string]any{
+			"request_id": id,
+			"approve":    true,
+		})
+		if mErr != nil {
+			return 0, "", errors.New("构造审批请求失败")
+		}
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+PairingApprovePath, bytes.NewReader(body))
+		if rErr != nil {
+			return 0, "", errors.New("创建审批请求失败")
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", fmt.Sprintf("%s/%s", AppNameEN, AppVersion))
+		for _, ck := range cookies {
+			if ck != nil {
+				req.AddCookie(ck)
+			}
+		}
+		resp, dErr := adminClient.Do(req)
+		if dErr != nil {
+			return 0, "", fmt.Errorf("发送配对审批请求失败: %v", dErr)
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		msg := strings.TrimSpace(firstString(doc, "error", "message"))
+		return resp.StatusCode, msg, nil
+	}
+
+	// 3. Approve the pending pairing request using the admin session cookie.
+	statusCode, errMsg, appErr := approveOnce(reqID)
+	if appErr != nil {
+		return PairingCache{}, appErr
+	}
+	if statusCode == http.StatusNotFound && reusedExisting {
+		// Stale pending request expired on router; create a fresh one and approve immediately.
+		freshID, imm, createErr := c.CreatePairRequest(ctx, clientID, clientName)
+		if createErr != nil {
+			return PairingCache{}, createErr
+		}
+		if imm != nil && strings.TrimSpace(imm.McpToken) != "" {
+			return *imm, nil
+		}
+		reqID = freshID
+		statusCode, errMsg, appErr = approveOnce(reqID)
+		if appErr != nil {
+			return PairingCache{}, appErr
+		}
+	}
+	if statusCode < 200 || statusCode >= 300 {
+		if errMsg != "" {
+			return PairingCache{}, errors.New(errMsg)
+		}
+		return PairingCache{}, fmt.Errorf("路由器审批配对失败（HTTP %d）", statusCode)
+	}
+
+	// 4. Immediately fetch the issued mcp_token from /api/pairing/status.
+	statusURL := c.baseURL() + PairingStatusPath + "?request_id=" + url.QueryEscape(reqID)
+	if stParsed, _, _, stErr := c.doJSON(ctx, http.MethodGet, statusURL, "", nil, 6*time.Second); stErr == nil {
+		creds := ExtractPairingCredentials(stParsed, c.RouterIP, c.RouterPort, DefaultMcpPath)
+		if strings.TrimSpace(creds.McpToken) != "" {
+			return creds, nil
+		}
+	}
+	return c.WaitWebApproval(ctx, reqID, 250*time.Millisecond, 5*time.Second, nil)
 }
