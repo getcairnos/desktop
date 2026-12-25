@@ -1415,13 +1415,30 @@ setup_easytier_mesh() {
   fi
 }
 
+ensure_compute_agent_unit_env() {
+  local unit_file="$1"
+  if [[ -f "$unit_file" ]] && ! grep -q 'GEMINI_CLI_TRUST_WORKSPACE=true' "$unit_file" 2>/dev/null; then
+    local tmp_unit="${unit_file}.tmp.$$"
+    if awk '/^ExecStart=/ && !done { print "Environment=GEMINI_CLI_TRUST_WORKSPACE=true"; done=1 } { print }' "$unit_file" > "$tmp_unit" && mv "$tmp_unit" "$unit_file"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
 install_and_restart_compute_service() {
   local target_bin="$1"
   local uid_val="${2:-$(current_uid)}"
   "$target_bin" install-service
   if [[ "$uid_val" -eq 0 ]]; then
+    if ensure_compute_agent_unit_env "/etc/systemd/system/cairn-compute-agent.service"; then
+      systemctl daemon-reload
+    fi
     systemctl restart cairn-compute-agent.service
   else
+    if ensure_compute_agent_unit_env "${HOME}/.config/systemd/user/cairn-compute-agent.service"; then
+      systemctl --user daemon-reload
+    fi
     systemctl --user restart cairn-compute-agent.service
   fi
 }
