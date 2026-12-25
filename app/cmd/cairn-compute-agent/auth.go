@@ -124,6 +124,9 @@ func cmdAuth(args []string, stdout, stderr io.Writer) error {
 	for _, p := range res.TightenedFiles {
 		fmt.Fprintf(safeOut, "  -> 已收紧凭证文件权限至 0600: %s\n", p)
 	}
+	if res.SettingsUpdated {
+		fmt.Fprintf(safeOut, "  -> 已自动写入 Gemini 认证配置 ~/.gemini/settings.json (security.auth.selectedType=oauth-personal)\n")
+	}
 
 	notifyRunningAgentReload(safeOut)
 	return nil

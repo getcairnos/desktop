@@ -12,8 +12,8 @@ import (
 )
 
 func TestV1142VersionAndZeroActivationBlockerContracts(t *testing.T) {
-	if AppVersion != "1.14.8" {
-		t.Fatalf("expected AppVersion 1.14.8, got %q", AppVersion)
+	if AppVersion != "1.14.9" {
+		t.Fatalf("expected AppVersion 1.14.9, got %q", AppVersion)
 	}
 	// v1.14.2: ZERO activation blockers or red nag boxes in Wizard Step 2, Escort tab, or WorkBuddy text
 	for _, forbidden := range []string{
@@ -42,7 +42,7 @@ func TestV1142VersionAndZeroActivationBlockerContracts(t *testing.T) {
 		`id="btnRouterManageAuthConfirm"`,
 		`id="routerManageCard"`,
 		`验证密码`,
-		`v1.14.8 · CairnOS`,
+		`v1.14.9 · CairnOS`,
 	} {
 		if !strings.Contains(panelBodyHTML, want) {
 			t.Errorf("panelBodyHTML missing v1.14.2 element %q", want)

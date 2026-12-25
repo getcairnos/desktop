@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	DefaultOnboardFirmwareManifestURL = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/firmware/manifest.json"
+	DefaultOnboardFirmwareManifestURL = "https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/firmware/manifest.json"
 	onboardFlashSubdirName            = "cairn-flash"
 	onboardFlashDownloadsSubdir       = "CairnOS-Firmware"
 	onboardMaxFirmwareBytes           = 256 * 1024 * 1024 // 256 MiB safety cap

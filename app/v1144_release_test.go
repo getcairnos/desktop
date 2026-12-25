@@ -14,12 +14,12 @@ import (
 )
 
 func TestV1144VersionAndUXAssets(t *testing.T) {
-	if AppVersion != "1.14.8" {
-		t.Fatalf("expected AppVersion 1.14.8, got %q", AppVersion)
+	if AppVersion != "1.14.9" {
+		t.Fatalf("expected AppVersion 1.14.9, got %q", AppVersion)
 	}
 
 	for _, want := range []string{
-		`v1.14.8 · CairnOS`,
+		`v1.14.9 · CairnOS`,
 		`id="btnToggleVpsPassword"`,
 		`id="btnToggleWizVpsPassword"`,
 		`id="bwStep1PassPairBox"`,

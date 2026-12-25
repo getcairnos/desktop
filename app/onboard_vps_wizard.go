@@ -42,7 +42,7 @@ const (
 	vpsTunnelSlotPollInterval     = 1500 * time.Millisecond
 	vpsExitProfilePollMaxAttempts = 6
 	vpsDefaultCredFile    = "/etc/cairn-egress/import-uri.txt"
-	vpsSetupScriptCOSURL  = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/setup.sh"
+	vpsSetupScriptCOSURL  = "https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/setup.sh"
 	vpsSetupScriptGHURL   = "https://raw.githubusercontent.com/getcairnos/apps/main/scripts/setup.sh"
 	vpsRemoteScriptPath   = "/tmp/cairn-setup.sh"
 )
@@ -731,11 +731,31 @@ type onboardVPSWizardDeps struct {
 
 // OnboardVPSWizardEngine orchestrates the deterministic 4-step native VPS onboarding flow.
 type OnboardVPSWizardEngine struct {
-	mu     sync.Mutex
-	deps   onboardVPSWizardDeps
-	status OnboardVPSStatus
-	cancel context.CancelFunc
-	runSeq uint64
+	mu        sync.Mutex
+	deps      onboardVPSWizardDeps
+	status    OnboardVPSStatus
+	cancel    context.CancelFunc
+	runSeq    uint64
+	credCache *vpsSSHCredCache
+}
+
+func (e *OnboardVPSWizardEngine) SetCredCache(cache *vpsSSHCredCache) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.credCache = cache
+	e.mu.Unlock()
+}
+
+func (e *OnboardVPSWizardEngine) getCredCache() *vpsSSHCredCache {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	c := e.credCache
+	e.mu.Unlock()
+	return c
 }
 
 func NewOnboardVPSWizardEngine(app *AppController) *OnboardVPSWizardEngine {
@@ -1116,13 +1136,38 @@ func sanitizeVPSText(s string, secrets ...string) string {
 // Start launches the 4-step deterministic VPS onboarding pipeline.
 // Returns (status, alreadyRunning, validationErr).
 func (e *OnboardVPSWizardEngine) Start(req OnboardVPSStartRequest) (OnboardVPSStatus, bool, error) {
+	// If password is omitted for password auth, try reusing in-memory session cache for host:port:user.
+	var cachedPW []byte
+	authTypeNorm := strings.ToLower(trimVPSField(req.AuthType))
+	if (authTypeNorm == "" || authTypeNorm == "password") && cleanVPSPassword(req.Password) == "" {
+		if cache := e.getCredCache(); cache != nil {
+			if cleanHost, hErr := validateVPSHost(req.Host); hErr == nil {
+				p := req.Port
+				if p == 0 {
+					p = vpsDefaultSSHPort
+				}
+				u := trimVPSField(req.Username)
+				if u == "" {
+					u = vpsDefaultSSHUser
+				}
+				if _, _, _, pw, ok := cache.Peek(cleanHost, p, u); ok {
+					cachedPW = pw
+					req.Password = string(pw)
+				}
+			}
+		}
+	}
 	params, err := validateVPSStartRequest(req)
 	if err != nil {
+		zeroBytes(cachedPW)
 		return OnboardVPSStatus{}, false, err
 	}
 
 	// Copy sensitive credentials into local byte slices so they can be zeroed on completion/cancellation.
-	pwBytes := []byte(cleanVPSPassword(req.Password))
+	pwBytes := cachedPW
+	if len(pwBytes) == 0 {
+		pwBytes = []byte(cleanVPSPassword(req.Password))
+	}
 	keyBytes := []byte(trimVPSField(req.PrivateKey))
 
 	e.mu.Lock()
@@ -1828,6 +1873,14 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 	}
 	defer runner.Close()
 
+	// Cache verified SSH password strictly in memory (2h sliding TTL, zero disk) so follow-up
+	// 24h compute-node deployment and headless AI CLI OAuth reuse it seamlessly.
+	if params.AuthType == "password" && len(pwBytes) > 0 {
+		if cache := e.getCredCache(); cache != nil {
+			cache.Put(params.Host, params.Port, params.Username, pwBytes)
+		}
+	}
+
 	if !e.updateProgress(seq, 1, 18, "只读验货（约 10 秒）", "正在下载官方脚本并执行只读验货...", "SSH 连接成功，正在拉取官方 setup.sh", secretsList()...) {
 		return
 	}
@@ -1910,15 +1963,15 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 
 	chkModeNote := "443 空闲"
 	if params.Mode == "tunnel" {
-		chkModeNote = "EasyTier 加密隧道"
+		chkModeNote = "加密隧道"
 	}
 	chkLog := fmt.Sprintf("验货通过：%s %s · %s · 内存 %.0fMB · 磁盘 %.1fGB · %s",
 		nonEmpty(summary.Country, "未知地区"), summary.City, nonEmpty(summary.Virt, "KVM"), summary.RAMTotalMB, summary.DiskFreeGB, chkModeNote)
 	step2Title := "免 Docker 自动部署（约 50 秒）"
 	step2Msg := "验货通过，正在自动部署出口服务..."
 	if params.Mode == "tunnel" {
-		step2Title = "部署 EasyTier 加密隧道（约 40 秒）"
-		step2Msg = "验货通过，正在部署 EasyTier 加密隧道出口..."
+		step2Title = "部署加密隧道（约 40 秒）"
+		step2Msg = "验货通过，正在部署加密隧道出口..."
 	}
 	if !e.updateProgress(seq, 2, 35, step2Title, step2Msg, chkLog, secretsList()...) {
 		return
@@ -1954,7 +2007,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 		var genErr error
 		tunnelNetName, tunnelSecretBytes, genErr = generateRandomTunnelCreds()
 		if genErr != nil {
-			e.failRun(seq, 2, diagCode, "生成 EasyTier 隧道凭据失败", genErr.Error(), secretsList()...)
+			e.failRun(seq, 2, diagCode, "生成加密隧道凭据失败", genErr.Error(), secretsList()...)
 			return
 		}
 		deployArgs = fmt.Sprintf("--mode tunnel --network-name '%s' --network-secret '%s'", tunnelNetName, string(tunnelSecretBytes))
@@ -2021,7 +2074,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 		if tunPeerURIs == "" && pubHost != "" {
 			tunPeerURIs = fmt.Sprintf("udp://%s:%d,tcp://%s:%d", pubHost, tunPort, pubHost, tunPort)
 		}
-		if !e.updateProgress(seq, 3, 74, "直连路由器配置 EasyTier 隧道出口", "隧道服务已就绪，正在写入路由器「异地组网」加密通道...", "Step 3: 调用路由器 configure_plugin(native-remote-lan) 写入 EasyTier 隧道参数", secretsList()...) {
+		if !e.updateProgress(seq, 3, 74, "直连路由器配置加密隧道出口", "隧道服务已就绪，正在写入路由器「异地组网」加密通道...", "Step 3: 调用路由器 configure_plugin(native-remote-lan) 写入加密隧道参数", secretsList()...) {
 			return
 		}
 		pluginCfg := map[string]any{
@@ -2045,7 +2098,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 			return
 		}
 		if cfgErr != nil && isVPSLicenseOrAuthImportError(cfgErr) {
-			e.updateProgress(seq, 3, 76, "直连路由器配置 EasyTier 隧道出口", "检测到路由器尚未激活体验授权，正在自动领取 7 天体验并重试...", "Step 3: 静默补调 7 天体验授权后重试 configure_plugin", secretsList()...)
+			e.updateProgress(seq, 3, 76, "直连路由器配置加密隧道出口", "检测到路由器尚未激活体验授权，正在自动领取 7 天体验并重试...", "Step 3: 静默补调 7 天体验授权后重试 configure_plugin", secretsList()...)
 			if e.trySilentAutoClaimTrial(step3Ctx, routerConn.BaseURL, routerConn.Token) {
 				if ctx.Err() != nil {
 					return
@@ -2062,7 +2115,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 		}
 		if cfgErr != nil {
 			errSummary := summarizeRedactedVPSError(cleanMCPToolErrorText("configure_plugin", cfgErr), 220, secretsList()...)
-			failMsg := "写入路由器 EasyTier 隧道配置失败"
+			failMsg := "写入路由器加密隧道配置失败"
 			if errSummary != "" {
 				failMsg = failMsg + "：" + errSummary
 			}
@@ -2078,7 +2131,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 				pluginRunning, _ = pObj["running"].(bool)
 			}
 			if hasRestarted && !restarted && !pluginRunning {
-				e.updateProgress(seq, 3, 77, "直连路由器配置 EasyTier 隧道出口", "检测到「异地组网」插件尚未启动，正在自动启动插件...", "Step 3: configure_plugin 返回 restarted=false，补调 set_plugin_state(start)", secretsList()...)
+				e.updateProgress(seq, 3, 77, "直连路由器配置加密隧道出口", "检测到「异地组网」插件尚未启动，正在自动启动插件...", "Step 3: configure_plugin 返回 restarted=false，补调 set_plugin_state(start)", secretsList()...)
 				_, startErr := e.callRouterMCPTool(step3Ctx, routerConn, "set_plugin_state", map[string]any{
 					"plugin_id": "native-remote-lan",
 					"action":    "start",
@@ -2100,7 +2153,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 
 		// Poll list_proxies for up to ~35s (24 attempts x 1.5s) until native-remote-lan restarts
 		// easytier-core and exports the 127.0.0.1:15889 / slot_pin_native_remote_lan_egress_socks5 loopback slot.
-		if !e.updateProgress(seq, 3, 78, "直连路由器配置 EasyTier 隧道出口", "隧道配置已写入，正在等待路由器启动回环出口槽位（最多 35 秒）...", "Step 3: 轮询 list_proxies 等待 native-remote-lan 回环出口槽位就绪（最多 35 秒）", secretsList()...) {
+		if !e.updateProgress(seq, 3, 78, "直连路由器配置加密隧道出口", "隧道配置已写入，正在等待路由器启动回环出口槽位（最多 35 秒）...", "Step 3: 轮询 list_proxies 等待 native-remote-lan 回环出口槽位就绪（最多 35 秒）", secretsList()...) {
 			return
 		}
 		pollAttempts := e.deps.tunnelSlotPollMaxAttempts
@@ -2127,7 +2180,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 					if discoveredIP := extractOnlineRemoteTunnelExitIP(stRes); discoveredIP != "" {
 						exitIPCalibrated = true
 						if discoveredIP != configuredExitIP {
-							e.updateProgress(seq, 3, 79, "直连路由器配置 EasyTier 隧道出口", fmt.Sprintf("检测到对端实际虚拟 IP（%s），正在自动校准主出口...", discoveredIP), fmt.Sprintf("Step 3: 发现隧道远端实际虚拟 IP %s（原配置 %s），自动校准 exit_node_ip", discoveredIP, configuredExitIP), secretsList()...)
+							e.updateProgress(seq, 3, 79, "直连路由器配置加密隧道出口", fmt.Sprintf("检测到对端实际虚拟 IP（%s），正在自动校准主出口...", discoveredIP), fmt.Sprintf("Step 3: 发现隧道远端实际虚拟 IP %s（原配置 %s），自动校准 exit_node_ip", discoveredIP, configuredExitIP), secretsList()...)
 							if _, fixErr := e.callRouterMCPTool(step3Ctx, routerConn, "configure_plugin", map[string]any{
 								"plugin_id":    "native-remote-lan",
 								"config":       map[string]any{"exit_node_ip": discoveredIP},
@@ -2154,7 +2207,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 			if listRes, listErr := e.callRouterMCPTool(step3Ctx, routerConn, "list_proxies", map[string]any{}); listErr == nil {
 				slotID = extractMatchingSlotIDByHostPort(listRes, "127.0.0.1", vpsTunnelLoopbackPort)
 				if slotID != "" {
-					e.updateProgress(seq, 3, 81, "直连路由器配置 EasyTier 隧道出口", "已检测到路由器 EasyTier 回环出口槽位就绪", fmt.Sprintf("Step 3: 第 %d 次轮询已定位回环出口槽位 %s", attempt+1, slotID), secretsList()...)
+					e.updateProgress(seq, 3, 81, "直连路由器配置加密隧道出口", "已检测到路由器加密直连回环出口槽位就绪", fmt.Sprintf("Step 3: 第 %d 次轮询已定位回环出口槽位 %s", attempt+1, slotID), secretsList()...)
 					break
 				}
 			}
@@ -2225,7 +2278,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 			}
 			if impErr != nil && isVPSPrivateLoopbackRejectedError(impErr) {
 				e.failRunWithCode(seq, 3, diagCode, "tunnel_slot_not_supported",
-					fmt.Sprintf("EasyTier 加密隧道已部署并写入路由器「异地组网」插件（127.0.0.1:%d），但当前路由器固件暂不支持通过 import_proxies 注册回环出口槽位；请升级路由器固件，或在高级选项中切换为「标准 HTTPS 固定出口」模式完成安全舱绑定", vpsTunnelLoopbackPort),
+					fmt.Sprintf("加密隧道已部署并写入路由器「异地组网」插件（127.0.0.1:%d），但当前路由器固件暂不支持通过 import_proxies 注册回环出口槽位；请升级路由器固件，或在高级选项中切换为「标准 HTTPS 固定出口」模式完成安全舱绑定", vpsTunnelLoopbackPort),
 					"tunnel_slot_not_supported", secretsList()...)
 				return
 			}
@@ -2244,7 +2297,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 			// finished exporting slot_pin_native_remote_lan_*; prefer the plugin-managed pinned slot.
 			if listRes, listErr := e.callRouterMCPTool(step3Ctx, routerConn, "list_proxies", map[string]any{}); listErr == nil {
 				if pinSlot := extractPinnedTunnelSlotID(listRes); pinSlot != "" {
-					e.updateProgress(seq, 3, 82, "直连路由器配置 EasyTier 隧道出口", "已检测到托管固定出口槽位，正在自动切换绑定...", fmt.Sprintf("Step 3: 检测到迟到的托管固定出口槽位 %s，替代回退槽位 %s", pinSlot, slotID), secretsList()...)
+					e.updateProgress(seq, 3, 82, "直连路由器配置加密隧道出口", "已检测到托管固定出口槽位，正在自动切换绑定...", fmt.Sprintf("Step 3: 检测到迟到的托管固定出口槽位 %s，替代回退槽位 %s", pinSlot, slotID), secretsList()...)
 					slotID = pinSlot
 				}
 			}
@@ -2467,7 +2520,7 @@ func (e *OnboardVPSWizardEngine) runPipeline(ctx context.Context, seq uint64, pa
 			rebindCtx, rebindCancel := context.WithTimeout(ctx, 10*time.Second)
 			if listRes, listErr := e.callRouterMCPTool(rebindCtx, routerConn, "list_proxies", map[string]any{}); listErr == nil {
 				if pinSlot := extractPinnedTunnelSlotID(listRes); pinSlot != "" && pinSlot != slotID {
-					e.updateProgress(seq, 4, 96, "点亮 AI 安全舱", "已检测到 EasyTier 托管固定出口槽位上线，正在自动改绑并重新校验...", fmt.Sprintf("Step 4: 检测到托管固定出口槽位 %s，自动从回退槽位 %s 改绑", pinSlot, slotID), secretsList()...)
+					e.updateProgress(seq, 4, 96, "点亮 AI 安全舱", "已检测到加密直连托管固定出口槽位上线，正在自动改绑并重新校验...", fmt.Sprintf("Step 4: 检测到托管固定出口槽位 %s，自动从回退槽位 %s 改绑", pinSlot, slotID), secretsList()...)
 					_, _ = e.callRouterMCPTool(rebindCtx, routerConn, "test_proxies", map[string]any{
 						"slot_id": pinSlot,
 						"mode":    "geo",
@@ -3129,6 +3182,7 @@ func (wp *WebPanelServer) vpsWizardEngine() *OnboardVPSWizardEngine {
 		if wp.vpsWizard == nil {
 			wp.vpsWizard = NewOnboardVPSWizardEngine(wp.app)
 		}
+		wp.vpsWizard.SetCredCache(wp.sharedVPSSSHCredCache())
 	})
 	return wp.vpsWizard
 }

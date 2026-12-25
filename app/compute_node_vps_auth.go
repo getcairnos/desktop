@@ -439,7 +439,16 @@ func buildComputeVPSAuthVerifyCommand(username, cli string, maxAgeSec int) (stri
 			`echo "CAIRN_CRED_FILE_OK=%s"; break; fi; fi; done`,
 		credFiles, maxAgeSec, cleanCLI,
 	)
-	inner := fmt.Sprintf(`export HOME=/root PATH="/usr/local/bin:/usr/bin:/bin:$PATH"; cairn-compute-agent doctor 2>&1 || true; %s`, credCheck)
+	var geminiSettingsFix string
+	if cleanCLI == "gemini" {
+		// Ensure /root/.gemini/settings.json has security.auth.selectedType = "oauth-personal"
+		// whenever oauth_creds.json exists, preserving all other existing fields (prevents exit status 41).
+		geminiSettingsFix = `if [ -s /root/.gemini/oauth_creds.json ]; then ` +
+			`if command -v node >/dev/null 2>&1; then ` +
+			`node -e 'const fs=require("fs"),p="/root/.gemini/settings.json";let d={};try{if(fs.existsSync(p)){const t=fs.readFileSync(p,"utf8").trim();if(t)d=JSON.parse(t);}}catch(e){process.exit(0);}if(typeof d!=="object"||!d||Array.isArray(d))process.exit(0);d.security=(d.security&&typeof d.security==="object"&&!Array.isArray(d.security))?d.security:{};d.security.auth=(d.security.auth&&typeof d.security.auth==="object"&&!Array.isArray(d.security.auth))?d.security.auth:{};if(!d.security.auth.selectedType){d.security.auth.selectedType="oauth-personal";const tmp=p+".cairn.tmp";fs.writeFileSync(tmp,JSON.stringify(d,null,2)+"\n",{mode:0o600});fs.chmodSync(tmp,0o600);fs.renameSync(tmp,p);}' 2>/dev/null || true; ` +
+			`fi; fi; `
+	}
+	inner := fmt.Sprintf(`export HOME=/root PATH="/usr/local/bin:/usr/bin:/bin:$PATH"; %scairn-compute-agent doctor 2>&1 || true; %s`, geminiSettingsFix, credCheck)
 	if strings.TrimSpace(username) != "" && strings.TrimSpace(username) != "root" {
 		return fmt.Sprintf(`export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"; sudo -n -H sh -c %s`, computePOSIXSingleQuote(inner)), nil
 	}
@@ -715,22 +724,32 @@ func (e *ComputeNodeVPSAuthEngine) resolveStartConn(req ComputeNodeVPSAuthStartR
 		return v.Host, v.Port, v.Username, pw, nil
 	}
 
-	// Reuse in-memory cached SSH credentials from the recent deployment in this session.
+	// Reuse in-memory cached SSH credentials from this session (shared across VPS tunnel deploy,
+	// 24h compute-node deploy, and prior CLI OAuth; keyed by host:port:user with 2h sliding TTL).
 	if e.deployEngine != nil {
-		cHost, cPort, cUser, cPW, ok := e.deployEngine.PeekAuthConn()
-		if ok {
-			if hasManualHost {
-				cleanHost, hErr := validateVPSHost(req.Host)
-				if hErr != nil {
-					zeroBytes(cPW)
-					return "", 0, "", nil, hErr
-				}
-				if !strings.EqualFold(cleanHost, cHost) {
-					zeroBytes(cPW)
-					return "", 0, "", nil, errors.New("目标服务器 IP 与本次会话缓存不一致，请输入该服务器的 SSH 密码后再发起授权")
-				}
+		if hasManualHost {
+			cleanHost, hErr := validateVPSHost(req.Host)
+			if hErr != nil {
+				return "", 0, "", nil, hErr
 			}
-			return cHost, cPort, cUser, cPW, nil
+			port := req.Port
+			if port == 0 {
+				port = vpsDefaultSSHPort
+			}
+			username := trimVPSField(req.Username)
+			if username == "" {
+				username = vpsDefaultSSHUser
+			}
+			if cHost, cPort, cUser, cPW, ok := e.deployEngine.PeekAuthConnFor(cleanHost, port, username); ok {
+				return cHost, cPort, cUser, cPW, nil
+			}
+			if e.deployEngine.HasCachedAuthConn() {
+				return "", 0, "", nil, errors.New("目标服务器 IP 与本次会话缓存不一致，请输入该服务器的 SSH 密码后再发起授权")
+			}
+		} else {
+			if cHost, cPort, cUser, cPW, ok := e.deployEngine.PeekAuthConn(); ok {
+				return cHost, cPort, cUser, cPW, nil
+			}
 		}
 	}
 	return "", 0, "", nil, errors.New("本次会话未缓存服务器 SSH 凭据（或已超时自动清除），请先在上方填写服务器 IP 与 SSH 密码后再发起授权")

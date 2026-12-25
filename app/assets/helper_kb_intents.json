@@ -176,6 +176,27 @@
       "high_risk": false
     },
     {
+      "id": "copy_router_password",
+      "title": "复制路由器管理密码",
+      "keywords": [
+        "路由器密码",
+        "管理密码",
+        "后台密码",
+        "忘记密码",
+        "复制密码",
+        "复制管理密码",
+        "查看密码",
+        "router password"
+      ],
+      "patterns": [
+        "(复制|查看|找回|忘记).{0,6}(路由器)?.{0,4}(管理|后台)?密码"
+      ],
+      "ui_action": "copy_router_password",
+      "summary": "点击下方按钮即可一键复制本机安全存档（0600）中的路由器管理密码（全程不暴露明文）；若尚未在本机存档，将引导前往设置或恢复重置。",
+      "priority": 92,
+      "high_risk": false
+    },
+    {
       "id": "open_router_admin",
       "title": "打开路由器管理后台",
       "keywords": [

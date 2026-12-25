@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	AppVersion        = "1.14.8"
+	AppVersion        = "1.14.9"
 	AppNameCN         = "AI 电脑助手"
 	PanelWindowTitle  = "成蹊 CairnOS · AI 电脑助手"
 	AppNameEN         = "CairnHelper"

@@ -13,11 +13,11 @@ import (
 )
 
 func TestV1146VersionAndBadge(t *testing.T) {
-	if AppVersion != "1.14.8" {
-		t.Fatalf("expected AppVersion 1.14.8, got %q", AppVersion)
+	if AppVersion != "1.14.9" {
+		t.Fatalf("expected AppVersion 1.14.9, got %q", AppVersion)
 	}
-	if !strings.Contains(panelBodyHTML, `v1.14.8 · CairnOS`) {
-		t.Fatalf("panelBodyHTML missing v1.14.8 · CairnOS badge")
+	if !strings.Contains(panelBodyHTML, `v1.14.9 · CairnOS`) {
+		t.Fatalf("panelBodyHTML missing v1.14.9 · CairnOS badge")
 	}
 }
 

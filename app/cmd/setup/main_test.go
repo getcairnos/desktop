@@ -86,8 +86,8 @@ func TestValidateAndExtractAllAssets(t *testing.T) {
 }
 
 func TestSetupVersionMatchesAppVersion(t *testing.T) {
-	if setupAppVersion != "1.14.8" {
-		t.Fatalf("expected setupAppVersion=1.14.8, got %q", setupAppVersion)
+	if setupAppVersion != "1.14.9" {
+		t.Fatalf("expected setupAppVersion=1.14.9, got %q", setupAppVersion)
 	}
 	cfgBytes, err := os.ReadFile(filepath.Join("..", "..", "config.go"))
 	if err != nil {

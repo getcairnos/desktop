@@ -4,6 +4,7 @@ const panelBodyHTML = `<body>
 <div class="popover-stage">
   <main class="popover-shell" id="trayPopoverShell">
     <header class="popover-header popover-topbar" id="popoverTopbar">
+      <button type="button" class="icon-btn topbar-back-btn" id="btnTopbarBack" title="返回上一页 (Alt+←)" aria-label="返回上一页" disabled>←</button>
       <span class="topbar-status-btn" id="headerConnPill" title="正在检测路由器连接状态" aria-label="路由器连接状态">
         <span class="brand-dot" id="headerOnlineDot"></span>
       </span>
@@ -215,9 +216,13 @@ const panelBodyHTML = `<body>
             <div class="bw-card-desc">一键自动完成时区服务、浏览器插件、隔离安全舱与桌面图标配置，并直接启动安全舱。</div>
             <div class="bw-exit-strip" id="bwStep3ExitSummary">正在读取已锁定的专属云出口画像…</div>
             <div class="vps-cli-tip" id="bwStep3CliTip">
-              <div class="vps-cli-tip-main">现在打开电脑上的 Claude Code / Codex / 安全舱，已自动走这台云主机的固定出口。</div>
+              <div class="vps-cli-tip-main">现在打开电脑上的 Claude Code / Codex / Gemini CLI / 安全舱，已自动走这台云主机的固定出口。</div>
               <details class="vps-cli-tip-more">
-                <summary>想在云主机上安装 AI CLI（Claude Code / Codex）？ ▾</summary>
+                <summary class="vps-cli-tip-summary">
+                  <span class="vps-cli-tip-badge">进阶推荐</span>
+                  <span class="vps-cli-tip-summary-text">在云主机安装 AI CLI（Claude Code / Codex / Gemini CLI）</span>
+                  <span class="vps-cli-tip-chevron" aria-hidden="true">▾</span>
+                </summary>
                 <div class="vps-cli-tip-sub">1G 内存即可稳跑（脚本自动开启 2G Swap 保护）；3 人以上多并发建议 2G+。无需手动折腾环境，点击下方即可一键升级为自带防封护栏的 24h 远程算力节点。</div>
                 <div class="vps-cli-tip-actions">
                   <button type="button" class="btn btn-xs btn-primary vps-cli-tip-upgrade-btn" id="btnBwStep3UpgradeComputeNode" data-upgrade-compute-source="wizard">一键把这台云主机升级为 24h 算力节点 →</button>
@@ -1118,9 +1123,13 @@ const panelBodyHTML = `<body>
               <div class="vps-success-box hidden" id="vpsSuccessBox" role="status">
                 <div class="vps-success-msg" id="vpsSuccessMsg"></div>
                 <div class="vps-cli-tip" id="vpsSuccessCliTip">
-                  <div class="vps-cli-tip-main">现在打开电脑上的 Claude Code / Codex / 安全舱，已自动走这台云主机的固定出口。</div>
+                  <div class="vps-cli-tip-main">现在打开电脑上的 Claude Code / Codex / Gemini CLI / 安全舱，已自动走这台云主机的固定出口。</div>
                   <details class="vps-cli-tip-more">
-                    <summary>想在云主机上安装 AI CLI（Claude Code / Codex）？ ▾</summary>
+                    <summary class="vps-cli-tip-summary">
+                      <span class="vps-cli-tip-badge">进阶推荐</span>
+                      <span class="vps-cli-tip-summary-text">在云主机安装 AI CLI（Claude Code / Codex / Gemini CLI）</span>
+                      <span class="vps-cli-tip-chevron" aria-hidden="true">▾</span>
+                    </summary>
                     <div class="vps-cli-tip-sub">1G 内存即可稳跑（脚本自动开启 2G Swap 保护）；3 人以上多并发建议 2G+。无需手动折腾环境，点击下方即可一键升级为自带防封护栏的 24h 远程算力节点。</div>
                     <div class="vps-cli-tip-actions">
                       <button type="button" class="btn btn-xs btn-primary vps-cli-tip-upgrade-btn" id="btnVpsSuccessUpgradeComputeNode" data-upgrade-compute-source="vps">一键把这台云主机升级为 24h 算力节点 →</button>
@@ -1390,6 +1399,7 @@ const panelBodyHTML = `<body>
                 <input type="password" class="vps-input" id="computeVPSPasswordInput" placeholder="输入 SSH 登录密码（仅内存建连，零落盘）" autocomplete="new-password">
                 <button type="button" class="pw-eye-btn" id="btnToggleComputeVPSPassword" aria-label="显示或隐藏密码" aria-pressed="false" title="显示/隐藏密码">👁</button>
               </div>
+              <div class="compute-vps-cached-cred-note hidden" id="computeVPSCachedCredNote">已复用本次会话临时内存凭据（零落盘，留空可直接部署）</div>
             </div>
 
             <details class="vps-adv-details" id="computeVPSAdvDetails">
@@ -1447,6 +1457,7 @@ const panelBodyHTML = `<body>
                   <span class="compute-vps-auth-sub">授权一次，全端免登复用</span>
                 </div>
                 <div class="compute-vps-auth-buttons" id="computeVPSAuthButtons"></div>
+                <div class="compute-vps-auth-req-note" id="computeVPSAuthReqNote">Claude Code 需 Pro/Max 会员 · Codex 需实体海外手机验证+Plus/Pro · Gemini 需美区等支持地区 Google 账号</div>
                 <div class="compute-vps-auth-live hidden" id="computeVPSAuthLiveBox" role="status" aria-live="polite">
                   <div class="compute-vps-auth-status-msg" id="computeVPSAuthStatusMsg"></div>
                   <div class="compute-vps-auth-device-code hidden" id="computeVPSAuthDeviceCode"></div>
@@ -1455,9 +1466,11 @@ const panelBodyHTML = `<body>
                     <button type="button" class="btn btn-xs btn-primary" id="btnComputeVPSAuthSubmitCode">提交</button>
                   </div>
                   <div class="compute-vps-auth-live-actions" id="computeVPSAuthLiveActions">
+                    <button type="button" class="btn btn-xs btn-primary hidden" id="btnComputeVPSAuthCopyURL">复制原始授权链接</button>
                     <button type="button" class="btn btn-xs hidden" id="btnComputeVPSAuthReopen">重新在安全舱打开授权页</button>
                     <button type="button" class="btn btn-xs hidden" id="btnComputeVPSAuthCancel">取消</button>
                   </div>
+                  <div class="compute-vps-auth-copy-note hidden" id="computeVPSAuthCopyNote">若账号已登录在常用浏览器，可复制链接去常用浏览器完成授权，无需在安全舱重登</div>
                 </div>
                 <div class="msg-hint" id="computeVPSAuthHint"></div>
                 <details class="vps-logs-details hidden" id="computeVPSAuthLogsDetails">
@@ -1924,9 +1937,10 @@ const panelBodyHTML = `<body>
     <footer class="popover-footer" id="popoverFooter">
       <div class="footer-left">
         <button type="button" class="footer-link" id="btnOpenRouterAdmin" title="供拥有路由器管理权限的管理员按需使用">打开路由器管理后台 ↗</button>
+        <button type="button" class="footer-link footer-copy-pw hidden" id="btnFooterCopyRouterPass" title="复制本机安全存档的路由器管理密码">复制密码</button>
       </div>
       <div class="footer-right">
-        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.14.8 · CairnOS</span>
+        <span class="brand-ver" id="helperVersionPill" title="成蹊 CairnOS 配套桌面端">v1.14.9 · CairnOS</span>
         <span class="status-sep">·</span>
         <button type="button" class="footer-link" id="btnCheckUpdate">检查更新</button>
       </div>

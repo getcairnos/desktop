@@ -3715,14 +3715,14 @@ func modeLabelForRoamingTunnel(mode string, binaryFound bool, packetDLLMissing b
 	case RoamingTunnelModeTunnel:
 		return "外出漫游 · 仅后台隧道已通（原 IP / 远程桌面暂不可用）"
 	case RoamingTunnelModeConnecting:
-		return "外出漫游 · 正在建立 EasyTier 零驱动隧道..."
+		return "外出漫游 · 正在建立加密直连隧道..."
 	case RoamingTunnelModeMissingBinary:
 		if packetDLLMissing {
 			return "easytier-core.exe 缺少 Packet.dll"
 		}
 		return "待下载 easytier-core.exe"
 	case RoamingTunnelModeNotConfigured:
-		return "待路由器同步 EasyTier 组网配置"
+		return "待路由器同步异地组网配置"
 	case RoamingTunnelModeDisabled:
 		return "已关闭自动零驱动漫游"
 	default:

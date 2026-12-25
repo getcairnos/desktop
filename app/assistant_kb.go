@@ -30,7 +30,7 @@ const (
 	defaultAssistantKBPubKeyHex = "37626524b874aabfb5ce371db4acccfc77074dc1825ff90b415ea418d25a296e"
 
 	// Dual-source official pure-white feed URLs (Tencent COS mirror first, GitHub Raw fallback).
-	defaultAssistantKBCOSURL  = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/helper-kb-intents.json"
+	defaultAssistantKBCOSURL  = "https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/helper-kb-intents.json"
 	defaultAssistantKBGHubURL = "https://raw.githubusercontent.com/getcairnos/desktop/main/helper-kb-intents.json"
 
 	assistantKBSigSetHeader  = "cairn-sigset:v1"
@@ -69,6 +69,7 @@ var allowedAssistantUIActions = map[string]string{
 	"open_ai_vault":          "前往 AI 安全舱",
 	"open_vps_onboard":       "展开 VPS 一键接入面板",
 	"trigger_check_update":   "立即检查更新",
+	"copy_router_password":   "复制路由器管理密码",
 	"open_router_admin":      "打开路由器管理后台",
 	"export_joint_diag":      "一键导出联合脱敏诊断包",
 	"show_connection_status": "查看当前连接与设备状态",

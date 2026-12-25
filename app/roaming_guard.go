@@ -1287,7 +1287,7 @@ func (m *RoamingGuardManager) NotifyZeroDriverTunnelConnected(endpoint string, l
 	}
 	m.lastStatus.CheckedAt = time.Now().Format("15:04:05")
 	m.lastStatus.State = RoamingStateRoamingTunnelHome
-	m.lastStatus.StateLabel = "异地漫游 · EasyTier 零驱动已连回公司"
+	m.lastStatus.StateLabel = "异地漫游 · 加密直连已连回公司"
 	m.lastStatus.RouterReachable = true
 	if strings.TrimSpace(endpoint) != "" {
 		m.lastStatus.ActiveEndpoint = strings.TrimSpace(endpoint)
@@ -1300,7 +1300,7 @@ func (m *RoamingGuardManager) NotifyZeroDriverTunnelConnected(endpoint string, l
 			firstNonEmptyStr(m.homeProfile.AnchorCountry, m.homeProfile.AnchorCountryCode, "海外"),
 			firstNonEmptyStr(m.homeProfile.AnchorExitIP, "-"))
 	}
-	m.lastStatus.Summary = fmt.Sprintf("已通过内置 EasyTier 零驱动隧道 (%s · %dms) 连回家庭/办公路由器，复用%s", m.lastStatus.ActiveEndpoint, latencyMs, anchorDesc)
+	m.lastStatus.Summary = fmt.Sprintf("已通过内置加密直连隧道 (%s · %dms) 连回家庭/办公路由器，复用%s", m.lastStatus.ActiveEndpoint, latencyMs, anchorDesc)
 	m.lastStatus.HomeProfile = cloneRoamingHomeProfile(m.homeProfile, true)
 	m.notifiedExposed = false
 }

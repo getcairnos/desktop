@@ -1094,6 +1094,21 @@ func (s *GatewayServer) EngineHealthSnapshot() []EngineHealthState {
 	tracker := s.warmupTracker
 	s.mu.Unlock()
 
+	// Collect installed-but-unauthenticated CLI engines from the cached engine snapshot
+	// so /health accurately reports installed_unauthed to the router without blocking.
+	unauthedEngines := make(map[string]string)
+	if s.getEngines != nil {
+		engCtx, engCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		engs := s.getEngines(engCtx)
+		engCancel()
+		for _, e := range engs {
+			if e.Installed && !e.AuthReady && strings.TrimSpace(e.ID) != "" {
+				unauthedEngines[e.ID] = e.Detail
+				idsSet[e.ID] = true
+			}
+		}
+	}
+
 	ids := make([]string, 0, len(idsSet))
 	for id := range idsSet {
 		ids = append(ids, id)
@@ -1118,6 +1133,10 @@ func (s *GatewayServer) EngineHealthSnapshot() []EngineHealthState {
 			st.Reason = ce.reason
 			st.Until = ce.until.Format(time.RFC3339)
 			st.RemainingSeconds = RetryAfterSeconds(ce.until.Sub(now))
+		} else if detail, unauthed := unauthedEngines[id]; unauthed {
+			st.State = "installed_unauthed"
+			st.Reason = "not_authenticated"
+			st.Detail = detail
 		}
 		if tracker != nil && warmupCfg.AppliesTo(id) {
 			u := tracker.UsageFor(id, warmupCfg, now)
@@ -1649,6 +1668,7 @@ func (s *GatewayServer) buildCLICommand(ctx context.Context, route gatewayModelR
 		}
 		args = append(args, "-")
 	case "gemini-cli":
+		_, _ = EnsureGeminiOAuthSettings("")
 		if cleanModelArg != "" {
 			args = append(args, "-m", cleanModelArg)
 		}

@@ -31,9 +31,10 @@ const (
 	defaultSelfUpdateMaxBytes          = int64(128 << 20)
 	defaultSelfUpdateZipPath           = "/api/client-downloads/CairnHelper-Windows-%E5%AE%8C%E6%95%B4%E7%BB%BF%E8%89%B2%E5%8C%85.zip"
 	DefaultGitHubLatestJSONURL         = "https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json"
-	DefaultCOSLatestJSONURL            = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/latest.json"
-	DefaultCOSDesktopBaseURL           = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/"
-	officialCOSHost                    = "cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com"
+	DefaultCOSLatestJSONURL            = "https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/latest.json"
+	DefaultCOSDesktopBaseURL           = "https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/"
+	officialCOSHost                    = "cairnos-1251061640.cos.ap-guangzhou.myqcloud.com"
+	officialDownloadDomainHost         = "dl.cairnos.net"
 	officialCOSPathPrefix              = "/desktop/"
 	officialDesktopReleasePathPrefix   = "/getcairnos/desktop/releases/"
 )
@@ -474,7 +475,7 @@ func isTrustedCOSHost(host string) bool {
 	if idx := strings.LastIndex(h, ":"); idx > 0 && !strings.Contains(h, "]") {
 		h = h[:idx]
 	}
-	return h == officialCOSHost
+	return h == officialCOSHost || h == officialDownloadDomainHost
 }
 
 // validateOfficialDesktopReleaseURL strictly ensures that download URLs returned by latest.json

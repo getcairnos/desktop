@@ -672,8 +672,8 @@ func TestV1148StructuralUXUpgradeAndCopyAlignment(t *testing.T) {
 	for _, want := range []string{
 		`id="bwStep3CliTip"`,
 		`id="vpsSuccessCliTip"`,
-		`现在打开电脑上的 Claude Code / Codex / 安全舱，已自动走这台云主机的固定出口。`,
-		`想在云主机上安装 AI CLI（Claude Code / Codex）？ ▾`,
+		`现在打开电脑上的 Claude Code / Codex / Gemini CLI / 安全舱，已自动走这台云主机的固定出口。`,
+		`在云主机安装 AI CLI（Claude Code / Codex / Gemini CLI）`,
 		`1G 内存即可稳跑（脚本自动开启 2G Swap 保护）；3 人以上多并发建议 2G+。无需手动折腾环境，点击下方即可一键升级为自带防封护栏的 24h 远程算力节点。`,
 		`前往路由器后台「远程算力节点」↗`,
 		`id="btnBwStep3OpenComputeNode"`,

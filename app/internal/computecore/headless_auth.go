@@ -427,6 +427,7 @@ type HeadlessAuthResult struct {
 	ProxyListenPort   int
 	CallbackForwarded bool
 	TightenedFiles    []string
+	SettingsUpdated   bool
 }
 
 func defaultHeadlessAuthCommand(ctx context.Context, target string) (*exec.Cmd, error) {
@@ -779,6 +780,14 @@ func RunHeadlessAuth(ctx context.Context, opts HeadlessAuthOptions) (*HeadlessAu
 		fmt.Fprintf(stderr, "[WARN] %v\n", tErr)
 	}
 	res.TightenedFiles = tightened
+
+	if target == "gemini" {
+		if updated, sErr := EnsureGeminiOAuthSettings(opts.HomeDir); sErr != nil {
+			fmt.Fprintf(stderr, "[WARN] 自动补齐 Gemini settings.json 失败: %v\n", sErr)
+		} else {
+			res.SettingsUpdated = updated
+		}
+	}
 
 	if cmdErr != nil && !res.CallbackForwarded {
 		return res, fmt.Errorf("%s 登录进程异常退出: %w", target, cmdErr)

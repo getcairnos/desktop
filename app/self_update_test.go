@@ -1107,7 +1107,7 @@ func TestGitHubMetaMirrorCandidatesAndAntiPoisoning(t *testing.T) {
 		"https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json",
 		"https://gh-proxy.org/https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json",
 		"https://cdn.gh-proxy.com/https://raw.githubusercontent.com/getcairnos/desktop/main/latest.json",
-		"https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/latest.json",
+		"https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/latest.json",
 	}
 	for i, w := range wantPrefixes {
 		if cands[i] != w {
@@ -1116,7 +1116,7 @@ func TestGitHubMetaMirrorCandidatesAndAntiPoisoning(t *testing.T) {
 	}
 
 	// 2. validateOfficialDesktopReleaseURL allows ONLY https://github.com/getcairnos/desktop/releases/...
-	//    or official Tencent COS https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/...
+	//    or official Tencent COS https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/...
 	goodURL := "https://github.com/getcairnos/desktop/releases/download/v1.9.1/CairnHelper-v1.9.1-windows-amd64.zip"
 	if err := validateOfficialDesktopReleaseURL(goodURL, ""); err != nil {
 		t.Fatalf("expected official release URL to pass, got: %v", err)
@@ -1124,7 +1124,7 @@ func TestGitHubMetaMirrorCandidatesAndAntiPoisoning(t *testing.T) {
 	if err := validateOfficialDesktopReleaseURL("https://GITHUB.COM/getcairnos/desktop/releases/download/v1.9.1/CairnHelper-v1.9.1-windows-amd64.zip", ""); err != nil {
 		t.Fatalf("expected uppercase host GITHUB.COM to pass, got: %v", err)
 	}
-	if err := validateOfficialDesktopReleaseURL("https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/CairnHelper-v1.12.1-windows-amd64.zip", ""); err != nil {
+	if err := validateOfficialDesktopReleaseURL("https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/desktop/CairnHelper-v1.12.1-windows-amd64.zip", ""); err != nil {
 		t.Fatalf("expected official COS desktop URL to pass, got: %v", err)
 	}
 	badURLs := []string{
@@ -1133,7 +1133,7 @@ func TestGitHubMetaMirrorCandidatesAndAntiPoisoning(t *testing.T) {
 		"https://gh-proxy.org/https://github.com/getcairnos/desktop/releases/download/v1.9.1/CairnHelper.zip",
 		"https://github.com/evil/desktop/releases/download/v1.9.1/CairnHelper.zip",
 		"https://evil.example/getcairnos/desktop/releases/download/v1.9.1/CairnHelper.zip",
-		"https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/other/CairnHelper.zip",
+		"https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/other/CairnHelper.zip",
 		"https://evil-bucket.cos.ap-guangzhou.myqcloud.com/desktop/CairnHelper.zip",
 		"https://user:pass@github.com/getcairnos/desktop/releases/download/v1.9.1/CairnHelper.zip",
 		"https://github.com/getcairnos/desktop/releases/../../evil/repo/a.zip",

@@ -27,13 +27,13 @@ const (
 	computeVPSTotalSteps = 4
 	computeVPSMaxLogs    = 80
 
-	computeVPSAuthCacheTTL = 30 * time.Minute
+	computeVPSAuthCacheTTL = vpsSSHCredCacheTTL
 
 	computeVPSSessionProbeMarker = "__CAIRN_HTTP_CODE__="
 	computeVPSMaxEasyTierPeers   = 16
 
 	computeVPSDefaultInstallScriptURL         = "https://raw.githubusercontent.com/getcairnos/desktop/main/scripts/install-compute-agent.sh"
-	computeVPSDefaultInstallScriptFallbackURL = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/install-compute-agent.sh"
+	computeVPSDefaultInstallScriptFallbackURL = "https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/apps/install-compute-agent.sh"
 	computeVPSRemoteScriptTemplate            = "/tmp/cairn-compute-install.XXXXXX.sh"
 
 	computeVPSLowMemThresholdMB = 900
@@ -109,7 +109,8 @@ type ComputeNodeVPSStatus struct {
 	Result      *ComputeNodeVPSResult    `json:"result,omitempty"`
 	ErrorCode   string                   `json:"error_code,omitempty"`
 	ErrorDetail string                   `json:"error_detail,omitempty"`
-	UpdatedAt   string                   `json:"updated_at,omitempty"`
+	CachedSSHTargets []VPSSSHCachedTarget     `json:"cached_ssh_targets,omitempty"`
+	UpdatedAt        string                   `json:"updated_at,omitempty"`
 }
 
 type validatedComputeVPSRequest struct {
@@ -160,24 +161,36 @@ type computeNodeVPSDeployDeps struct {
 	allowLoopbackHTTP       bool
 }
 
-// vpsCachedSSHConn holds the last successfully deployed VPS SSH credentials strictly in memory
-// for the follow-up one-click OAuth step. Never persisted to disk, logged, or serialized to JSON.
-type vpsCachedSSHConn struct {
-	host      string
-	port      int
-	username  string
-	password  []byte
-	expiresAt time.Time
-}
-
 // ComputeNodeVPSDeployEngine orchestrates the 4-step official pure-white cairn-compute-agent VPS deployment.
 type ComputeNodeVPSDeployEngine struct {
-	mu            sync.Mutex
-	deps          computeNodeVPSDeployDeps
-	status        ComputeNodeVPSStatus
-	cancel        context.CancelFunc
-	runSeq        uint64
-	authConnCache *vpsCachedSSHConn
+	mu        sync.Mutex
+	deps      computeNodeVPSDeployDeps
+	status    ComputeNodeVPSStatus
+	cancel    context.CancelFunc
+	runSeq    uint64
+	credCache *vpsSSHCredCache
+}
+
+func (e *ComputeNodeVPSDeployEngine) SetCredCache(cache *vpsSSHCredCache) {
+	if e == nil || cache == nil {
+		return
+	}
+	e.mu.Lock()
+	e.credCache = cache
+	e.mu.Unlock()
+}
+
+func (e *ComputeNodeVPSDeployEngine) getCredCache() *vpsSSHCredCache {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	if e.credCache == nil {
+		e.credCache = newVPSSSHCredCache(e.deps.nowFn)
+	}
+	c := e.credCache
+	e.mu.Unlock()
+	return c
 }
 
 func NewComputeNodeVPSDeployEngine(app *AppController) *ComputeNodeVPSDeployEngine {
@@ -240,7 +253,10 @@ func newComputeNodeVPSDeployEngineWithDeps(deps computeNodeVPSDeployDeps) *Compu
 			return defaultDialVPSSSH(ctx, host, port, username, authType, password, privateKey, dialTimeout)
 		}
 	}
-	e := &ComputeNodeVPSDeployEngine{deps: deps}
+	e := &ComputeNodeVPSDeployEngine{
+		deps:      deps,
+		credCache: newVPSSSHCredCache(deps.nowFn),
+	}
 	e.status = e.initialIdleStatus()
 	return e
 }
@@ -288,9 +304,12 @@ func cloneComputeVPSStatus(s ComputeNodeVPSStatus) ComputeNodeVPSStatus {
 }
 
 func (e *ComputeNodeVPSDeployEngine) Status() ComputeNodeVPSStatus {
+	targets := e.getCredCache().ListTargets()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return cloneComputeVPSStatus(e.status)
+	st := cloneComputeVPSStatus(e.status)
+	st.CachedSSHTargets = targets
+	return st
 }
 
 func (e *ComputeNodeVPSDeployEngine) Cancel() ComputeNodeVPSStatus {
@@ -919,7 +938,26 @@ func resolveReachableRouterURLOnVPS(ctx context.Context, runner vpsSSHRunner, or
 }
 
 func (e *ComputeNodeVPSDeployEngine) Start(req ComputeNodeVPSStartRequest) (ComputeNodeVPSStatus, bool, error) {
+	// If password is omitted, attempt to reuse in-memory session cache for host:port:user (2h sliding TTL).
+	var cachedPW []byte
+	if cleanVPSPassword(req.Password) == "" {
+		if cleanHost, hErr := validateVPSHost(req.Host); hErr == nil {
+			p := req.Port
+			if p == 0 {
+				p = vpsDefaultSSHPort
+			}
+			u := trimVPSField(req.Username)
+			if u == "" {
+				u = vpsDefaultSSHUser
+			}
+			if _, _, _, pw, ok := e.getCredCache().Peek(cleanHost, p, u); ok {
+				cachedPW = pw
+				req.Password = string(pw)
+			}
+		}
+	}
 	validated, pwBytes, err := validateComputeNodeVPSRequest(req)
+	zeroBytes(cachedPW)
 	if err != nil {
 		return ComputeNodeVPSStatus{}, false, err
 	}
@@ -1259,6 +1297,7 @@ func (e *ComputeNodeVPSDeployEngine) ensureRouterAIServicePluginReady(ctx contex
 	installed, running := extractAIServicePluginState(listRes)
 	if installed && running {
 		e.appendSanitizedLog(seq, "路由器 AI 服务核心插件已就绪（运行中）", secrets...)
+		e.ensureRouterAIServiceMasterEnabled(ctx, seq, conn, secrets...)
 		return
 	}
 
@@ -1280,6 +1319,7 @@ func (e *ComputeNodeVPSDeployEngine) ensureRouterAIServicePluginReady(ctx contex
 			return
 		}
 		e.appendSanitizedLog(seq, "AI 服务核心插件已自动启用", secrets...)
+		e.ensureRouterAIServiceMasterEnabled(ctx, seq, conn, secrets...)
 		return
 	}
 
@@ -1366,76 +1406,102 @@ func (e *ComputeNodeVPSDeployEngine) ensureRouterAIServicePluginReady(ctx contex
 	}
 	if ctx.Err() == nil {
 		e.appendSanitizedLog(seq, "AI 服务核心插件已自动安装并启用", secrets...)
+		e.ensureRouterAIServiceMasterEnabled(ctx, seq, conn, secrets...)
 	}
+}
+
+func extractAIServiceMasterEnabled(schemaRes map[string]any) (enabled bool, known bool) {
+	payload := parseMCPStructuredPayload(schemaRes)
+	if payload == nil {
+		return false, false
+	}
+	for _, cfgKey := range []string{"config", "current_config"} {
+		if cfgMap, ok := payload[cfgKey].(map[string]any); ok {
+			if val, exists := cfgMap["enabled"]; exists {
+				if b, ok := val.(bool); ok {
+					return b, true
+				}
+			}
+		}
+	}
+	return false, false
+}
+
+// ensureRouterAIServiceMasterEnabled checks and enables the business master switch ("enabled": true)
+// of the router's ai-service core plugin via MCP get_plugin_config_schema + configure_plugin.
+// Best-effort: never blocks compute-node deployment on older routers or restricted tokens.
+func (e *ComputeNodeVPSDeployEngine) ensureRouterAIServiceMasterEnabled(ctx context.Context, seq uint64, conn vpsRouterConnInfo, secrets ...string) {
+	if ctx.Err() != nil {
+		return
+	}
+	checkCtx, checkCancel := context.WithTimeout(ctx, 8*time.Second)
+	schemaRes, schemaErr := e.callRouterMCPTool(checkCtx, conn, "get_plugin_config_schema", map[string]any{
+		"plugin_id": "ai-service",
+	})
+	checkCancel()
+	if ctx.Err() != nil {
+		return
+	}
+	if schemaErr == nil {
+		if enabled, known := extractAIServiceMasterEnabled(schemaRes); known && enabled {
+			e.appendSanitizedLog(seq, "路由器「AI 服务核心」业务总开关已处于开启状态", secrets...)
+			return
+		}
+	}
+
+	cfgCtx, cfgCancel := context.WithTimeout(ctx, 15*time.Second)
+	_, cfgErr := e.callRouterMCPTool(cfgCtx, conn, "configure_plugin", map[string]any{
+		"plugin_id":    "ai-service",
+		"config":       map[string]any{"enabled": true},
+		"auto_restart": true,
+	})
+	cfgCancel()
+	if ctx.Err() != nil {
+		return
+	}
+	if cfgErr != nil {
+		e.appendSanitizedLog(seq, "提示：自动开启路由器「AI 服务核心」总开关未完成（"+cfgErr.Error()+"），不影响本次算力节点部署；稍后可在路由器后台「AI 服务」页手动开启。", secrets...)
+		return
+	}
+	e.appendSanitizedLog(seq, "已自动开启路由器「AI 服务核心」业务总开关", secrets...)
 }
 
 func (e *ComputeNodeVPSDeployEngine) storeAuthConnCache(host string, port int, username string, password []byte) {
-	if len(password) == 0 || strings.TrimSpace(host) == "" {
-		return
-	}
-	pwCopy := append([]byte(nil), password...)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.authConnCache != nil {
-		zeroBytes(e.authConnCache.password)
-	}
-	e.authConnCache = &vpsCachedSSHConn{
-		host:      host,
-		port:      port,
-		username:  username,
-		password:  pwCopy,
-		expiresAt: e.now().Add(computeVPSAuthCacheTTL),
-	}
+	e.getCredCache().Put(host, port, username, password)
 }
 
-// PeekAuthConn returns a fresh in-memory copy of the last successfully deployed VPS SSH credentials
-// if present and not expired. Caller MUST call zeroBytes on the returned password slice after use.
+// PeekAuthConn returns a fresh in-memory copy of the last successfully cached VPS SSH credentials
+// if present and not expired, auto-renewing the 2-hour TTL. Caller MUST call zeroBytes after use.
 func (e *ComputeNodeVPSDeployEngine) PeekAuthConn() (host string, port int, username string, pwCopy []byte, ok bool) {
 	if e == nil {
 		return "", 0, "", nil, false
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.authConnCache == nil {
-		return "", 0, "", nil, false
-	}
-	if e.now().After(e.authConnCache.expiresAt) || len(e.authConnCache.password) == 0 {
-		zeroBytes(e.authConnCache.password)
-		e.authConnCache = nil
-		return "", 0, "", nil, false
-	}
-	return e.authConnCache.host, e.authConnCache.port, e.authConnCache.username, append([]byte(nil), e.authConnCache.password...), true
+	return e.getCredCache().Peek("", 0, "")
 }
 
-// HasCachedAuthConn reports whether non-expired in-memory SSH credentials are available for follow-up OAuth.
+// PeekAuthConnFor returns a fresh in-memory copy of cached SSH credentials matching host:port:user
+// (or the latest cached target when host is empty), auto-renewing the 2-hour TTL on hit.
+func (e *ComputeNodeVPSDeployEngine) PeekAuthConnFor(host string, port int, username string) (string, int, string, []byte, bool) {
+	if e == nil {
+		return "", 0, "", nil, false
+	}
+	return e.getCredCache().Peek(host, port, username)
+}
+
+// HasCachedAuthConn reports whether non-expired in-memory SSH credentials are available.
 func (e *ComputeNodeVPSDeployEngine) HasCachedAuthConn() bool {
 	if e == nil {
 		return false
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.authConnCache == nil {
-		return false
-	}
-	if e.now().After(e.authConnCache.expiresAt) || len(e.authConnCache.password) == 0 {
-		zeroBytes(e.authConnCache.password)
-		e.authConnCache = nil
-		return false
-	}
-	return true
+	return e.getCredCache().HasAny()
 }
 
-// ClearAuthConnCache zeroes and drops any cached in-memory VPS SSH credentials.
+// ClearAuthConnCache zeroes and drops all cached in-memory VPS SSH credentials.
 func (e *ComputeNodeVPSDeployEngine) ClearAuthConnCache() {
 	if e == nil {
 		return
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.authConnCache != nil {
-		zeroBytes(e.authConnCache.password)
-		e.authConnCache = nil
-	}
+	e.getCredCache().Clear()
 }
 
 func (e *ComputeNodeVPSDeployEngine) runPipeline(ctx context.Context, seq uint64, req validatedComputeVPSRequest, pwBytes []byte) {
@@ -1541,6 +1607,9 @@ func (e *ComputeNodeVPSDeployEngine) runPipeline(ctx context.Context, seq uint64
 		return
 	}
 	defer runner.Close()
+
+	// Refresh in-memory SSH credential cache as soon as SSH auth succeeds (2h sliding TTL).
+	e.storeAuthConnCache(req.Host, req.Port, req.Username, cachePW)
 
 	pfCtx, pfCancel := context.WithTimeout(ctx, e.deps.step2Timeout)
 	pfCmd := `printf 'OS=%s\nARCH=%s\nMEM_KB=%s\nSWAP_KB=%s\n' "$(uname -s 2>/dev/null || echo unknown)" "$(uname -m 2>/dev/null || echo unknown)" "$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)" "$(awk '/^SwapTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"`
@@ -1749,6 +1818,7 @@ func (wp *WebPanelServer) computeNodeVPSEngine() *ComputeNodeVPSDeployEngine {
 		if wp.computeVPS == nil {
 			wp.computeVPS = NewComputeNodeVPSDeployEngine(wp.app)
 		}
+		wp.computeVPS.SetCredCache(wp.sharedVPSSSHCredCache())
 	})
 	return wp.computeVPS
 }

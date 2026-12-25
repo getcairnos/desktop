@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	DefaultExtensionCOSManifestURL    = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/extension/latest.json"
-	DefaultExtensionCOSZipBaseURL     = "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/extension/"
+	DefaultExtensionCOSManifestURL    = "https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/extension/latest.json"
+	DefaultExtensionCOSZipBaseURL     = "https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/extension/"
 	DefaultExtensionGitHubManifestURL = "https://raw.githubusercontent.com/getcairnos/extension/main/latest.json"
 	DefaultExtensionPureSubdir        = "extension-pure"
 	maxExtensionManifestBytes         = 512 * 1024       // 512 KiB

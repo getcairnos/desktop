@@ -13,12 +13,12 @@ import (
 )
 
 func TestV1143VersionAndUIContracts(t *testing.T) {
-	if AppVersion != "1.14.8" {
-		t.Fatalf("expected AppVersion 1.14.8, got %q", AppVersion)
+	if AppVersion != "1.14.9" {
+		t.Fatalf("expected AppVersion 1.14.9, got %q", AppVersion)
 	}
 	for _, want := range []string{
 		`id="tabSettingsUpdateDot"`,
-		`v1.14.8 · CairnOS`,
+		`v1.14.9 · CairnOS`,
 	} {
 		if !strings.Contains(panelBodyHTML, want) {
 			t.Errorf("panelBodyHTML missing v1.14.3 element %q", want)

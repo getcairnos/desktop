@@ -270,6 +270,7 @@ func ExecuteComputeJob(ctx context.Context, nodeID string, job ComputeJobPayload
 	case "codex-cli":
 		content, err = RunNonInteractiveCLI(execCtx, ResolveEngineBinaryPath(engine), []string{"exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}, FlattenJobPromptForCLI(job))
 	case "gemini-cli":
+		_, _ = EnsureGeminiOAuthSettings("")
 		content, err = RunNonInteractiveCLI(execCtx, ResolveEngineBinaryPath(engine), []string{"-p", "请根据标准输入内容直接给出简洁纯文本回答。"}, FlattenJobPromptForCLI(job))
 	case "codebuddy-cli":
 		cbBin := ResolveEngineBinaryPath(engine)

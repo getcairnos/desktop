@@ -86,12 +86,14 @@ type WebPanelServer struct {
 	wizard           *OnboardWizardEngine
 	tftpOnce         sync.Once
 	tftpRecovery     *TFTPRecoveryEngine
-	vpsWizardOnce    sync.Once
-	vpsWizard        *OnboardVPSWizardEngine
-	computeVPSOnce     sync.Once
-	computeVPS         *ComputeNodeVPSDeployEngine
-	computeVPSAuthOnce sync.Once
-	computeVPSAuth     *ComputeNodeVPSAuthEngine
+	vpsSSHCredCacheOnce sync.Once
+	vpsSSHCredCache     *vpsSSHCredCache
+	vpsWizardOnce       sync.Once
+	vpsWizard           *OnboardVPSWizardEngine
+	computeVPSOnce      sync.Once
+	computeVPS          *ComputeNodeVPSDeployEngine
+	computeVPSAuthOnce  sync.Once
+	computeVPSAuth      *ComputeNodeVPSAuthEngine
 	telemetryOnce               sync.Once
 	telemetry                   *TelemetryFlywheelClient
 	routerCookieMu              sync.RWMutex
@@ -101,6 +103,15 @@ type WebPanelServer struct {
 	shutdownOnce                sync.Once
 	closeCh                     chan struct{}
 	closeChOnce                 sync.Once
+}
+
+func (wp *WebPanelServer) sharedVPSSSHCredCache() *vpsSSHCredCache {
+	wp.vpsSSHCredCacheOnce.Do(func() {
+		if wp.vpsSSHCredCache == nil {
+			wp.vpsSSHCredCache = newVPSSSHCredCache(time.Now)
+		}
+	})
+	return wp.vpsSSHCredCache
 }
 
 func resolveWebPanelRuntimePath(app *AppController) string {

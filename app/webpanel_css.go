@@ -356,21 +356,38 @@ html, body {
   background: var(--seg-bg);
   border: 1px solid var(--border);
 }
+.topbar-back-btn {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  flex-shrink: 0;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--text);
+  border-radius: 6px;
+  transition: background 0.16s ease, color 0.16s ease, opacity 0.16s ease;
+}
+.topbar-back-btn:disabled {
+  opacity: 0.34;
+  cursor: default;
+  pointer-events: none;
+}
 .tab-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 3px;
   min-width: 0;
-  height: 26px;
-  padding: 0 3px;
+  height: 28px;
+  padding: 0 4px;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
   color: var(--muted);
   font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 14px;
+  font-weight: 600;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
@@ -390,6 +407,7 @@ html[data-active-tab="devices"] .tab-btn[data-tab="devices"],
 html[data-active-tab="settings"] .tab-btn[data-tab="settings"] {
   background: var(--tab-active-bg);
   color: var(--text);
+  font-weight: 700;
   border-color: var(--border-strong);
 }
 .tab-badge {
@@ -4612,44 +4630,74 @@ input.vps-input {
   justify-content: center;
 }
 .vps-cli-tip {
-  padding: 6px 8px;
+  padding: 10px 12px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   background: var(--card-alt);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 8px;
 }
 .vps-cli-tip-main {
-  font-size: 11px;
-  line-height: 1.4;
+  font-size: 12px;
+  line-height: 1.5;
   color: var(--text-2);
 }
 .vps-cli-tip-more {
-  font-size: 10.5px;
-  line-height: 1.4;
-  color: var(--muted);
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  border-radius: 8px;
+  background: var(--primary-soft);
+  padding: 8px 10px;
 }
+.vps-cli-tip-more summary.vps-cli-tip-summary,
 .vps-cli-tip-more summary {
   cursor: pointer;
   list-style: none;
   user-select: none;
-  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
 }
 .vps-cli-tip-more summary::-webkit-details-marker {
   display: none;
 }
+.vps-cli-tip-badge {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(37, 99, 235, 0.16);
+  color: var(--primary);
+}
+.vps-cli-tip-summary-text {
+  flex: 1;
+  min-width: 0;
+}
+.vps-cli-tip-chevron {
+  flex-shrink: 0;
+  color: var(--primary);
+  transition: transform 0.16s ease;
+}
+.vps-cli-tip-more[open] .vps-cli-tip-chevron {
+  transform: rotate(180deg);
+}
 .vps-cli-tip-sub {
-  margin-top: 4px;
-  color: var(--text-2);
-  line-height: 1.5;
+  margin-top: 8px;
+  font-size: 13.5px;
+  color: var(--text);
+  line-height: 1.6;
 }
 .vps-cli-tip-actions {
-  margin-top: 6px;
+  margin-top: 10px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 .vps-cli-tip-jump-btn {
   border-color: rgba(37, 99, 235, 0.35);
@@ -6167,6 +6215,34 @@ input.vps-input {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+.compute-vps-auth-req-note {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.compute-vps-auth-copy-note {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.compute-vps-cached-cred-note {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--green-text);
+}
+.footer-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.footer-copy-pw {
+  color: var(--primary);
+  font-weight: 500;
 }
 .compute-vps-success-actions {
   margin-top: 7px;

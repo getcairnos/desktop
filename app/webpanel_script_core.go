@@ -142,12 +142,42 @@ const panelScriptHTML = `<script>
     return valid[raw] ? raw : 'overview';
   }
 
-  function setActiveTab(tab, persist) {
+  var navHistoryStack = [];
+  var MAX_NAV_HISTORY = 30;
+
+  function updateTopbarBackButton() {
+    var btn = $('btnTopbarBack');
+    if (!btn) return;
+    var hasHist = navHistoryStack.length > 0;
+    btn.disabled = !hasHist;
+    btn.setAttribute('aria-disabled', hasHist ? 'false' : 'true');
+  }
+
+  function navigateBackInApp() {
+    if (!navHistoryStack.length) return false;
+    var prev = navHistoryStack.pop();
+    updateTopbarBackButton();
+    if (!prev || !prev.tab) return false;
+    setActiveTab(prev.tab, true, { fromHistory: true, restoreScrollTop: prev.scrollTop || 0 });
+    return true;
+  }
+
+  function setActiveTab(tab, persist, opts) {
+    opts = opts || {};
     tab = normalizeTabName(tab);
+    var prevTab = state.activeTab ? normalizeTabName(state.activeTab) : '';
+    var bodyEl = document.querySelector('.popover-body');
+    var prevScroll = bodyEl ? (bodyEl.scrollTop || 0) : 0;
+    if (!opts.fromHistory && !opts.skipHistory && prevTab && prevTab !== tab && persist !== false) {
+      navHistoryStack.push({ tab: prevTab, scrollTop: prevScroll });
+      if (navHistoryStack.length > MAX_NAV_HISTORY) {
+        navHistoryStack.shift();
+      }
+      updateTopbarBackButton();
+    }
     state.activeTab = tab;
     document.documentElement.setAttribute('data-active-tab', tab);
-    var bodyEl = document.querySelector('.popover-body');
-    if (bodyEl) bodyEl.scrollTop = 0;
+    if (bodyEl) bodyEl.scrollTop = (typeof opts.restoreScrollTop === 'number') ? opts.restoreScrollTop : 0;
     var nav = $('popoverTabNav');
     if (nav) {
       var btns = nav.querySelectorAll('.tab-btn[data-tab]');
@@ -174,6 +204,7 @@ const panelScriptHTML = `<script>
       refreshAIShareHub(false);
       refreshComputeEngines(false);
       refreshDesktopGuardStatus(false);
+      if (typeof refreshComputeVPSStatus === 'function') refreshComputeVPSStatus();
     } else if (tab === 'devices') {
       refreshLanDevices(false);
     } else if (tab === 'settings') {
@@ -366,6 +397,21 @@ const panelScriptHTML = `<script>
   }
 
   document.addEventListener('click', function (ev) {
+    var link = ev.target && ev.target.closest ? (ev.target.closest('a[target="_blank"][href]') || ev.target.closest('a[href]')) : null;
+    if (link) {
+      var rawHref = String(link.getAttribute('href') || '').trim();
+      if (/^https?:\/\//i.test(rawHref)) {
+        var isSameOrigin = false;
+        try {
+          isSameOrigin = (new URL(rawHref, window.location.href).origin === window.location.origin);
+        } catch (_) {}
+        if (!isSameOrigin) {
+          ev.preventDefault();
+          openExternalURLInDefaultBrowser(rawHref);
+          return;
+        }
+      }
+    }
     var btn = ev.target && ev.target.closest ? ev.target.closest('[data-open-router-hash]') : null;
     if (!btn || btn.disabled) return;
     var hash = btn.getAttribute('data-open-router-hash') || '#aiservice/models';
@@ -404,18 +450,6 @@ const panelScriptHTML = `<script>
       openExternalURLInDefaultBrowser(url);
     }
   }
-
-  // Intercept all external <a target="_blank"> links (e.g. Markdown links in AI drawer)
-  // so Edge --app window never hijacks them; always route via backend default browser API.
-  document.addEventListener('click', function (ev) {
-    var link = ev.target && ev.target.closest ? ev.target.closest('a[target="_blank"][href]') : null;
-    if (!link) return;
-    var href = String(link.getAttribute('href') || '').trim();
-    if (/^https?:\/\//i.test(href)) {
-      ev.preventDefault();
-      openExternalURLInDefaultBrowser(href);
-    }
-  });
 
   var localStatusHintTimer = null;
   function setHint(el, text, cls) {
@@ -1758,7 +1792,7 @@ const panelScriptHTML = `<script>
       setPill(pill, '缺少漫游引擎', 'warn');
       sub.textContent = st.last_error || (st.packet_dll_missing
         ? '缺少 Packet.dll，请解压完整绿色包运行'
-        : '缺少 easytier-core.exe，请解压完整绿色包或在局域网下载引擎');
+        : '缺少零驱动加密直连引擎组件，请解压完整绿色包或在局域网下载引擎');
     } else if (st.mode === 'unavailable') {
       setPill(pill, '暂不可用', 'warn');
       sub.textContent = st.last_error || '当前网络切换中或路由器暂不可达，稍后将自动重试';
@@ -7208,6 +7242,20 @@ const panelScriptHTML = `<script>
       return;
     }
 
+    if (id === 'copy_router_password') {
+      if (typeof copySavedPasscode === 'function') {
+        copySavedPasscode('footer').then(function (ok) {
+          if (ok) {
+            setHint($('intentResultHint'), '已复制本机安全存档的路由器管理密码（未展示明文）', 'ok');
+          } else {
+            setActiveTab('settings', true);
+            setHint($('intentResultHint'), '本机尚未存档初始管理密码，已为你打开「设置」页（忘记密码可在 TFTP 救砖/恢复处重置）。', 'warn');
+          }
+        });
+      }
+      return;
+    }
+
     if (id === 'open_router_admin') {
       if ($('btnOpenRouterAdmin')) {
         $('btnOpenRouterAdmin').click();
@@ -8652,8 +8700,13 @@ const panelScriptHTML = `<script>
     try {
       var res = await apiJSON('/api/settings/router-passcode');
       if (res.ok && res.data && res.data.ok) {
-        renderSavedPasscodeBox('settings', !!res.data.saved, res.data.path || '');
-        if (wizardSnap && wizardSnap.state === 'done' && res.data.saved) {
+        var isSaved = !!res.data.saved;
+        state.routerPasscodeSaved = isSaved;
+        renderSavedPasscodeBox('settings', isSaved, res.data.path || '');
+        if ($('btnFooterCopyRouterPass')) {
+          $('btnFooterCopyRouterPass').classList.toggle('hidden', !isSaved);
+        }
+        if (wizardSnap && wizardSnap.state === 'done' && isSaved) {
           renderSavedPasscodeBox('wizard', true, res.data.path || '');
         }
       }
@@ -8694,8 +8747,8 @@ const panelScriptHTML = `<script>
   }
 
   async function copySavedPasscode(scope) {
-    var copyBtn = $(scope === 'wizard' ? 'btnWizardCopyPasscode' : 'btnSettingsCopyPasscode');
-    var hintEl = scope === 'wizard' ? $('wizardPasscodeSavedPath') : $('settingsHint');
+    var copyBtn = $(scope === 'wizard' ? 'btnWizardCopyPasscode' : (scope === 'footer' ? 'btnFooterCopyRouterPass' : 'btnSettingsCopyPasscode'));
+    var hintEl = scope === 'wizard' ? $('wizardPasscodeSavedPath') : (scope === 'footer' ? null : $('settingsHint'));
     try {
       var pw = await fetchSavedRouterPasscodePlain();
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -8711,17 +8764,35 @@ const panelScriptHTML = `<script>
         document.body.removeChild(ta);
       }
       if (copyBtn) {
-        var orig = copyBtn.textContent;
-        copyBtn.textContent = '已复制 ✓';
-        setTimeout(function () { copyBtn.textContent = orig; }, 1600);
+        var orig = copyBtn.getAttribute('data-orig-label') || copyBtn.textContent;
+        copyBtn.setAttribute('data-orig-label', orig);
+        copyBtn.textContent = scope === 'footer' ? '已复制管理密码 ✓' : '已复制 ✓';
+        setTimeout(function () { copyBtn.textContent = orig; }, 1800);
       }
       if (scope !== 'wizard' && hintEl) setHint(hintEl, '路由器管理密码已复制到剪贴板', 'ok');
+      return true;
     } catch (e) {
       if (scope === 'wizard' && hintEl) hintEl.textContent = e.message || '复制失败';
       else if (hintEl) setHint(hintEl, e.message || '复制失败', 'err');
+      return false;
     }
   }
 
+  if ($('btnTopbarBack')) {
+    $('btnTopbarBack').addEventListener('click', function () {
+      navigateBackInApp();
+    });
+  }
+  document.addEventListener('keydown', function (ev) {
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.key === 'ArrowLeft') {
+      if (navigateBackInApp()) {
+        ev.preventDefault();
+      }
+    }
+  });
+  updateTopbarBackButton();
+
+  if ($('btnFooterCopyRouterPass')) $('btnFooterCopyRouterPass').addEventListener('click', function () { copySavedPasscode('footer'); });
   if ($('btnWizardTogglePasscode')) $('btnWizardTogglePasscode').addEventListener('click', function () { toggleSavedPasscode('wizard'); });
   if ($('btnWizardCopyPasscode')) $('btnWizardCopyPasscode').addEventListener('click', function () { copySavedPasscode('wizard'); });
   if ($('btnSettingsTogglePasscode')) $('btnSettingsTogglePasscode').addEventListener('click', function () { toggleSavedPasscode('settings'); });
@@ -9065,7 +9136,7 @@ const panelScriptHTML = `<script>
         } else if (data.auto_restoring) {
           cdBanner.textContent = '传输 100% 完成！正在自动停止本地刷机服务并恢复有线网卡 DHCP…';
         } else {
-          cdBanner.textContent = '已自动检测 ' + elapsedSec + ' 秒（通常 45~90 秒，切勿断电；若曾借用交换机/主路由请拔下连接主路由的网线）。';
+          cdBanner.textContent = '已自动检测 ' + elapsedSec + ' 秒（通常 45~90 秒，切勿断电）。';
         }
         cdBanner.classList.remove('hidden');
       } else if (phase === 'transferring') {
@@ -13298,6 +13369,8 @@ const panelScriptHTML = `<script>
     if (detailsEl) detailsEl.open = true;
 
     prefillComputeVPSHostIfEmpty(opts.host || '', opts.port || '');
+    refreshComputeVPSStatus();
+    updateComputeVPSCachedCredHint();
 
     // Zero-persistence security policy: always clear password input and focus it when host is ready.
     var pwEl = $('computeVPSPasswordInput');
@@ -13341,8 +13414,46 @@ const panelScriptHTML = `<script>
     }, 1200);
   }
 
+  var computeVPSCachedTargets = [];
+
+  function hasCachedCredForCurrentComputeVPS() {
+    if (!Array.isArray(computeVPSCachedTargets) || computeVPSCachedTargets.length === 0) return false;
+    var host = sanitizeNonPasswordInput($('computeVPSHostInput'), 'host').toLowerCase();
+    var port = parseInt(sanitizeNonPasswordInput($('computeVPSPortInput'), 'port') || '22', 10) || 22;
+    var user = (sanitizeNonPasswordInput($('computeVPSUserInput'), 'trim') || 'root');
+    if (!host) return false;
+    for (var i = 0; i < computeVPSCachedTargets.length; i++) {
+      var t = computeVPSCachedTargets[i];
+      if (t && String(t.host || '').toLowerCase() === host && (parseInt(t.port, 10) || 22) === port && String(t.username || 'root') === user) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function updateComputeVPSCachedCredHint() {
+    var matched = hasCachedCredForCurrentComputeVPS();
+    var noteEl = $('computeVPSCachedCredNote');
+    var pwEl = $('computeVPSPasswordInput');
+    if (noteEl) noteEl.classList.toggle('hidden', !matched);
+    if (pwEl) {
+      pwEl.placeholder = matched
+        ? '已复用本次会话临时内存凭据（零落盘，留空可直接部署）'
+        : '输入 SSH 登录密码（仅内存建连，零落盘）';
+    }
+  }
+
+  ['computeVPSHostInput', 'computeVPSPortInput', 'computeVPSUserInput'].forEach(function (fid) {
+    if ($(fid)) {
+      $(fid).addEventListener('input', updateComputeVPSCachedCredHint);
+      $(fid).addEventListener('change', updateComputeVPSCachedCredHint);
+    }
+  });
+
   function renderComputeVPSStatus(data) {
     if (!data) return;
+    computeVPSCachedTargets = Array.isArray(data.cached_ssh_targets) ? data.cached_ssh_targets : [];
+    updateComputeVPSCachedCredHint();
     var st = String(data.state || 'idle');
     var pill = $('computeVPSPill');
     var progBox = $('computeVPSProgressBox');
@@ -13529,6 +13640,8 @@ const panelScriptHTML = `<script>
     var msgEl = $('computeVPSAuthStatusMsg');
     var devCodeEl = $('computeVPSAuthDeviceCode');
     var codeRow = $('computeVPSAuthCodeRow');
+    var copyUrlBtn = $('btnComputeVPSAuthCopyURL');
+    var copyNoteEl = $('computeVPSAuthCopyNote');
     var reopenBtn = $('btnComputeVPSAuthReopen');
     var cancelBtn = $('btnComputeVPSAuthCancel');
     var logsDetails = $('computeVPSAuthLogsDetails');
@@ -13550,8 +13663,14 @@ const panelScriptHTML = `<script>
     if (codeRow) {
       codeRow.classList.toggle('hidden', !(active && data.needs_code_input));
     }
+    var hasURL = !!String(data.auth_url || '').trim();
+    if (copyUrlBtn) {
+      copyUrlBtn.classList.toggle('hidden', !(active && hasURL));
+    }
+    if (copyNoteEl) {
+      copyNoteEl.classList.toggle('hidden', !(active && hasURL));
+    }
     if (reopenBtn) {
-      var hasURL = !!String(data.auth_url || '').trim();
       reopenBtn.classList.toggle('hidden', !(active && hasURL));
     }
     if (cancelBtn) {
@@ -13658,6 +13777,40 @@ const panelScriptHTML = `<script>
       submitComputeVPSAuthCode();
     });
   }
+  if ($('btnComputeVPSAuthCopyURL')) {
+    $('btnComputeVPSAuthCopyURL').addEventListener('click', async function () {
+      var btn = $('btnComputeVPSAuthCopyURL');
+      var hintEl = $('computeVPSAuthHint');
+      var rawURL = (computeVPSAuthLastData && computeVPSAuthLastData.auth_url) ? String(computeVPSAuthLastData.auth_url).trim() : '';
+      if (!rawURL) {
+        setHint(hintEl, '尚未获取到原始授权链接，请稍候…', 'err');
+        return;
+      }
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(rawURL);
+        } else {
+          var ta = document.createElement('textarea');
+          ta.value = rawURL;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        }
+        if (btn) {
+          var orig = btn.getAttribute('data-orig-label') || btn.textContent;
+          btn.setAttribute('data-orig-label', orig);
+          btn.textContent = '已复制授权链接 ✓';
+          setTimeout(function () { btn.textContent = orig; }, 1800);
+        }
+        setHint(hintEl, '已复制原始授权链接，可直接粘贴到常用浏览器完成授权', 'ok');
+      } catch (e) {
+        setHint(hintEl, '复制失败：' + e.message, 'err');
+      }
+    });
+  }
   if ($('btnComputeVPSAuthReopen')) {
     $('btnComputeVPSAuthReopen').addEventListener('click', async function () {
       var hintEl = $('computeVPSAuthHint');
@@ -13740,7 +13893,7 @@ const panelScriptHTML = `<script>
       if ($('computeVPSPortInput')) $('computeVPSPortInput').focus();
       return;
     }
-    if (!password) {
+    if (!password && !hasCachedCredForCurrentComputeVPS()) {
       setHint(hintEl, '请填写服务器 SSH 登录密码', 'err');
       if ($('computeVPSPasswordInput')) $('computeVPSPasswordInput').focus();
       return;

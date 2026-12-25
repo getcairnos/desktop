@@ -151,7 +151,7 @@ func TestComputeNodeVPSInputSanitizationAndInjectionGuards(t *testing.T) {
 
 		cmd, err := buildComputeAgentInstallCommand(
 			"ubuntu",
-			"https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/install-compute-agent.sh",
+			"https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/apps/install-compute-agent.sh",
 			"https://raw.githubusercontent.com/getcairnos/desktop/main/scripts/install-compute-agent.sh",
 			"http://10.126.126.1",
 			"ABCD-EFGH",

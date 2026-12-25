@@ -8,8 +8,8 @@ set -euo pipefail
 # Compatible with Bash 3.2+ (no associative arrays, no Bash 4+ case-modification expansions).
 
 REPO="getcairnos/desktop"
-# Test-phase Tencent Cloud COS static fallback mirror (switch to dedicated Cairn domain before production launch).
-DEFAULT_COS_MIRROR="https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps"
+# Official Tencent Cloud COS domestic static mirror (fallback to GitHub Release when unreachable).
+DEFAULT_COS_MIRROR="https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/apps"
 MIRROR=""
 MIRROR_EXPLICIT="0"
 VERSION="latest"

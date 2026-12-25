@@ -219,7 +219,7 @@ set -euo pipefail
 CAIRN_INSTALLER_LIB_ONLY=1 source "` + scriptPath + `"
 
 # Default fallback mirror
-[[ "$(resolve_fallback_mirror)" == "https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps" ]]
+[[ "$(resolve_fallback_mirror)" == "https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/apps" ]]
 [[ "$(resolve_explicit_mirror)" == "" ]]
 
 # Env override
@@ -263,15 +263,15 @@ curl() {
   fi
   case "$url" in
     https://github.com/*) return 28 ;;
-    https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/cairn-compute-agent-linux-amd64)
+    https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/apps/cairn-compute-agent-linux-amd64)
       printf 'ELF-FAKE-BINARY' > "$out"
       return 0
       ;;
-    https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/SHA256SUMS.txt)
+    https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/apps/SHA256SUMS.txt)
       printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  cairn-compute-agent-linux-amd64\n' > "$out"
       return 0
       ;;
-    https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/easytier-core-linux-x86_64)
+    https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/apps/easytier-core-linux-x86_64)
       printf '#!/bin/sh\necho ELF-FAKE-EASYTIER\n' > "$out"
       return 0
       ;;
@@ -339,7 +339,7 @@ curl() {
   [[ "$has_max_time" == "1" ]] || return 99
   printf '%s\n' "$url" >> "$url_log"
   case "$url" in
-    https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/*.zip)
+    https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/apps/*.zip)
       # Return corrupted non-ZIP bytes to verify is_valid_zip_file rejects it
       printf 'NOT-A-VALID-ZIP-FILE' > "$out"
       return 0
@@ -356,7 +356,7 @@ mkdir -p "$fb_bin_dir"
 install_easytier_binary "x86_64" "${fb_bin_dir}/easytier-core" "$work"
 grep -Fq "FROM-CDN-GH-PROXY" "${fb_bin_dir}/easytier-core"
 # Verify order: COS tried before GitHub, gh-proxy.org tried before cdn.gh-proxy.com
-cos_line="$(grep -n 'cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com' "$url_log" | head -n 1 | cut -d: -f1)"
+cos_line="$(grep -n 'cairnos-1251061640.cos.ap-guangzhou.myqcloud.com' "$url_log" | head -n 1 | cut -d: -f1)"
 gh_line="$(grep -n '^https://github.com/' "$url_log" | head -n 1 | cut -d: -f1)"
 gp1_line="$(grep -n '^https://gh-proxy.org/' "$url_log" | head -n 1 | cut -d: -f1)"
 gp2_line="$(grep -n '^https://cdn.gh-proxy.com/' "$url_log" | head -n 1 | cut -d: -f1)"
@@ -503,7 +503,7 @@ fi
 	}
 
 	// 7. Verify --dry-run displays default COS fallback and respects --mirror off / CAIRN_COMPUTE_MIRROR_URL=none
-	if !strings.Contains(dryOut, "备源: https://cairn-test-1251061640.cos.ap-guangzhou.myqcloud.com/apps/cairn-compute-agent-linux-amd64") {
+	if !strings.Contains(dryOut, "备源: https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/apps/cairn-compute-agent-linux-amd64") {
 		t.Fatalf("--dry-run output missing default COS fallback mirror:\n%s", dryOut)
 	}
 	offCmd := exec.Command(bashExe, scriptPath, "--dry-run", "--mirror", "off")

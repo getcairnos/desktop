@@ -463,7 +463,7 @@ func RetryAfterSeconds(d time.Duration) int {
 // EngineHealthState exposes per-engine hard-circuit, cooldown, and warm-up quota state in /health and status views.
 type EngineHealthState struct {
 	Engine           string `json:"engine"`
-	State            string `json:"state"` // "ready" | "cooldown" | "account_restricted"
+	State            string `json:"state"` // "ready" | "cooldown" | "account_restricted" | "installed_unauthed"
 	Code             string `json:"code,omitempty"`
 	Reason           string `json:"reason,omitempty"`
 	Detail           string `json:"detail,omitempty"`

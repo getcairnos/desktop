@@ -116,10 +116,10 @@ func ParseRoamingInviteCode(raw string) (*RoamingInvitePayload, error) {
 	}
 	payload.PairCode = normalizedPC
 	if payload.RouterMeshIP == "" {
-		return nil, fmt.Errorf("远程接入码缺少路由器组网地址（mip），请确认路由器已开启 EasyTier 异地组网")
+		return nil, fmt.Errorf("远程接入码缺少路由器组网地址（mip），请确认路由器已开启异地组网")
 	}
 	if payload.EasyTier == nil || payload.EasyTier.NetworkName == "" {
-		return nil, fmt.Errorf("远程接入码缺少 EasyTier 组网配置（et.n），请确认路由器已开启 EasyTier 异地组网")
+		return nil, fmt.Errorf("远程接入码缺少异地组网配置（et.n），请确认路由器已开启异地组网")
 	}
 
 	return &payload, nil
@@ -269,7 +269,7 @@ func (a *AppController) ApplyRoamingInviteCode(ctx context.Context, rawCode stri
 		}
 
 		a.mu.Lock()
-		a.pairMessage = "公司局域网直连不可达，正在拉起 EasyTier 零驱动隧道回连公司路由器..."
+		a.pairMessage = "公司局域网直连不可达，正在拉起加密直连隧道回连公司路由器..."
 		a.mu.Unlock()
 
 		entryURL, tunErr := a.roamingTunnel.ConnectWithProfile(ctx, prof, waitTimeout)
@@ -375,7 +375,7 @@ func (a *AppController) ApplyRoamingInviteCode(ctx context.Context, rawCode stri
 	proxyBaseURL := strings.TrimRight(proxyEntry, "/") + "/v1"
 	viaDesc := "公司局域网直连"
 	if connectedVia == "easytier_no_tun" {
-		viaDesc = "EasyTier 零驱动隧道（免虚拟网卡）"
+		viaDesc = "加密直连零驱动隧道（免虚拟网卡）"
 	}
 	msg := fmt.Sprintf("已通过%s成功接入「%s」，自动领取凭证并同步本机 AI 工具。统一本机入口：%s", viaDesc, prof.RouterName, proxyBaseURL)
 
