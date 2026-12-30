@@ -8,8 +8,9 @@ set -euo pipefail
 # Compatible with Bash 3.2+ (no associative arrays, no Bash 4+ case-modification expansions).
 
 REPO="getcairnos/desktop"
-# Official Tencent Cloud COS domestic static mirror (fallback to GitHub Release when unreachable).
+# Official Tencent Cloud COS domestic static mirror & Cloudflare R2 global fallback mirror.
 DEFAULT_COS_MIRROR="https://cairnos-1251061640.cos.ap-guangzhou.myqcloud.com/apps"
+DEFAULT_R2_MIRROR="https://dl.cairnos.net/apps"
 MIRROR=""
 MIRROR_EXPLICIT="0"
 VERSION="latest"
@@ -424,6 +425,29 @@ resolve_fallback_mirror() {
   printf '%s' "${DEFAULT_COS_MIRROR%/}"
 }
 
+resolve_r2_fallback_mirror() {
+  if [[ "$MIRROR_EXPLICIT" == "1" ]]; then
+    printf '%s' ""
+    return 0
+  fi
+  if [[ -n "${CAIRN_COMPUTE_MIRROR_URL+x}" ]] && is_mirror_disabled_token "${CAIRN_COMPUTE_MIRROR_URL}"; then
+    printf '%s' ""
+    return 0
+  fi
+  if [[ -n "${CAIRN_COMPUTE_R2_MIRROR_URL+x}" ]]; then
+    local env_val="${CAIRN_COMPUTE_R2_MIRROR_URL}"
+    if is_mirror_disabled_token "$env_val"; then
+      printf '%s' ""
+      return 0
+    fi
+    if [[ -n "$env_val" ]]; then
+      printf '%s' "${env_val%/}"
+      return 0
+    fi
+  fi
+  printf '%s' "${DEFAULT_R2_MIRROR%/}"
+}
+
 resolve_explicit_mirror() {
   if [[ "$MIRROR_EXPLICIT" == "1" ]] && [[ -n "$MIRROR" ]] && ! is_mirror_disabled_token "$MIRROR"; then
     printf '%s' "${MIRROR%/}"
@@ -565,6 +589,8 @@ install_easytier_binary() {
   explicit_mirror="$(resolve_explicit_mirror)"
   local fallback_mirror
   fallback_mirror="$(resolve_fallback_mirror)"
+  local r2_fallback_mirror
+  r2_fallback_mirror="$(resolve_r2_fallback_mirror)"
 
   EASYTIER_DOWNLOADED_PATH=""
   EASYTIER_DOWNLOADED_IS_ZIP="0"
@@ -580,7 +606,7 @@ install_easytier_binary() {
     explicit_urls+=("${explicit_mirror}/easytier-core-linux-${et_arch}")
     download_easytier_from_urls "$tmp_dir" "${explicit_urls[@]}" || true
   else
-    # 1. Prefer domestic COS fallback mirror first (fast & reliable in mainland China)
+    # 1. Prefer domestic COS mirror, then global Cloudflare R2 fallback mirror
     if [[ -n "$fallback_mirror" ]]; then
       local cos_urls=()
       if [[ "$EASYTIER_VERSION" != "latest" && "$EASYTIER_VERSION" != "$EASYTIER_FALLBACK_VERSION" ]]; then
@@ -594,7 +620,20 @@ install_easytier_binary() {
       fi
     fi
 
-    # 2. Fallback to GitHub direct -> gh-proxy.org -> cdn.gh-proxy.com
+    if [[ -z "$EASYTIER_DOWNLOADED_PATH" && -n "$r2_fallback_mirror" && "$r2_fallback_mirror" != "$fallback_mirror" ]]; then
+      local r2_urls=()
+      if [[ "$EASYTIER_VERSION" != "latest" && "$EASYTIER_VERSION" != "$EASYTIER_FALLBACK_VERSION" ]]; then
+        r2_urls+=("${r2_fallback_mirror}/easytier-linux-${et_arch}-${EASYTIER_VERSION}.zip")
+      fi
+      r2_urls+=("${r2_fallback_mirror}/easytier-linux-${et_arch}-${EASYTIER_FALLBACK_VERSION}.zip")
+      r2_urls+=("${r2_fallback_mirror}/easytier-linux-${et_arch}.zip")
+      r2_urls+=("${r2_fallback_mirror}/easytier-core-linux-${et_arch}")
+      if download_easytier_from_urls "$tmp_dir" "${r2_urls[@]}"; then
+        echo "  -> 已从 Cloudflare R2 全球备源下载 EasyTier: ${EASYTIER_DOWNLOADED_URL}"
+      fi
+    fi
+
+    # 2. Fallback to GitHub direct release URLs (official COS & R2 mirrors are already tried first above)
     if [[ -z "$EASYTIER_DOWNLOADED_PATH" ]]; then
       local gh_urls=()
       if [[ "$EASYTIER_VERSION" == "latest" ]]; then
@@ -613,18 +652,7 @@ install_easytier_binary() {
         gh_urls+=("https://github.com/${EASYTIER_REPO}/releases/download/${EASYTIER_VERSION}/easytier-core-linux-${et_arch}")
       fi
 
-      local remote_urls=()
-      local gu=""
-      for gu in "${gh_urls[@]}"; do
-        remote_urls+=("$gu")
-      done
-      for gu in "${gh_urls[@]}"; do
-        remote_urls+=("https://gh-proxy.org/${gu}")
-      done
-      for gu in "${gh_urls[@]}"; do
-        remote_urls+=("https://cdn.gh-proxy.com/${gu}")
-      done
-      if download_easytier_from_urls "$tmp_dir" "${remote_urls[@]}"; then
+      if download_easytier_from_urls "$tmp_dir" "${gh_urls[@]}"; then
         echo "  -> 已下载 EasyTier: ${EASYTIER_DOWNLOADED_URL}"
       fi
     fi
@@ -670,17 +698,21 @@ download_compute_agent_and_sums() {
   local tmp_dir="$2"
   local primary_base="$3"
   local fallback_base="$4"
+  local r2_fallback_base="${5:-}"
 
   local sources=("$primary_base")
   if [[ -n "$fallback_base" && "$fallback_base" != "$primary_base" ]]; then
     sources+=("$fallback_base")
+  fi
+  if [[ -n "$r2_fallback_base" && "$r2_fallback_base" != "$primary_base" && "$r2_fallback_base" != "$fallback_base" ]]; then
+    sources+=("$r2_fallback_base")
   fi
 
   local idx=0
   local src=""
   for src in "${sources[@]}"; do
     if [[ "$idx" -gt 0 ]]; then
-      echo "  -> 主源下载失败，自动回退国内备源 (${src})..."
+      echo "  -> 主源下载失败，自动回退备源 (${src})..."
     fi
     rm -f "${tmp_dir}/${bin_name}" "${tmp_dir}/SHA256SUMS.txt"
     if curl -fsSL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_MAX_TIME}" "${src}/${bin_name}" -o "${tmp_dir}/${bin_name}" \
@@ -1507,6 +1539,8 @@ main() {
   explicit_mirror="$(resolve_explicit_mirror)"
   local fallback_mirror
   fallback_mirror="$(resolve_fallback_mirror)"
+  local r2_fallback_mirror
+  r2_fallback_mirror="$(resolve_r2_fallback_mirror)"
   if [[ -n "$explicit_mirror" ]]; then
     base_url="$explicit_mirror"
   elif [[ "$VERSION" == "latest" ]]; then
@@ -1521,7 +1555,11 @@ main() {
     if [[ -n "$fallback_mirror" ]]; then
       fallback_label="${fallback_mirror}/${bin_name}"
     fi
-    echo "[DRY-RUN] 平台: ${os_name}/${arch} | 下载源: ${base_url}/${bin_name} | 备源: ${fallback_label} | 目标: ${target_bin}"
+    local r2_label="(已禁用)"
+    if [[ -n "$r2_fallback_mirror" ]]; then
+      r2_label="${r2_fallback_mirror}/${bin_name}"
+    fi
+    echo "[DRY-RUN] 平台: ${os_name}/${arch} | 下载源: ${base_url}/${bin_name} | 备源: ${fallback_label} | R2备源: ${r2_label} | 目标: ${target_bin}"
     echo "[DRY-RUN] 参数摘要: router=${ROUTER:-"(未配置)"} pair_code=$(redact_secret "$PAIR_CODE") token=$(redact_secret "$TOKEN") mesh_name=${MESH_NAME:-"(未配置)"} mesh_secret=$(redact_secret "$MESH_SECRET")"
     setup_easytier_mesh "$os_name" "$arch_raw" "$install_dir" ""
     return 0
@@ -1538,7 +1576,7 @@ main() {
   setup_easytier_mesh "$os_name" "$arch_raw" "$install_dir" "$TMP_DIR"
 
   echo "[1/4] 下载 ${bin_name} 与 SHA256SUMS.txt ..."
-  download_compute_agent_and_sums "$bin_name" "$TMP_DIR" "$base_url" "$fallback_mirror"
+  download_compute_agent_and_sums "$bin_name" "$TMP_DIR" "$base_url" "$fallback_mirror" "$r2_fallback_mirror"
 
   echo "[2/4] 校验 SHA-256 完整性..."
   local expected_hash
