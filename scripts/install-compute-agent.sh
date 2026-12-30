@@ -56,7 +56,7 @@ usage() {
   --token <TOKEN>            已有 HostToken（与 --pair-code 二选一）
   --node-name <NAME>         节点名称（默认主机名）
   --bind <IP>                网关私网/组网监听 IP（严禁 0.0.0.0 或公网 IP）
-  --port <PORT>              本地 OpenAI 网关端口（默认 18620）
+  --port <PORT>              本地 AI 网关端口（默认 18620）
   --mesh-name <NAME>         EasyTier 异地组网网络名（与 --mesh-secret 同时传入时自动联动）
   --mesh-secret <SECRET>     EasyTier 异地组网密钥（仅写入 0600 权限 env 文件，严禁打印明文）
   --mesh-peers <PEERS>       EasyTier 对端节点地址（支持逗号分隔或多次传入，如 tcp://a:11010,udp://b:11010）
@@ -961,7 +961,7 @@ parse_rfc1918_slash24_gateways_from_route() {
 }
 
 # Parse online non-local private IPv4 peers from `easytier-cli route` table output.
-# Used as a Level-2 fallback when proxy_cidrs is empty (e.g., router in running_egress_only mode).
+# Used as a Level-2 fallback when proxy_cidrs is empty (e.g., router without subnet broadcast).
 # Strictly allows RFC1918 and CGNAT (100.64.0.0/10) canonical IPv4s and rejects leading-zero octets.
 parse_easytier_peer_ipv4s_from_route() {
   local exclude_ip="${1:-}"
@@ -1110,7 +1110,7 @@ resolve_reachable_router_url() {
     fi
   fi
 
-  # Level-2 fallback: online non-local EasyTier virtual peer IPv4s (e.g., running_egress_only mode)
+  # Level-2 fallback: online non-local EasyTier virtual peer IPv4s (when subnet broadcast is empty)
   local peer_candidates=""
   peer_candidates="$(printf '%s\n' "$route_out" | parse_easytier_peer_ipv4s_from_route "$orig_host" || true)"
   if [[ -n "$peer_candidates" ]]; then
